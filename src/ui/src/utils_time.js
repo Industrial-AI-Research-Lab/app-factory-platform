@@ -37,12 +37,10 @@ export function parseTimestamp(value) {
   // Detect explicit TZ info: trailing `Z` or `[+-]HH:MM` after the time portion.
   const looksISO = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2})?/.test(s)
   if (looksISO) {
-    const timePart = s.split('T')[1] || ''
+    const timePart = s.slice(10)
     const hasTZ = /[zZ]$/.test(s) || /[+-]\d{2}:?\d{2}$/.test(timePart)
-    if (!hasTZ) {
-      // Assume UTC. Use space->T normalization defensively.
-      s = s.replace(' ', 'T') + 'Z'
-    }
+    s = s.replace(' ', 'T')
+    if (!hasTZ) s += 'Z'
   }
 
   const d = new Date(s)

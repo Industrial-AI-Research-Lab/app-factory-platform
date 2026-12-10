@@ -20,7 +20,7 @@ from agents.base import BaseAgent
 from config.configuration_resolution import (
     dedupe_tenant_configs_by_wire_name,
 )
-from config.seed import seed_agents, seed_tools, seed_workflows
+from config.seed import seed_agents, seed_tools
 from config.seed_controls import seed_writes_enabled
 from config.configuration_identity_guard import assert_stored_configuration_identity_ready
 from config.agent_model_audit import assert_enabled_agent_model_params_ready
@@ -110,14 +110,6 @@ async def load_agents_from_db(storage) -> List[BaseAgent]:
             "[LOADER] kind=agent mode=%s changed=%d source=agents.yaml",
             "write" if writes_enabled else "dry-run",
             changed,
-        )
-
-    wf_changed = await seed_workflows(storage)
-    if wf_changed:
-        logger.info(
-            "[LOADER] kind=workflow mode=%s changed=%d source=workflows.json",
-            "write" if writes_enabled else "dry-run",
-            wf_changed,
         )
 
     tools_changed = await seed_tools(storage)

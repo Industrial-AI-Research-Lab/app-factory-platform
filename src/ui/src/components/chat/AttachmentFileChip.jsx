@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react'
+import { useTranslation } from '../../localization/useTranslation'
+import { useLocaleFormat } from '../../localization/useLocaleFormat'
 import { FileText, File as FileIcon, Image as ImageIcon, X } from 'lucide-react'
 import { formatAttachmentBytes, isImageAttachment, isImageMime } from '../../utils/attachmentFiles'
 
@@ -23,8 +25,10 @@ export default function AttachmentFileChip({
   onClick,
   compact = false,
 }) {
-  const name = label || file?.name || 'file'
-  const size = sizeBytes != null ? formatAttachmentBytes(sizeBytes) : file ? formatAttachmentBytes(file.size) : ''
+  const t = useTranslation()
+  const { locale } = useLocaleFormat()
+  const name = label || file?.name || t('chat.file')
+  const size = sizeBytes != null ? formatAttachmentBytes(sizeBytes, locale) : file ? formatAttachmentBytes(file.size, locale) : ''
   const Icon = pickIcon({ file, mime, imageUrl })
   const [localThumb, setLocalThumb] = useState(null)
   useEffect(() => {
@@ -44,17 +48,17 @@ export default function AttachmentFileChip({
 
   const body = (
     <>
-      <div className="flex-shrink-0 w-8 h-8 rounded-md bg-slate-800 border border-slate-600/80 overflow-hidden flex items-center justify-center">
+      <div className="flex-shrink-0 w-8 h-8 rounded-md bg-paper border border-hairline overflow-hidden flex items-center justify-center">
         {thumb ? (
           <img src={thumb} alt="" className="w-full h-full object-cover" />
         ) : (
-          <Icon className="w-4 h-4 text-slate-400" />
+          <Icon className="w-4 h-4 text-ash" />
         )}
       </div>
       <div className="min-w-0 flex-1">
-        <div className="text-xs font-medium text-slate-100 truncate max-w-[180px]">{name}</div>
+        <div className="text-xs font-medium text-ink truncate max-w-[180px]">{name}</div>
         {!compact && (size || mime) && (
-          <div className="text-[10px] text-slate-500 truncate">
+          <div className="text-xs text-ash truncate">
             {size}
             {mime ? (size ? ` · ${mime}` : mime) : ''}
           </div>
@@ -67,8 +71,8 @@ export default function AttachmentFileChip({
             e.stopPropagation()
             onRemove()
           }}
-          className="flex-shrink-0 p-1 rounded-md text-slate-500 hover:text-slate-200 hover:bg-slate-700/80 transition-colors"
-          aria-label={`Remove ${name}`}
+          className="flex-shrink-0 p-1 rounded-md text-ash hover:text-ink hover:bg-mist-soft transition-colors"
+          aria-label={t('chat.removeFile', { name })}
         >
           <X className="w-3.5 h-3.5" />
         </button>
@@ -77,7 +81,7 @@ export default function AttachmentFileChip({
   )
 
   const className =
-    'inline-flex items-center gap-2 max-w-[240px] px-2 py-1.5 rounded-xl bg-slate-800/90 border border-slate-600/70 hover:border-slate-500/80 transition-colors'
+    'inline-flex items-center gap-2 max-w-[240px] px-2 py-1.5 rounded-xl bg-paper border border-hairline hover:border-ink/20 transition-colors'
 
   if (onClick) {
     return (

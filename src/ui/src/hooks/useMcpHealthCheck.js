@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiFetch } from '../utils_api'
+import { apiFetch, readApiError } from '../utils_api'
 import { notify } from '../utils_notify'
 import { mergeHealthResult } from '../components/mcp/healthMerge'
+import { useActionTranslation } from '../localization/useActionTranslation'
+import { adminApiDetail } from '../localization/adminEntityCopy'
 
 const AUTO_CHECK_DEBOUNCE_MS = 500
 // Client ceiling: backend HEALTH_CHECK_WALL_CLOCK_S (35) + network margin.
 const HEALTH_CHECK_CLIENT_TIMEOUT_MS = 45_000
 
 export default function useMcpHealthCheck({ autoCheckOnMount = true } = {}) {
+  const t = useActionTranslation()
   const [loading, setLoading] = useState(false)
   const [result, setResult] = useState(null)
   const [error, setError] = useState(null)
@@ -57,12 +60,7 @@ export default function useMcpHealthCheck({ autoCheckOnMount = true } = {}) {
       const res = await apiFetch('/configurations/mcp-tools/mcp-servers/health-check', fetchOpts)
       if (!isActive()) return
       if (!res.ok) {
-        let detail = res.statusText
-        try {
-          const e = await res.json()
-          detail = e.detail || detail
-        } catch (_) { /* ignore */ }
-        throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail))
+        throw await readApiError(res)
       }
       const data = await res.json()
       if (!isActive()) return
@@ -74,13 +72,9 @@ export default function useMcpHealthCheck({ autoCheckOnMount = true } = {}) {
         const skipN = data.summary_skipped ?? 0
         const polN = data.summary_policy_blocked ?? 0
         const nfN = data.summary_not_found ?? 0
-        const parts = [`${okN} ok`, `${errN} error(s)`]
-        if (skipN > 0) parts.push(`${skipN} skipped`)
-        if (polN > 0) parts.push(`${polN} allowlist`)
-        if (nfN > 0) parts.push(`${nfN} not found`)
         notify({
-          title: ids ? 'MCP health check (selected)' : 'MCP health check',
-          message: parts.join(', '),
+          title: ids ? t('adminUi.hooks.mcpHealthCheckSelected') : t('adminUi.hooks.mcpHealthCheck'),
+          message: t('adminUi.mcpCheckResult', { ok: okN, errors: errN, skipped: skipN, blocked: polN, missing: nfN }),
           variant: errN > 0 || skipN > 0 || polN > 0 || nfN > 0 ? 'warning' : 'success',
           ttl: 5000,
         })
@@ -89,19 +83,19 @@ export default function useMcpHealthCheck({ autoCheckOnMount = true } = {}) {
       // Superseded by a newer run (or unmount): ignore AbortError / late errors.
       if (!isActive()) return
       if (err?.name === 'AbortError') {
-        const msg = 'Health check timed out or was cancelled'
+        const msg = t('adminUi.mcpHealthTimedOut')
         setError(msg)
         if (!ids) setResult(null)
         if (!silent) {
-          notify({ title: 'MCP health check failed', message: msg, variant: 'error', ttl: 8000 })
+          notify({ title: t('adminUi.hooks.mcpHealthCheckFailed'), message: msg, variant: 'error', ttl: 8000 })
         }
         return
       }
-      const msg = err.message || String(err)
+      const msg = adminApiDetail(t, err)
       setError(msg)
       if (!ids) setResult(null)
       if (!silent) {
-        notify({ title: 'MCP health check failed', message: msg, variant: 'error', ttl: 8000 })
+        notify({ title: t('adminUi.hooks.mcpHealthCheckFailed'), message: msg, variant: 'error', ttl: 8000 })
       }
     } finally {
       clearTimeout(timeoutId)
@@ -113,7 +107,7 @@ export default function useMcpHealthCheck({ autoCheckOnMount = true } = {}) {
         }
       }
     }
-  }, [])
+  }, [t])
 
   useEffect(() => {
     if (!autoCheckOnMount || ranAutoCheck.current) return

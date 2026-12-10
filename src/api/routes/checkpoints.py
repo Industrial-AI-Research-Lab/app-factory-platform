@@ -11,6 +11,7 @@ from api.auth.tenant_context import TenantContext, get_tenant_context
 from api.auth.tenant_guard import load_authorized_project
 from schemas.checkpoints import A2ACheckpointConfig, CheckpointPoint
 from storage.checkpoint_store import CheckpointConflict, CheckpointStore
+from storage.project_slots import TenantProjectLimitError
 
 
 logger = logging.getLogger(__name__)
@@ -139,6 +140,8 @@ async def restore_checkpoint_point(
         return await restore_checkpoint(
             orch, project_id, run_id, point_id, project.get("tenant_id")
         )
+    except TenantProjectLimitError as exc:
+        raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
     except RestoreError as exc:
         raise HTTPException(
             status_code=exc.status_code, detail={"code": exc.code, "run_id": exc.run_id}

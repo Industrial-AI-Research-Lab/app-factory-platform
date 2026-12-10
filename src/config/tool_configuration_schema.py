@@ -81,8 +81,13 @@ def normalize_tool_schema_for_storage(doc: dict[str, Any]) -> None:
     """Persist bare JSON Schema parameters only (no OpenAI function envelope)."""
     if "tool_schema" in doc:
         raw = doc.pop("tool_schema", None)
-    else:
+    elif "schema" in doc:
         raw = doc.get("schema")
+    elif "parameters" in doc:
+        raw = doc.pop("parameters", None)
+    else:
+        return
+    doc.pop("parameters", None)
     if raw is None:
         return
     if not isinstance(raw, dict):
@@ -91,17 +96,46 @@ def normalize_tool_schema_for_storage(doc: dict[str, Any]) -> None:
     doc["schema"] = stored_parameters_from_doc({"schema": raw})
 
 
-def _doc_visible_for_tenant(doc: dict[str, Any], tenant_id: str | None) -> bool:
-    if doc.get("source") != "mcp_server":
+_SCHEMA_ALIASES = ("schema", "tool_schema", "parameters")
+
+
+def incoming_builtin_parameters_drift(
+    existing: dict[str, Any],
+    raw: dict[str, Any],
+) -> bool:
+    """``schema`` / ``tool_schema`` / ``parameters`` aliases must agree; OpenAI
+    envelopes unwrap to the same bare parameters as storage before comparison.
+    """
+    present = [k for k in _SCHEMA_ALIASES if k in raw]
+    if not present:
+        return False
+    norms = [stored_parameters_from_doc({"schema": raw.get(k)}) for k in present]
+    if any(n != norms[0] for n in norms[1:]):
         return True
+    probe = {k: raw[k] for k in present}
+    normalize_tool_schema_for_storage(probe)
+    return probe.get("schema") != stored_parameters_from_doc(existing)
+
+
+
+def tool_doc_visible_for_tenant(doc: dict[str, Any], tenant_id: str | None) -> bool:
+    """Built-ins (ADR-0018) only from ``__system__`` — leftover tenant copies are
+    ignored for schemas/dispatch. MCP keeps tenant fork + shared ``__system__``.
+    """
+    doc_tenant = str(doc.get("tenant_id") or "").strip()
+    if doc.get("source") != "mcp_server":
+        return doc_tenant == SYSTEM_TENANT_ID
     if not tenant_id:
         return False
-    doc_tenant = str(doc.get("tenant_id") or "__root__")
-    # Shared platform offering (ADR-0013): visible to every tenant; _tenant_rank
-    # below still picks the tenant's own fork over the shared doc.
+    if not doc_tenant:
+        doc_tenant = "__root__"
     if doc_tenant == SYSTEM_TENANT_ID:
         return True
     return doc_tenant == str(tenant_id)
+
+
+def _doc_visible_for_tenant(doc: dict[str, Any], tenant_id: str | None) -> bool:
+    return tool_doc_visible_for_tenant(doc, tenant_id)
 
 
 def tool_doc_matches_allow_ref(doc: dict[str, Any], allow_ref: str) -> bool:
@@ -117,6 +151,115 @@ def tool_doc_matches_allow_ref(doc: dict[str, Any], allow_ref: str) -> bool:
     if public_id:
         keys.add(public_id)
     return str(allow_ref) in keys
+
+
+def _legacy_builtin_allow_maps(
+    *,
+    tenant_id: str | None,
+    docs: Iterable[dict[str, Any]] | None = None,
+) -> tuple[dict[str, str], frozenset[str]]:
+    """Leftover storage-id → wire, plus the wire set used for ``{tenant}__wire`` strip."""
+    from tools.agent_allowed_tools import known_builtin_tool_ids
+
+    wires: set[str] = set(known_builtin_tool_ids())
+    leftover_wire_by_id: dict[str, str] = {}
+    for doc in docs or ():
+        if not isinstance(doc, dict) or doc.get("source") == "mcp_server":
+            continue
+        wire = tool_wire_name_from_doc(doc)
+        if wire:
+            wires.add(wire)
+        # Storage docs use ``_id``; ToolRegistry rows use ``tool_id``.
+        doc_id = str(doc.get("_id") or doc.get("tool_id") or "").strip()
+        doc_tenant = str(doc.get("tenant_id") or "").strip()
+        if (
+            doc_id
+            and wire
+            and doc_tenant
+            and doc_tenant != SYSTEM_TENANT_ID
+            and not tool_doc_visible_for_tenant(doc, tenant_id)
+        ):
+            leftover_wire_by_id[doc_id] = wire
+    return leftover_wire_by_id, frozenset(wires)
+
+
+def _map_one_legacy_builtin_allow_ref(
+    ref: str,
+    *,
+    tenant_id: str,
+    leftover_wire_by_id: dict[str, str],
+    preserved: frozenset[str],
+) -> str:
+    from config.configuration_reference_validation import (
+        strip_legacy_tenant_prefixed_value,
+    )
+
+    if ref in leftover_wire_by_id:
+        return leftover_wire_by_id[ref]
+    stripped = strip_legacy_tenant_prefixed_value(
+        ref, tenant_id, preserve_wire_names=preserved,
+    )
+    if stripped != ref and stripped in preserved:
+        return stripped
+    return ref
+
+
+def resolve_legacy_builtin_allow_refs(
+    allow: Iterable[str],
+    *,
+    tenant_id: str | None,
+    docs: Iterable[dict[str, Any]] | None = None,
+) -> frozenset[str]:
+    leftover_wire_by_id, preserved = _legacy_builtin_allow_maps(
+        tenant_id=tenant_id, docs=docs,
+    )
+    tenant = str(tenant_id or "").strip()
+    resolved: set[str] = set()
+    for raw in allow:
+        ref = str(raw or "").strip()
+        if not ref:
+            continue
+        resolved.add(
+            _map_one_legacy_builtin_allow_ref(
+                ref,
+                tenant_id=tenant,
+                leftover_wire_by_id=leftover_wire_by_id,
+                preserved=preserved,
+            )
+        )
+    return frozenset(resolved)
+
+
+def remap_legacy_builtin_allow_list(
+    values: Any,
+    *,
+    tenant_id: str | None,
+    docs: Iterable[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Preserves order; first occurrence wins on duplicates."""
+    if not isinstance(values, list):
+        return []
+    leftover_wire_by_id, preserved = _legacy_builtin_allow_maps(
+        tenant_id=tenant_id, docs=docs,
+    )
+    tenant = str(tenant_id or "").strip()
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        ref = str(raw or "").strip()
+        if not ref:
+            continue
+        final = _map_one_legacy_builtin_allow_ref(
+            ref,
+            tenant_id=tenant,
+            leftover_wire_by_id=leftover_wire_by_id,
+            preserved=preserved,
+        )
+        if final not in seen:
+            seen.add(final)
+            out.append(final)
+    return out
+
 
 
 def tool_doc_tenant_rank(doc: dict[str, Any], *, tenant_id: str | None) -> int:
@@ -183,14 +326,20 @@ def select_effective_tool_docs_for_allow(
     *,
     tenant_id: str | None,
 ) -> list[dict[str, Any]]:
-    """Pick one effective tool document per allow ref; tenant override wins over system."""
+    """MCP: tenant fork wins over ``__system__``. Built-ins: only ``__system__``
+    candidates are considered (ADR-0018).
+    """
+    doc_list = [d for d in docs if isinstance(d, dict)]
+    allow = resolve_legacy_builtin_allow_refs(
+        allow, tenant_id=tenant_id, docs=doc_list,
+    )
     tenant = str(tenant_id or "").strip()
     selected_by_key: dict[str, dict[str, Any]] = {}
 
     for ref in allow:
         candidates = [
             doc
-            for doc in docs
+            for doc in doc_list
             if tool_doc_matches_allow_ref(doc, ref)
             and _doc_visible_for_tenant(doc, tenant_id)
         ]

@@ -1,15 +1,14 @@
 import { useState, useCallback } from 'react'
-import ReactFlow, {
+import { ReactFlow,
   MiniMap,
   Controls,
   Background,
   useNodesState,
   useEdgesState,
   addEdge,
-} from 'reactflow'
-import 'reactflow/dist/style.css'
+} from '@xyflow/react'
+import '@xyflow/react/dist/style.css'
 import AgentNode from '../components/AgentNode'
-import TopNavLinks from '../components/TopNavLinks'
 import { Save, Plus } from 'lucide-react'
 import { notify } from '../utils_notify'
 
@@ -76,17 +75,16 @@ export default function WorkflowBuilder() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-900">
-      <div className="px-8 py-6 border-b border-slate-800">
+    <div className="min-h-screen bg-canvas">
+      <div className="px-8 py-6 border-b border-hairline">
         <div className="flex items-center justify-between gap-4">
-          <h1 className="text-3xl font-bold text-slate-100">Workflow Builder</h1>
-          <TopNavLinks />
+          <h1 className="text-3xl font-bold text-ink">Workflow Builder</h1>
         </div>
       </div>
       <div className="flex h-[calc(100vh-140px)] p-6">
         {/* Sidebar */}
-        <div className="w-64 bg-slate-800 border-r border-slate-700 p-4">
-          <h2 className="text-lg font-semibold text-slate-200 mb-4">Agent Library</h2>
+        <div className="w-64 bg-paper border-r border-hairline p-4">
+          <h2 className="text-lg font-semibold text-ink mb-4">Agent Library</h2>
           
           <div className="space-y-2">
             {[
@@ -99,36 +97,36 @@ export default function WorkflowBuilder() {
             ].map((agent) => (
               <div
                 key={agent.type}
-                className="bg-slate-700 hover:bg-slate-600 rounded p-3 cursor-move transition-colors"
+                className="bg-paper border border-hairline hover:bg-mist-soft rounded p-3 cursor-move transition-colors"
                 draggable
                 onDragStart={(e) => {
                   e.dataTransfer.setData('application/reactflow', agent.type)
                   e.dataTransfer.effectAllowed = 'move'
                 }}
               >
-                <div className="text-sm font-medium text-slate-200">{agent.label}</div>
-                <div className="text-xs text-slate-400">{agent.type}</div>
+                <div className="text-sm font-medium text-ink">{agent.label}</div>
+                <div className="text-xs text-ash">{agent.type}</div>
               </div>
             ))}
           </div>
 
         {selectedNode && (
-          <div className="mt-8 pt-8 border-t border-slate-700">
-            <h3 className="text-sm font-semibold text-slate-200 mb-2">Node Properties</h3>
+          <div className="mt-8 pt-8 border-t border-hairline">
+            <h3 className="text-sm font-semibold text-ink mb-2">Node Properties</h3>
             <div className="space-y-2 text-sm">
               <div>
-                <span className="text-slate-400">ID:</span>
-                <span className="text-slate-200 ml-2">{selectedNode.id}</span>
+                <span className="text-ash">ID:</span>
+                <span className="text-ink ml-2">{selectedNode.id}</span>
               </div>
               <div>
-                <span className="text-slate-400">Type:</span>
-                <span className="text-slate-200 ml-2">{selectedNode.data.agentType}</span>
+                <span className="text-ash">Type:</span>
+                <span className="text-ink ml-2">{selectedNode.data.agentType}</span>
               </div>
               <div>
-                <span className="text-slate-400">Label:</span>
+                <span className="text-ash">Label:</span>
                 <input
                   type="text"
-                  className="ml-2 bg-slate-700 text-slate-200 px-2 py-1 rounded text-xs"
+                  className="ml-2 bg-paper text-ink px-2 py-1 rounded text-xs"
                   value={selectedNode.data.label}
                   onChange={(e) => {
                     setNodes((nds) =>
@@ -152,7 +150,7 @@ export default function WorkflowBuilder() {
         <div className="absolute top-4 right-4 z-10">
           <button
             onClick={saveWorkflow}
-            className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg flex items-center gap-2"
+            className="bg-action hover:bg-action-hover text-action-fg px-4 py-2 rounded-lg flex items-center gap-2"
           >
             <Save className="w-4 h-4" />
             Save Workflow

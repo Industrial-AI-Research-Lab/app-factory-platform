@@ -1,14 +1,16 @@
 import { cleanAgentName, isFailureEvent } from '../utils/eventFacets'
 import EventModelCog from './EventModelCog'
+import { maskBrand } from '../utils/brand'
+import { useTranslation } from '../localization/useTranslation'
 
 const AgentChip = ({ children }) => (
-  <span className="text-xs font-semibold text-slate-200 bg-slate-700 border border-slate-600 rounded px-2 py-0.5">{children}</span>
+  <span className="text-xs font-semibold text-ink bg-mist border border-hairline rounded px-2 py-0.5">{children}</span>
 )
 const ToolChip = ({ children }) => (
-  <span className="font-mono text-xs text-blue-100 bg-blue-500/15 border border-blue-500/30 rounded px-2 py-0.5">{children}</span>
+  <span className="font-mono text-xs text-info bg-info-soft border border-info-line rounded px-2 py-0.5">{children}</span>
 )
 const ResultBadge = ({ error, children }) => (
-  <span className={`inline-flex items-center gap-1 text-[11px] font-semibold rounded px-2 py-0.5 ${error ? 'text-red-300 bg-red-500/15' : 'text-emerald-300 bg-emerald-500/15'}`}>{children}</span>
+  <span className={`inline-flex items-center gap-1 text-xs font-semibold rounded px-2 py-0.5 ${error ? 'text-danger bg-danger-soft' : 'text-success bg-success-soft'}`}>{children}</span>
 )
 
 function agentLabelOf(event) {
@@ -28,55 +30,57 @@ function agentLabelOf(event) {
  * present; otherwise it is derived locally so this works for any caller.
  */
 export default function EventPrimaryLine({ event, summary }) {
-  const t = event?.type || ''
+  const t = useTranslation()
+  const type = event?.type || ''
   const d = event?.data || {}
-  const agentLabel = agentLabelOf(event)
+  const agentLabel = maskBrand(agentLabelOf(event))
   const agent = agentLabel ? <AgentChip>{agentLabel}</AgentChip> : null
-  const fallback = <span className="text-sm font-medium text-slate-200 truncate">{summary}</span>
+  const fallback = <span className="text-sm font-medium text-ink truncate">{summary}</span>
 
-  if (t === 'agent.streaming.tool_call.result' || t === 'tool_executed') {
-    const tool = d.name || d.tool || d.tool_id || 'tool'
+  if (type === 'agent.streaming.tool_call.result' || type === 'tool_executed') {
+    const tool = maskBrand(d.name || d.tool || d.tool_id) || t('projectsUi.traceTab.legend.amber')
     const r = d.result || {}
-    const error = isFailureEvent(t, d)
-    let detail = error ? 'error' : 'success'
+    const error = isFailureEvent(type, d)
+    let detail = t(error ? 'projectsUi.eventFacet.status.error' : 'projectsUi.eventFacet.status.success')
     if (!error) {
-      if (r.agent_id) detail = `→ ${cleanAgentName(r.agent_id)}`
-      else if (r.filename) detail = String(r.filename)
-      else if (typeof r.count === 'number') detail = `${r.count} items`
+      if (r.agent_id) detail = `→ ${maskBrand(cleanAgentName(r.agent_id))}`
+      else if (r.filename) detail = maskBrand(String(r.filename))
+      else if (typeof r.count === 'number') detail = t('projectsUi.eventSummary.itemCount', { count: r.count })
     }
     return (
       <span className="flex items-center gap-2 flex-wrap min-w-0">
-        {agent}<span className="text-sm text-slate-400">called</span><ToolChip>{tool}</ToolChip>
+        {agent}<span className="text-sm text-ash">{t('projectsUi.eventSummary.called')}</span><ToolChip>{tool}</ToolChip>
         <ResultBadge error={error}>{detail}</ResultBadge>
         <EventModelCog event={event} />
       </span>
     )
   }
-  if (t === 'task_attempt') {
+  if (type === 'task_attempt') {
     return (
       <span className="flex items-center gap-2 flex-wrap min-w-0">
-        {agent}<span className="text-sm text-slate-400">started</span>
-        <span className="text-sm text-slate-200 font-medium truncate">{d.task_description || d.task_type || 'task'}</span>
+        {agent}<span className="text-sm text-ash">{t('projectsUi.eventSummary.started')}</span>
+        <span className="text-sm text-ink font-medium truncate">{maskBrand(d.task_description) || maskBrand(d.task_type) || t('projectsUi.eventSummary.task')}</span>
         <EventModelCog event={event} />
       </span>
     )
   }
-  if (t === 'agent.streaming.text.done') {
+  if (type === 'agent.streaming.text.done') {
     return (
       <span className="flex items-center gap-2 flex-wrap min-w-0">
-        {agent}<span className="text-sm text-slate-400">produced output</span>
-        <span className="text-[11px] text-blue-300 bg-blue-500/15 rounded px-2 py-0.5">{(d.content || '').length} chars</span>
+        {agent}<span className="text-sm text-ash">{t('projectsUi.eventSummary.producedOutput')}</span>
+        <span className="text-xs text-info bg-info-soft rounded px-2 py-0.5">{t('projectsUi.eventSummary.characterCount', { count: (d.content || '').length })}</span>
         <EventModelCog event={event} />
       </span>
     )
   }
-  if (t.startsWith('agent.delegation')) {
-    const verb = t.endsWith('.started') ? 'delegated to' : t.endsWith('.failed') ? 'delegation rejected' : 'returned from'
+  if (type.startsWith('agent.delegation')) {
+    const verb = t(type.endsWith('.started') ? 'projectsUi.eventSummary.delegatedTo'
+      : type.endsWith('.failed') ? 'projectsUi.eventSummary.delegationRejected' : 'projectsUi.eventSummary.returnedFrom')
     const other = d.child_agent || d.parent_agent
-    const otherLabel = other ? cleanAgentName(other) : ''
+    const otherLabel = other ? maskBrand(cleanAgentName(other)) : ''
     return (
       <span className="flex items-center gap-2 flex-wrap min-w-0">
-        {agent}<span className="text-sm text-slate-400">{verb}</span>
+        {agent}<span className="text-sm text-ash">{verb}</span>
         {otherLabel && <AgentChip>{otherLabel}</AgentChip>}
         <EventModelCog event={event} />
       </span>

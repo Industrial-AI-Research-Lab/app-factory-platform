@@ -1,10 +1,10 @@
 import { memo } from 'react'
-import { Handle, Position } from 'reactflow'
+import { Handle, Position } from '@xyflow/react'
 import { Bot } from 'lucide-react'
 
 const AgentNode = memo(({ data, isConnectable }) => {
   return (
-    <div className="px-4 py-3 shadow-lg rounded-lg border-2 border-blue-500 bg-slate-800">
+    <div className="px-4 py-3 shadow-lg rounded-lg border-2 border-info-line bg-paper">
       <Handle
         type="target"
         position={Position.Top}
@@ -13,10 +13,10 @@ const AgentNode = memo(({ data, isConnectable }) => {
       />
       
       <div className="flex items-center gap-2">
-        <Bot className="w-4 h-4 text-blue-400" />
+        <Bot className="w-4 h-4 text-info" />
         <div>
-          <div className="text-sm font-medium text-slate-100">{data.label}</div>
-          <div className="text-xs text-slate-400">{data.agentType}</div>
+          <div className="text-sm font-medium text-ink">{data.label}</div>
+          <div className="text-xs text-ash">{data.agentType}</div>
         </div>
       </div>
 

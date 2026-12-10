@@ -1,6 +1,8 @@
 import { DEFAULT_MCP_NPX_DOCKER_IMAGE } from '../../utils/mcp_cursor_preset'
 import { entityShortDescription } from '../../utils/entity_descriptions'
+import { maskBrand } from '../../utils/brand'
 import HeadersEditor from './HeadersEditor'
+import { useTranslation } from '../../localization/useTranslation'
 
 export default function McpDiscoveryPanel({
   embedded = false,
@@ -31,86 +33,86 @@ export default function McpDiscoveryPanel({
   onToggleAllDiscovered,
   onDiscoveredCheckChange,
 }) {
+  const t = useTranslation()
   const isOpen = embedded || expanded
 
   return (
-    <div className="mb-6 bg-slate-800 border border-slate-700 rounded-lg">
+    <div className="mb-6 bg-paper border border-hairline rounded-lg">
       {embedded ? (
-        <div className="px-4 py-3 border-b border-slate-700">
-          <span className="text-sm font-semibold">External MCP Server Discovery</span>
+        <div className="px-4 py-3 border-b border-hairline">
+          <span className="text-sm font-semibold">{t('adminUi.externalMcpServerDiscovery')}</span>
         </div>
       ) : (
         <button
           type="button"
           onClick={onToggleExpanded}
-          className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-slate-750"
+          className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-mist-soft"
         >
-          <span className="text-sm font-semibold">External MCP Server Discovery</span>
-          <span className="text-xs text-slate-400">{expanded ? 'Hide' : 'Show'}</span>
+          <span className="text-sm font-semibold">{t('adminUi.externalMcpServerDiscovery')}</span>
+          <span className="text-xs text-ash">{expanded ? t('adminUi.hide') : t('adminUi.show')}</span>
         </button>
       )}
 
       {isOpen && (
-        <div className={`px-4 pb-4 ${embedded ? '' : 'border-t border-slate-700'}`}>
-          <div className="mt-3 p-3 rounded border border-slate-600 bg-slate-750/50 space-y-2">
-            <div className="text-xs text-slate-400 font-medium">Paste from local Cursor file (fills form only)</div>
-            <p className="text-xs text-slate-500">
-              This box does <strong className="text-slate-300">not</strong> save tenant mcp.json — it only fills the discovery form below.
-              Paste JSON with an <code className="text-slate-400">mcpServers</code> key. Fields{' '}
-              <code className="text-slate-400">url</code>,{' '}
-              <code className="text-slate-400">command</code>+<code className="text-slate-400">args</code>,{' '}
-              <code className="text-slate-400">image</code>+<code className="text-slate-400">args</code>,{' '}
-              <code className="text-slate-400">env</code>,{' '}
-              <code className="text-slate-400">headers</code>,{' '}
-              <code className="text-slate-400">timeout</code> (ms) are mapped into the form below.
-              Optional <code className="text-slate-400">transport</code>:{' '}
-              <code className="text-slate-400">http</code> or{' '}
-              <code className="text-slate-400">streamable-http</code> for URLs.
-              Entries with <code className="text-slate-400">command: npx</code> default to a Node Docker image (below) so discovery works without Node on the API host.
+        <div className={`px-4 pb-4 ${embedded ? '' : 'border-t border-hairline'}`}>
+          <div className="mt-3 p-3 rounded border border-hairline bg-mist-soft space-y-2">
+            <div className="text-xs text-ash font-medium">{t('adminUi.pasteFromLocalCursorFileFillsForm')}</div>
+            <p className="text-xs text-ash">
+              {t('adminUi.thisBoxDoes')} <strong className="text-graphite">{t('adminUi.not')}</strong> {t('adminUi.saveTenantMcpJsonItOnlyFills')} <code className="text-ash">mcpServers</code> {t('adminUi.keyFields')}{' '}
+              <code className="text-ash">url</code>,{' '}
+              <code className="text-ash">image</code>+<code className="text-ash">args</code>,{' '}
+              <code className="text-ash">env</code>,{' '}
+              <code className="text-ash">headers</code>,{' '}
+              <code className="text-ash">timeout</code> {t('adminUi.msAreMappedIntoTheFormBelow')} <code className="text-ash">transport</code>:{' '}
+              <code className="text-ash">http</code> {t('adminUi.or')}{' '}
+              <code className="text-ash">streamable-http</code> {t('adminUi.mcpDiscoveryPanel.forUrls')}
             </p>
-            <div className="flex flex-col gap-2 text-xs text-slate-400 border border-slate-600 rounded px-2 py-2 bg-slate-900/40">
+            <p className="text-xs text-ash">
+              {t('adminUi.mcpDiscoveryPanel.commandGuidance')}
+            </p>
+            <div className="flex flex-col gap-2 text-xs text-ash border border-hairline rounded px-2 py-2 bg-canvas">
               <label className="flex flex-col gap-1">
-                <span className="text-slate-500">Docker image tag for npx-runner</span>
+                <span className="text-ash">{t('adminUi.dockerImageTagForNpxRunner')}</span>
                 <input
                   type="text"
                   value={mcpPresetNpxDockerImage}
                   onChange={e => setMcpPresetNpxDockerImage(e.target.value)}
                   placeholder={DEFAULT_MCP_NPX_DOCKER_IMAGE}
-                  className="bg-slate-800 border border-slate-600 rounded px-2 py-1 text-slate-200 font-mono"
+                  className="bg-paper border border-hairline rounded px-2 py-1 text-ink font-mono"
                 />
               </label>
             </div>
-            <div className="text-xs text-slate-400 font-medium mt-1">JSON to parse and fill the form</div>
+            <div className="text-xs text-ash font-medium mt-1">{t('adminUi.jsonToParseAndFillTheForm')}</div>
             <textarea
               value={mcpParseRaw}
               onChange={e => { setMcpParseRaw(e.target.value); setMcpPresetError(null) }}
-              placeholder="Full mcp.json, mcpServers block, or individual server entries"
+              placeholder={t('adminUi.fullMcpJsonMcpserversBlockOrIndividual')}
               rows={15}
-              className="w-full bg-slate-900 border border-slate-600 rounded px-2 py-1.5 text-xs font-mono text-slate-200"
+              className="code-input w-full rounded border px-2 py-1.5 font-mono text-xs"
             />
             {mcpPresetError && (
-              <div className="text-xs text-red-300 bg-red-900/30 border border-red-800 rounded px-2 py-1.5">{mcpPresetError}</div>
+              <div className="text-xs text-danger bg-danger-soft border border-danger-line rounded px-2 py-1.5">{maskBrand(mcpPresetError)}</div>
             )}
             {mcpPresetWarnings.length > 0 && (
-              <ul className="text-xs text-amber-200/90 list-disc pl-4 space-y-0.5">
-                {mcpPresetWarnings.map((w, i) => <li key={i}>{w}</li>)}
+              <ul className="text-xs text-warning list-disc pl-4 space-y-0.5">
+                {mcpPresetWarnings.map((w, i) => <li key={i}>{maskBrand(w)}</li>)}
               </ul>
             )}
             <div className="flex flex-wrap items-center gap-2 mt-2">
               <button
                 type="button"
                 onClick={onParseCursorPresetJson}
-                className="px-3 py-1.5 text-xs bg-slate-600 hover:bg-slate-500 rounded"
+                className="px-3 py-1.5 text-xs bg-paper border border-hairline hover:bg-mist rounded"
               >
-                Parse and fill form
+                {t('adminUi.parseAndFillForm')}
               </button>
               {mcpPresetEntries && mcpPresetEntries.length > 1 && (
-                <label className="flex items-center gap-2 text-xs text-slate-400">
-                  <span>Server</span>
+                <label className="flex items-center gap-2 text-xs text-ash">
+                  <span>{t('adminUi.mcpDiscoveryPanel.server')}</span>
                   <select
                     value={mcpPresetSelectedKey}
                     onChange={e => onMcpPresetServerChange(e.target.value)}
-                    className="bg-slate-700 border border-slate-600 rounded px-2 py-1 text-slate-200"
+                    className="bg-paper border border-hairline rounded px-2 py-1 text-ink"
                   >
                     {mcpPresetEntries.map(([k]) => (
                       <option key={k} value={k}>{k}</option>
@@ -126,19 +128,19 @@ export default function McpDiscoveryPanel({
               onClick={() => setDiscoveryConnectMode('remote')}
               className={`px-3 py-1.5 text-xs rounded border transition-colors ${
                 discoveryConnectMode === 'remote'
-                  ? 'bg-purple-600 border-purple-500 text-white'
-                  : 'bg-slate-700 border-slate-600 text-slate-300 hover:border-slate-500'
+                  ? 'bg-ink border-ink text-ink-fg'
+                  : 'bg-paper border-control-line text-graphite hover:bg-mist-soft'
               }`}
             >
-              Remote MCP
+              {t('adminUi.remoteMcp')}
             </button>
             <button
               type="button"
               onClick={() => setDiscoveryConnectMode('docker')}
               className={`px-3 py-1.5 text-xs rounded border transition-colors ${
                 discoveryConnectMode === 'docker'
-                  ? 'bg-purple-600 border-purple-500 text-white'
-                  : 'bg-slate-700 border-slate-600 text-slate-300 hover:border-slate-500'
+                  ? 'bg-ink border-ink text-ink-fg'
+                  : 'bg-paper border-control-line text-graphite hover:bg-mist-soft'
               }`}
             >
               Docker
@@ -147,22 +149,22 @@ export default function McpDiscoveryPanel({
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3">
             <label className="block">
-              <span className="text-xs text-slate-400">Server ID</span>
+              <span className="text-xs text-ash">{t('adminUi.serverId')}</span>
               <input
                 type="text"
                 value={discoverForm.server_id}
                 onChange={e => setDiscoverForm(f => ({ ...f, server_id: e.target.value }))}
                 placeholder="my-server"
-                className={`w-full bg-slate-700 border rounded px-2 py-1.5 text-sm mt-1 ${
-                  discoverServerIdHasSpaces ? 'border-red-500' : 'border-slate-600'
+                className={`w-full bg-paper border rounded px-2 py-1.5 text-sm mt-1 ${
+                  discoverServerIdHasSpaces ? 'border-danger-line' : 'border-hairline'
                 }`}
               />
               {discoverServerIdHasSpaces && (
-                <p className="mt-1 text-xs text-red-300">Server ID cannot contain spaces. Use &quot;-&quot; or &quot;_&quot;.</p>
+                <p className="mt-1 text-xs text-danger">{t('adminUi.serverIdCannotContainSpacesUseOr')}</p>
               )}
             </label>
             <label className="block md:col-span-2">
-              <span className="text-xs text-slate-400">Connection Type</span>
+              <span className="text-xs text-ash">{t('adminUi.connectionType')}</span>
               <div className="flex gap-2 mt-1">
                 {(discoveryConnectMode === 'docker'
                   ? ['http', 'streamable-http', 'stdio']
@@ -173,11 +175,11 @@ export default function McpDiscoveryPanel({
                     onClick={() => setDiscoverForm(f => ({ ...f, mode: m }))}
                     className={`px-3 py-1.5 text-xs rounded border transition-colors ${
                       discoverForm.mode === m
-                        ? 'bg-purple-600 border-purple-500 text-white'
-                        : 'bg-slate-700 border-slate-600 text-slate-300 hover:border-slate-500'
+                        ? 'bg-ink border-ink text-ink-fg'
+                        : 'bg-paper border-control-line text-graphite hover:bg-mist-soft'
                     }`}
                   >
-                    {m === 'http' ? 'HTTP (JSON-RPC)' : m === 'streamable-http' ? 'HTTP Streamable' : 'STDIO'}
+                    {m === 'http' ? 'HTTP (JSON-RPC)' : m === 'streamable-http' ? t('adminUi.httpStreamable') : 'STDIO'}
                   </button>
                 ))}
               </div>
@@ -186,35 +188,35 @@ export default function McpDiscoveryPanel({
             {discoveryConnectMode === 'docker' && (
               <div className="md:col-span-3 grid grid-cols-1 md:grid-cols-3 gap-3">
                 <label className="block">
-                  <span className="text-xs text-slate-400">Scope (Docker import)</span>
+                  <span className="text-xs text-ash">{t('adminUi.scopeDockerImport')}</span>
                   <select
                     value={discoverForm.mcp_runtime_scope}
                     onChange={e => setDiscoverForm(f => ({ ...f, mcp_runtime_scope: e.target.value }))}
-                    className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1"
+                    className="w-full bg-paper border border-hairline rounded px-2 py-1.5 text-sm mt-1"
                   >
-                    <option value="project">Project</option>
-                    <option value="tenant">Tenant</option>
+                    <option value="project">{t('adminUi.project')}</option>
+                    <option value="tenant">{t('adminUi.tenantManagement.tenant')}</option>
                   </select>
                 </label>
                 <label className="block">
-                  <span className="text-xs text-slate-400">Container idle timeout (sec)</span>
+                  <span className="text-xs text-ash">{t('adminUi.containerIdleTimeoutSec')}</span>
                   <input
                     type="text"
                     value={discoverForm.mcp_idle_timeout}
                     onChange={e => setDiscoverForm(f => ({ ...f, mcp_idle_timeout: e.target.value }))}
-                    placeholder="empty, -1"
-                    className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1"
+                    placeholder={t('adminUi.empty1')}
+                    className="w-full bg-paper border border-hairline rounded px-2 py-1.5 text-sm mt-1"
                   />
                 </label>
                 <label className="block">
-                  <span className="text-xs text-slate-400">On project complete</span>
+                  <span className="text-xs text-ash">{t('adminUi.onProjectComplete')}</span>
                   <select
                     value={discoverForm.mcp_on_project_complete}
                     onChange={e => setDiscoverForm(f => ({ ...f, mcp_on_project_complete: e.target.value }))}
-                    className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1"
+                    className="w-full bg-paper border border-hairline rounded px-2 py-1.5 text-sm mt-1"
                   >
-                    <option value="remove">Remove</option>
-                    <option value="stop_only">Stop only</option>
+                    <option value="remove">{t('adminUi.remove')}</option>
+                    <option value="stop_only">{t('adminUi.stopOnly')}</option>
                   </select>
                 </label>
               </div>
@@ -223,24 +225,24 @@ export default function McpDiscoveryPanel({
             {(discoverForm.mode === 'http' || discoverForm.mode === 'streamable-http') && (
               <>
                 <label className="block md:col-span-3">
-                  <span className="text-xs text-slate-400">Connection URL</span>
+                  <span className="text-xs text-ash">{t('adminUi.connectionUrl')}</span>
                   <input
                     type="text"
                     value={discoverForm.endpoint}
                     onChange={e => setDiscoverForm(f => ({ ...f, endpoint: e.target.value }))}
                     placeholder={
                       discoveryConnectMode === 'docker'
-                        ? 'Not required for Docker runtime (endpoint is built automatically)'
+                        ? t('adminUi.notRequiredForDockerRuntimeEndpointIs')
                         : (discoverForm.mode === 'streamable-http'
                           ? 'https://api.example.com/mcp'
                           : 'http://mcp-server:8080/mcp')
                     }
                     disabled={discoveryConnectMode === 'docker'}
-                    className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1"
+                    className="w-full bg-paper border border-hairline rounded px-2 py-1.5 text-sm mt-1"
                   />
                 </label>
                 <div className="md:col-span-3">
-                  <span className="text-xs text-slate-400 block mb-1.5">Headers</span>
+                  <span className="text-xs text-ash block mb-1.5">{t('adminUi.headers')}</span>
                   <HeadersEditor
                     headers={discoverForm.headers}
                     onChange={h => setDiscoverForm(f => ({ ...f, headers: h }))}
@@ -251,36 +253,35 @@ export default function McpDiscoveryPanel({
 
             {discoverForm.mode === 'stdio' && (
               <div className="md:col-span-3">
-                <p className="text-xs text-slate-500 mb-2">Docker image or local command</p>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <label className="block">
-                    <span className="text-xs text-slate-400">Docker Image</span>
+                    <span className="text-xs text-ash">{t('adminUi.dockerImage')}</span>
                     <input
                       type="text"
                       value={discoverForm.image}
                       onChange={e => setDiscoverForm(f => ({ ...f, image: e.target.value }))}
                       placeholder="mcp/context7"
-                      className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1"
+                      className="w-full bg-paper border border-hairline rounded px-2 py-1.5 text-sm mt-1"
                     />
                   </label>
                   <label className="block">
-                    <span className="text-xs text-slate-400">Container env vars (KEY=VALUE, ...)</span>
+                    <span className="text-xs text-ash">{t('adminUi.containerEnvVarsKeyValue')}</span>
                     <input
                       type="text"
                       value={discoverForm.docker_env_vars_raw}
                       onChange={e => setDiscoverForm(f => ({ ...f, docker_env_vars_raw: e.target.value }))}
                       placeholder="MCP_TRANSPORT=stdio, API_KEY=xxx"
-                      className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1"
+                      className="w-full bg-paper border border-hairline rounded px-2 py-1.5 text-sm mt-1"
                     />
                   </label>
                   <label className="block md:col-span-2">
-                    <span className="text-xs text-slate-400">Container args (space-separated)</span>
+                    <span className="text-xs text-ash">{t('adminUi.containerArgsSpaceSeparated')}</span>
                     <input
                       type="text"
                       value={discoverForm.docker_cmd_args_raw}
                       onChange={e => setDiscoverForm(f => ({ ...f, docker_cmd_args_raw: e.target.value }))}
                       placeholder="/workspace"
-                      className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1"
+                      className="w-full bg-paper border border-hairline rounded px-2 py-1.5 text-sm mt-1"
                     />
                   </label>
                 </div>
@@ -288,14 +289,14 @@ export default function McpDiscoveryPanel({
             )}
 
             <label className="block">
-              <span className="text-xs text-slate-400">Timeout (sec)</span>
+              <span className="text-xs text-ash">{t('adminUi.timeoutSec')}</span>
               <input
                 type="number"
                 value={discoverForm.timeout_seconds}
                 onChange={e => setDiscoverForm(f => ({ ...f, timeout_seconds: Number(e.target.value) || 30 }))}
                 min={1}
                 max={300}
-                className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1"
+                className="w-full bg-paper border border-hairline rounded px-2 py-1.5 text-sm mt-1"
               />
             </label>
           </div>
@@ -304,52 +305,52 @@ export default function McpDiscoveryPanel({
               type="button"
               onClick={onDiscover}
               disabled={discovering || discoverServerIdHasSpaces}
-              className="px-3 py-1.5 text-xs bg-purple-600 hover:bg-purple-500 rounded disabled:opacity-50"
+              className="px-3 py-1.5 text-xs bg-action text-action-fg hover:bg-action-hover rounded disabled:opacity-50"
             >
-              {discovering ? 'Discovering...' : 'Discover Tools'}
+              {discovering ? t('adminUi.mcpDiscoveryPanel.discovering') : t('adminUi.discoverTools')}
             </button>
             <button
               type="button"
               onClick={onImport}
               disabled={importSaving || discoveredTools.length === 0}
-              className="px-3 py-1.5 text-xs bg-blue-600 hover:bg-blue-500 rounded disabled:opacity-50"
+              className="px-3 py-1.5 text-xs bg-action text-action-fg hover:bg-action-hover rounded disabled:opacity-50"
             >
-              {importSaving ? 'Importing...' : 'Import Selected'}
+              {importSaving ? t('adminUi.importing') : t('adminUi.importSelected')}
             </button>
           </div>
 
           {discoveredTools.length > 0 && (
-            <div className="mt-3 border border-slate-700 rounded">
+            <div className="mt-3 border border-hairline rounded">
               <table className="w-full text-xs">
                 <thead>
-                  <tr className="text-slate-400 border-b border-slate-700">
+                  <tr className="text-ash border-b border-hairline">
                     <th className="px-3 py-2 text-left">
                       <button
                         type="button"
                         onClick={onToggleAllDiscovered}
                         className="underline-offset-2 hover:underline"
-                        title="Click to select or deselect all"
+                        title={t('adminUi.clickToSelectOrDeselectAll')}
                       >
-                        Use
+                        {t('adminUi.use')}
                       </button>
                     </th>
-                    <th className="px-3 py-2 text-left">Tool</th>
-                    <th className="px-3 py-2 text-left">Description</th>
+                    <th className="px-3 py-2 text-left">{t('adminUi.tool')}</th>
+                    <th className="px-3 py-2 text-left">{t('adminUi.description')}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {discoveredTools.map((t, idx) => (
-                    <tr key={t.name} className="border-b border-slate-700/50">
+                    <tr key={t.name} className="border-b border-hairline">
                       <td className="px-3 py-2">
                         <input
                           type="checkbox"
                           checked={!!selectedDiscovered[t.name]}
                           onChange={e => onDiscoveredCheckChange(idx, e.target.checked, e.nativeEvent.shiftKey)}
-                          className="accent-blue-500"
+                          className="accent-ink"
                         />
                       </td>
-                      <td className="px-3 py-2 font-mono">{t.name}</td>
-                      <td className="px-3 py-2 text-slate-400">{entityShortDescription(t) || '—'}</td>
+                      <td className="px-3 py-2 font-mono">{maskBrand(t.name)}</td>
+                      <td className="px-3 py-2 text-ash">{maskBrand(entityShortDescription(t)) || '—'}</td>
                     </tr>
                   ))}
                 </tbody>

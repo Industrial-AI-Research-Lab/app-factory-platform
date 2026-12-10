@@ -1,9 +1,9 @@
 /**
- * Parse Cursor-style ~/.cursor/mcp.json (or Devin-style) into AppFactory
+ * Parse Cursor-style ~/.cursor/mcp.json (or Devin-style) into the app's
  * External MCP discovery form fields.
  *
  * Supported per-server keys (subset of Cursor):
- * - url + optional headers, timeout, transport (AppFactory extension: "http" | "streamable-http")
+ * - url + optional headers, timeout, transport (app-specific extension: "http" | "streamable-http")
  * - command + args + env + timeout (local stdio)
  * - image + args + env + timeout (docker stdio)
  * - disabled, disabledTools (warnings only; not applied to form)
@@ -13,10 +13,12 @@
  * docker_cmd_args = [npx, ...args] unless the image name matches mcp-npx-runner (ENTRYPOINT npx).
  */
 
+import { PRODUCT_NAME } from './brand.js'
+
 /** Public Node image (Docker Hub); no private registry required. Override with org-built mcp-npx-runner if desired. */
 export const DEFAULT_MCP_NPX_DOCKER_IMAGE = 'node:22-bookworm-slim'
 
-/** True when image is built with ENTRYPOINT ["npx"] (e.g. docker/mcp-npx-runner). */
+/** Matches the tag name only: an image built from deploy/mcp-npx-runner is recognised while its tag contains "mcp-npx-runner". */
 function dockerImageUsesNpxEntrypoint(imageTag) {
   return /mcp-npx-runner/i.test(String(imageTag || ''))
 }
@@ -183,7 +185,7 @@ export function cursorEntryToDiscoverForm(serverKey, entry, options = {}) {
   }
   if (Array.isArray(entry.disabledTools) && entry.disabledTools.length > 0) {
     warnings.push(
-      `Preset lists disabledTools (${entry.disabledTools.length}) — AppFactory does not hide tools automatically; disable extras after import.`,
+      `Preset lists disabledTools (${entry.disabledTools.length}) — ${PRODUCT_NAME} does not hide tools automatically; disable extras after import.`,
     )
   }
 
@@ -203,11 +205,12 @@ export function cursorEntryToDiscoverForm(serverKey, entry, options = {}) {
     return { form, warnings }
   }
 
-  if (entry.image && typeof entry.image === 'string') {
+  const image = typeof entry.image === 'string' ? entry.image.trim() : ''
+  if (image) {
     form.mode = 'stdio'
     form.endpoint = ''
     form.headers = []
-    form.image = entry.image.trim()
+    form.image = image
     form.docker_env_vars_raw = envObjectToCommaRaw(entry.env)
     form.docker_cmd_args_raw = argsArrayToRawString(entry.args)
     form.command = ''
@@ -231,14 +234,12 @@ export function cursorEntryToDiscoverForm(serverKey, entry, options = {}) {
         form.command_args_raw = ''
         form.command_env_raw = ''
         warnings.push(
-          'Docker MCP: docker run command converted to image + docker args for AppFactory.',
+          `Docker MCP: docker run command converted to image + docker args for ${PRODUCT_NAME}.`,
         )
         warnings.push(...parsedDocker.warnings)
         return { form, warnings }
       }
-      warnings.push(
-        'docker command found but args do not look like docker run; kept local command mode.',
-      )
+      warnings.push('Could not extract a Docker image from the command.')
     }
     if (runNpxInDocker && cmdLower === 'npx') {
       form.mode = 'stdio'
@@ -273,13 +274,13 @@ export function cursorEntryToDiscoverForm(serverKey, entry, options = {}) {
     form.command_args_raw = argsArrayToRawString(entry.args)
     form.command_env_raw = envObjectToCommaRaw(entry.env)
     warnings.push(
-      'Local stdio command: without Node/Python on the API host the command may be missing; prefer url or docker image in production.',
+      'Direct MCP commands are disabled. Use an HTTP endpoint or a Docker image.',
     )
     return { form, warnings }
   }
 
   throw new Error(
-    'Unknown entry format: need url (HTTP MCP), image (Docker stdio), or command (local stdio).',
+    'Unknown entry format. Set "url" to an HTTP endpoint or "image" to a Docker image.',
   )
 }
 

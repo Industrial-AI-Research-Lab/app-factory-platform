@@ -1,8 +1,11 @@
+import { AUTH_REQUEST_TIMEOUT_MS, assertAuthSession, clearStoredTokens, getAuthSession, sameAuthTokens, storeRefreshedTokens } from './utils_auth.js'
+
+export { AUTH_EVENT_NAME, clearStoredTokens, getStoredAccessToken, getStoredRefreshToken, setStoredTokens } from './utils_auth.js'
+
 // Centralized API base + auth helpers for dev/prod
 const RAW = (import.meta?.env?.VITE_API_BASE || '/api').replace(/\/$/, '')
 
 const TOKEN_REFRESH_SKEW_SECONDS = 30
-export const AUTH_EVENT_NAME = 'AppFactory:auth-updated'
 
 // Ensure the base ends with '/api' when using a full domain; leave '/api' as-is in dev
 function ensureApiSuffix(base) {
@@ -18,10 +21,18 @@ function ensureApiSuffix(base) {
 
 export const API_BASE = ensureApiSuffix(RAW)
 
-/** Normalize FastAPI ``detail`` (string or structured object) for toasts. */
+function validationIssues(detail) {
+  return detail.filter(issue => typeof issue?.msg === 'string' && issue.msg).map(({ msg, type, loc }) => ({
+    msg,
+    type: typeof type === 'string' ? type : undefined,
+    loc: Array.isArray(loc) ? loc.filter(part => typeof part === 'string' || typeof part === 'number') : undefined,
+  }))
+}
+
 export function formatApiDetail(detail) {
   if (detail == null) return 'Request failed'
   if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) return validationIssues(detail).map(issue => issue.msg).join('; ')
   if (typeof detail === 'object') {
     // Structured rejections ship the actionable part in errors[], not
     // message ("Invalid workflow DAG" vs which node is wrong) — keep both.
@@ -60,7 +71,7 @@ export function projectIdFromApiDetail(detail) {
   return String(id)
 }
 
-let refreshPromise = null
+const refreshRequests = new WeakMap()
 
 export function apiUrl(path) {
   if (!path) return API_BASE
@@ -69,71 +80,10 @@ export function apiUrl(path) {
   return `${API_BASE}${p}`
 }
 
-function getStorage() {
-  try {
-    if (typeof localStorage === 'undefined') return null
-    return localStorage
-  } catch {
-    return null
-  }
-}
-
-function dispatchAuthEvent(accessToken, refreshToken, reason = 'updated') {
-  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
-  window.dispatchEvent(
-    new CustomEvent(AUTH_EVENT_NAME, {
-      detail: {
-        access_token: accessToken || null,
-        refresh_token: refreshToken || null,
-        reason,
-      },
-    })
-  )
-}
-
-export function getStoredAccessToken() {
-  const storage = getStorage()
-  if (!storage) return null
-  // Backward compatibility: old key `token`
-  return storage.getItem('access_token') || storage.getItem('token')
-}
-
-export function getStoredRefreshToken() {
-  const storage = getStorage()
-  if (!storage) return null
-  return storage.getItem('refresh_token')
-}
-
-export function setStoredTokens(accessToken, refreshToken, reason = 'updated') {
-  const storage = getStorage()
-  if (!storage) return
-
-  if (accessToken) {
-    storage.setItem('access_token', accessToken)
-    storage.setItem('token', accessToken)
-  } else {
-    storage.removeItem('access_token')
-    storage.removeItem('token')
-  }
-
-  if (refreshToken) {
-    storage.setItem('refresh_token', refreshToken)
-  } else {
-    storage.removeItem('refresh_token')
-  }
-
-  dispatchAuthEvent(accessToken, refreshToken, reason)
-}
-
-export function clearStoredTokens(reason = 'cleared') {
-  setStoredTokens(null, null, reason)
-}
-
-function withAuth(options = {}, tokenOverride = null) {
+function withAuth(options, token) {
   const { headers: rawHeaders, ...rest } = options || {}
   const headers = new Headers(rawHeaders || {})
 
-  const token = tokenOverride || getStoredAccessToken()
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`)
   }
@@ -172,45 +122,50 @@ function isTokenExpiringSoon(token, skewSeconds = TOKEN_REFRESH_SKEW_SECONDS) {
   return Date.now() >= (Number(payload.exp) - skewSeconds) * 1000
 }
 
-async function requestRefresh(refreshToken) {
-  const response = await fetch(apiUrl('/auth/refresh'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ refresh_token: refreshToken }),
-  })
+async function requestRefresh(session) {
+  const previous = { accessToken: session.accessToken, refreshToken: session.refreshToken }
+  try {
+    const response = await fetch(apiUrl('/auth/refresh'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: previous.refreshToken }),
+      signal: AbortSignal.timeout(AUTH_REQUEST_TIMEOUT_MS),
+    })
 
-  if (!response.ok) {
-    throw new Error(`Refresh failed (${response.status})`)
+    if (!response.ok) {
+      const error = new Error(`Refresh failed (${response.status})`)
+      error.status = response.status
+      throw error
+    }
+
+    const payload = await response.json()
+    if (!payload?.access_token) throw new Error('Refresh response missing access token')
+    return storeRefreshedTokens(session, payload.access_token, payload.refresh_token || previous.refreshToken, previous)
+  } catch (err) {
+    assertAuthSession(session)
+    if (!sameAuthTokens(previous, session)) return session.accessToken
+    throw err
   }
-
-  const payload = await response.json()
-  if (!payload?.access_token) {
-    throw new Error('Refresh response missing access token')
-  }
-
-  const nextRefreshToken = payload.refresh_token || refreshToken
-  setStoredTokens(payload.access_token, nextRefreshToken, 'refreshed')
-
-  return payload.access_token
 }
 
-export async function refreshAccessToken() {
-  if (refreshPromise) return refreshPromise
+export async function refreshAccessToken(session = getAuthSession()) {
+  assertAuthSession(session)
+  if (refreshRequests.has(session)) return refreshRequests.get(session)
 
-  const refreshToken = getStoredRefreshToken()
-  if (!refreshToken) {
+  if (!session.refreshToken) {
     throw new Error('Missing refresh token')
   }
 
-  refreshPromise = requestRefresh(refreshToken).finally(() => {
-    refreshPromise = null
+  const request = requestRefresh(session).finally(() => {
+    refreshRequests.delete(session)
   })
-
-  return refreshPromise
+  refreshRequests.set(session, request)
+  return request
 }
 
-export async function getValidAccessToken() {
-  const currentToken = getStoredAccessToken()
+export async function getValidAccessToken({ throwOnTransientError = false } = {}) {
+  const session = getAuthSession()
+  const currentToken = session.accessToken
   if (!currentToken) return null
 
   if (!isTokenExpiringSoon(currentToken)) {
@@ -218,8 +173,15 @@ export async function getValidAccessToken() {
   }
 
   try {
-    return await refreshAccessToken()
-  } catch {
+    const accessToken = await refreshAccessToken(session)
+    assertAuthSession(session)
+    return accessToken
+  } catch (error) {
+    if (getAuthSession() !== session) return null
+    const status = error?.status
+    if (status >= 400 && status < 500 && status !== 408 && status !== 429) return null
+    if (!isTokenExpiringSoon(currentToken, 0)) return currentToken
+    if (throwOnTransientError && session.refreshToken) throw error
     return null
   }
 }
@@ -230,68 +192,77 @@ function redirectToLogin() {
   window.location.href = '/login'
 }
 
-export async function apiFetch(path, options = {}) {
+export async function apiFetch(path, options = {}, {
+  session = getAuthSession(), redirectOnAuthFailure = true,
+} = {}) {
+  assertAuthSession(session)
   const url = apiUrl(path)
+  const refreshable = shouldRefresh(url)
+  const signal = options?.signal
+  const endSession = async (reason, tokens) => {
+    await clearStoredTokens(reason, session, tokens)
+    if (redirectOnAuthFailure && !getAuthSession().accessToken) redirectToLogin()
+  }
 
-  // Preemptive refresh to avoid mid-request expiry.
-  if (shouldRefresh(url)) {
-    const currentToken = getStoredAccessToken()
-    const hasRefreshToken = Boolean(getStoredRefreshToken())
-    if (currentToken && hasRefreshToken && isTokenExpiringSoon(currentToken)) {
-      try {
-        await refreshAccessToken()
-      } catch {
-        // Continue with current token; 401 path below will handle final auth outcome.
-      }
+  if (refreshable && session.refreshToken && isTokenExpiringSoon(session.accessToken)) {
+    try {
+      await refreshAccessToken(session)
+    } catch {
+      // The access token can still be valid during the preemptive refresh window.
     }
   }
 
-  const response = await fetch(url, withAuth(options))
+  assertAuthSession(session)
+  signal?.throwIfAborted()
+  const sent = { accessToken: session.accessToken, refreshToken: session.refreshToken }
+  const response = await fetch(url, withAuth(options, sent.accessToken))
+  assertAuthSession(session)
 
-  if (response.status !== 401 || !shouldRefresh(url)) {
+  if (response.status !== 401 || !refreshable) {
     return response
   }
 
-  if (!getStoredRefreshToken()) {
-    clearStoredTokens('missing-refresh-token')
-    redirectToLogin()
+  if (!session.refreshToken && sameAuthTokens(sent, session)) {
+    await endSession('missing-refresh-token', sent)
     return response
   }
 
+  signal?.throwIfAborted()
+  let attempted = sent
   try {
-    const accessToken = await refreshAccessToken()
-    const retried = await fetch(url, withAuth(options, accessToken))
-
-    if (retried.status === 401) {
-      clearStoredTokens('unauthorized-after-refresh')
-      redirectToLogin()
-    }
-
+    if (sameAuthTokens(sent, session)) await refreshAccessToken(session)
+    assertAuthSession(session)
+    signal?.throwIfAborted()
+    attempted = { accessToken: session.accessToken, refreshToken: session.refreshToken }
+    const retried = await fetch(url, withAuth(options, attempted.accessToken))
+    assertAuthSession(session)
+    if (retried.status === 401 && sameAuthTokens(attempted, session)) await endSession('unauthorized-after-refresh', attempted)
     return retried
   } catch (err) {
-    // Only AbortError skips logout; signal.aborted alone can hide a real refresh failure.
-    if (err?.name === 'AbortError') {
-      throw err
-    }
-    clearStoredTokens('refresh-failed')
-    redirectToLogin()
+    assertAuthSession(session)
+    if (err.name === 'AbortError' || (signal?.aborted && err === signal.reason)) throw err
+    if (!redirectOnAuthFailure && err.status !== 401 && err.status !== 403) throw err
+    if (sameAuthTokens(attempted, session)) await endSession('refresh-failed', attempted)
     return response
   }
 }
 
-/** apiFetch + JSON body, raising the API `detail` so callers can toast it. */
+export function createApiError(status, body, fallbackMessage = `Server error (${status})`) {
+  const detail = Array.isArray(body?.detail) ? validationIssues(body.detail) : body?.detail
+  const message = body == null ? fallbackMessage : formatApiDetail(detail) || fallbackMessage
+  const code = detail?.code ?? body?.code
+  const params = detail?.params ?? body?.params
+  return Object.assign(new Error(message), { status, code, params, detail })
+}
+
+export async function readApiError(response, fallbackMessage) {
+  const body = await response.json().catch(() => null)
+  return createApiError(response.status, body, fallbackMessage)
+}
+
 export async function apiJson(path, options) {
   const res = await apiFetch(path, options)
-  if (!res.ok) {
-    let detail = `Server error (${res.status})`
-    try {
-      const body = await res.json()
-      detail = formatApiDetail(body?.detail) || detail
-    } catch {
-      /* body may be empty or non-JSON */
-    }
-    throw new Error(detail)
-  }
+  if (!res.ok) throw await readApiError(res)
   return res.json()
 }
 
@@ -310,6 +281,7 @@ export async function presignedDownloadUrl(path) {
   return url
 }
 
+// The link is a signed storage address, or a path on this API that carries its own token.
 export async function openPresignedDownload(path) {
-  window.open(await presignedDownloadUrl(path), '_blank', 'noopener,noreferrer')
+  window.open(apiUrl(await presignedDownloadUrl(path)), '_blank', 'noopener,noreferrer')
 }

@@ -1,11 +1,11 @@
 /** Read-only file preview helpers shared by the artifact viewers. */
-import { apiJson } from '../utils_api'
-import { fileExtension } from './attachmentFiles'
+import { apiJson } from '../utils_api.js'
+import { fileExtension } from './attachmentFiles.js'
 
 /** Keep in sync with TEXT_PREVIEW_EXTENSIONS / OFFICE_PREVIEW_EXTENSIONS in file_attachments.py. */
 const TEXT_EXTENSIONS = new Set([
-  '.txt', '.md', '.py', '.json', '.csv', '.js', '.jsx', '.ts', '.tsx',
-  '.yml', '.yaml', '.html', '.css', '.sh',
+  '.txt', '.md', '.py', '.json', '.geojson', '.jsonl', '.csv', '.js', '.jsx', '.ts', '.tsx',
+  '.yml', '.yaml', '.html', '.j2', '.css', '.sh',
 ])
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg'])
 const PDF_EXTENSIONS = new Set(['.pdf'])

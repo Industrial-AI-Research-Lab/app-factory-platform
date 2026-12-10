@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <style>
+      html { color-scheme: dark; }
+      html, body, #editor { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+      .monaco-editor .suggest-widget .monaco-list .monaco-list-row.focused > .contents > .main > .right > .details-label {
+        opacity: 1;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="editor"></div>
+    <script type="module" src="/src/localization/monacoFrame.js"></script>
+  </body>
+</html>

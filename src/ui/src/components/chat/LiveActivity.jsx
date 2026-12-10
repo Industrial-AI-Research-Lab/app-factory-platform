@@ -1,21 +1,24 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { ChevronDown, ChevronRight, Clock, Loader, Brain } from 'lucide-react'
 import { summarizeEvent, iconForEvent, labelClassForEvent, isApprovalWait, isInProgress } from './eventHelpers'
+import { incompleteReplyLabel } from '../../utils/incompleteReply'
+import { maskBrand } from '../../utils/brand'
+import { useTranslation } from '../../localization/useTranslation'
 
 function formatAgentName(agentId) {
   if (!agentId) return null
   const base = agentId.split('@')[0].replace(/_\d+$/, '')
-  return base.split('_').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ')
+  return maskBrand(base.split('_').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' '))
 }
 
 // Compact stopwatch label: 1s, 47s, 1m 12s, 12m 4s. Used everywhere we
 // show elapsed time so the format is consistent.
-function formatElapsed(ms) {
+function formatElapsed(ms, t) {
   const total = Math.max(0, Math.floor(ms / 1000))
-  if (total < 60) return `${total}s`
+  if (total < 60) return t('projectsUi.liveActivity.elapsedSeconds', { seconds: total })
   const m = Math.floor(total / 60)
   const s = total % 60
-  return `${m}m ${s}s`
+  return t('projectsUi.liveActivity.elapsedMinutes', { minutes: m, seconds: s })
 }
 
 // useProjectEvents.js:166 stamps `e.timestamp = new Date()` at the moment
@@ -56,6 +59,7 @@ export default function LiveActivity({
   isLoading,
   isPrefillResume
 }) {
+  const t = useTranslation()
   // ALL per-agent display state is DERIVED from events, not stored.
   //
   // History: this component used to keep three useState dicts (agentsThinking,
@@ -130,6 +134,7 @@ export default function LiveActivity({
           reason: 'provider_retry',
           attempt: e?.data?.attempt,
           maxAttempts: e?.data?.max_attempts,
+          notice: incompleteReplyLabel(type, e?.data, t),
         }
       } else if (type === 'agent.streaming.thinking.delta' && aid) {
         delete pending[aid]
@@ -217,7 +222,7 @@ export default function LiveActivity({
     }
 
     return { agentsThinking: thinking, agentsWriting: writing, agentsPending: pending }
-  }, [recentEvents])
+  }, [recentEvents, t])
 
   // User-toggled expansion for collapsed thought bubbles. Separate from the
   // derived state above because the user choice is local and shouldn't be
@@ -395,7 +400,7 @@ export default function LiveActivity({
         const t = list[i]?.type || ''
         const aid = list[i]?.data?.agent_id
         if (aid && (phase2_agentMovedOnAt.get(aid) ?? -1) > i) continue
-        if (t === 'agent.streaming.round.retry') return list[i]
+        if (t === 'agent.streaming.round.retry' || t === 'agent.streaming.reply.incomplete') return list[i]
         if (t === 'agent.streaming.error' || t === 'agent.streaming.tool_call.error') return list[i]
         if (t === 'agent.streaming.tool_call.executing' || t === 'agent.streaming.tool_call.start' || t === 'agent.streaming.tool_call.result') return list[i]
         if (t === 'tool_executed') return list[i]
@@ -590,28 +595,28 @@ export default function LiveActivity({
     if (hasAgentActivity) return null
     // No "awaiting your reply" branch here on purpose. See the long comment
     // in ChatInterface.jsx where the heuristic was removed: the requirements
-    // workflow auto-runs human_expert (workflows.json:11) immediately after
+    // workflow auto-runs human_expert immediately after
     // the gatherer's questions card, so an inferred-from-message "awaiting"
     // state is wrong by definition. The only real user gate is
     // approval_requested → pendingApproval below.
-    if (currentItem) return { icon: iconForEvent(currentItem), label: summarizeEvent(currentItem, project), cls: labelClassForEvent(currentItem) }
-    if (pendingApproval) return { icon: <Clock className="w-4 h-4 text-amber-300" />, label: 'Awaiting approval', cls: 'text-amber-300' }
-    if (status === 'creating') return { icon: <Loader className="w-4 h-4 text-blue-400 animate-spin" />, label: 'Starting...', cls: 'text-slate-200' }
+    if (currentItem) return { icon: iconForEvent(currentItem), label: maskBrand(summarizeEvent(currentItem, project, t)), cls: labelClassForEvent(currentItem) }
+    if (pendingApproval) return { icon: <Clock className="w-4 h-4 text-warning" />, label: t('chat.live.awaitingApproval'), cls: 'text-warning' }
+    if (status === 'creating') return { icon: <Loader className="w-4 h-4 text-info animate-spin" />, label: t('chat.live.starting'), cls: 'text-ink' }
     // Project is running but nothing concrete to display — surface phase
     // context with a spinner so the user can tell the system is working
     // through a transition rather than stalled. Only reached when no agent
     // panel is up; otherwise the panel above is the truth.
     if (projectIsRunning) {
       const phaseLabel = phaseLower
-        ? `${phaseLower.charAt(0).toUpperCase()}${phaseLower.slice(1)}…`
-        : 'Working…'
-      return { icon: <Loader className="w-4 h-4 text-blue-400 animate-spin" />, label: phaseLabel, cls: 'text-slate-200' }
+        ? `${t(`projects.phases.${phaseLower}`, { defaultValue: maskBrand(phaseLower.charAt(0).toUpperCase() + phaseLower.slice(1)) })}…`
+        : t('chat.live.working')
+      return { icon: <Loader className="w-4 h-4 text-info animate-spin" />, label: phaseLabel, cls: 'text-ink' }
     }
-    if (isIdleInitialized) return { icon: <Clock className="w-4 h-4 text-slate-400" />, label: isPrefillResume ? 'Ready — edit and Send' : 'Ready', cls: 'text-slate-400' }
-    if (status === 'completed') return { icon: <Clock className="w-4 h-4 text-emerald-300" />, label: 'Project completed', cls: 'text-emerald-300' }
-    if (status === 'cancelled') return { icon: <Clock className="w-4 h-4 text-slate-400" />, label: 'Project cancelled', cls: 'text-slate-400' }
-    if (status === 'failed') return { icon: <Clock className="w-4 h-4 text-red-400" />, label: 'Project failed', cls: 'text-red-300' }
-    return { icon: <Clock className="w-4 h-4 text-slate-400" />, label: 'Idle', cls: 'text-slate-400' }
+    if (isIdleInitialized) return { icon: <Clock className="w-4 h-4 text-ash" />, label: t(isPrefillResume ? 'chat.live.readyToSend' : 'projects.status.ready'), cls: 'text-ash' }
+    if (status === 'completed') return { icon: <Clock className="w-4 h-4 text-success" />, label: t('projects.status.completed'), cls: 'text-success' }
+    if (status === 'cancelled') return { icon: <Clock className="w-4 h-4 text-ash" />, label: t('projects.status.cancelled'), cls: 'text-ash' }
+    if (status === 'failed') return { icon: <Clock className="w-4 h-4 text-danger" />, label: t('projects.status.failed'), cls: 'text-danger' }
+    return { icon: <Clock className="w-4 h-4 text-ash" />, label: t('chat.live.idle'), cls: 'text-ash' }
   }
 
   const currentStatus = getCurrentStatus()
@@ -640,8 +645,8 @@ export default function LiveActivity({
   return (
     <div className={`flex gap-4 ${hasAnyThinking || hasAnyPending ? 'items-start' : 'items-center'}`}>
       {/* AI avatar */}
-      <div className="flex-shrink-0 w-10 h-10 rounded-full bg-gradient-to-br from-blue-600 to-purple-600 flex items-center justify-center text-sm font-semibold text-white">
-        AI
+      <div className="flex-shrink-0 w-10 h-10 rounded-full bg-violet-soft flex items-center justify-center text-sm font-semibold text-violet">
+        {t('projectsUi.liveActivity.ai')}
       </div>
 
       <div className="flex-1 min-w-0">
@@ -653,26 +658,26 @@ export default function LiveActivity({
         {hasAnyPending && (
           <div className="mb-2 space-y-2">
             {Object.entries(agentsPending).map(([aid, state]) => (
-              <div key={`pending-${aid}`} className="bg-slate-800/50 rounded-lg p-3 border border-purple-700/40">
+              <div key={`pending-${aid}`} className="bg-paper rounded-lg p-3 border border-violet-line">
                 <div className="flex items-center gap-2 mb-1">
-                  <Loader className="w-4 h-4 text-purple-400 animate-spin" />
-                  <span className="text-xs text-purple-300">
-                    {formatAgentName(aid)} is processing...
+                  <Loader className="w-4 h-4 text-violet animate-spin" />
+                  <span className="text-xs text-violet">
+                    {t('chat.live.processing', { agent: formatAgentName(aid) })}
                   </span>
                   {state.startedAt && (
-                    <span className="text-sm font-mono font-semibold text-purple-200 tabular-nums">
-                      [{formatElapsed(Date.now() - state.startedAt)}]
+                    <span className="text-sm font-mono font-semibold text-violet tabular-nums">
+                      [{formatElapsed(Date.now() - state.startedAt, t)}]
                     </span>
                   )}
                 </div>
-                <div className="text-[11px] text-slate-400 italic">
-                  {state.reason === 'provider_retry'
+                <div className={`text-xs italic ${state.notice ? 'text-warning' : 'text-ash'}`}>
+                  {state.notice || (state.reason === 'provider_retry'
                     ? (
                       state.attempt != null && state.maxAttempts != null
-                        ? `Provider retry ${state.attempt}/${state.maxAttempts} — waiting for next stream attempt.`
-                        : 'Provider retry — waiting for next stream attempt.'
+                        ? t('projectsUi.liveActivity.retryAttempt', { attempt: state.attempt, max: state.maxAttempts })
+                        : t('projectsUi.liveActivity.providerRetryWaitingForNextStreamAttempt')
                     )
-                    : 'Waiting for first response chunk from upstream model.'}
+                    : t('projectsUi.liveActivity.waitingForFirstResponseChunkFromUpstreamModel'))}
                 </div>
               </div>
             ))}
@@ -682,22 +687,22 @@ export default function LiveActivity({
         {sortedAgents.length > 0 && (
           <div className="mb-2 space-y-2">
             {concurrentCount > 1 && (
-              <div className="text-[11px] text-purple-300/80 font-mono uppercase tracking-wide">
-                {concurrentCount} agents thinking in parallel
+              <div className="text-xs text-violet font-mono uppercase tracking-wide">
+                {t('projectsUi.liveActivity.parallelThinking', { agents: concurrentCount })}
               </div>
             )}
             {sortedAgents.map(([aid, state]) => (
               <div key={aid}>
                 {state.status === 'thinking' ? (
-                  <div className="bg-slate-800/50 rounded-lg p-3 border border-slate-700/60">
+                  <div className="bg-paper rounded-lg p-3 border border-hairline">
                     <div className="flex items-center gap-2 mb-2">
-                      <Loader className="w-4 h-4 text-purple-400 animate-spin" />
-                      <span className="text-xs text-purple-300">
-                        {formatAgentName(aid)} thinking...
+                      <Loader className="w-4 h-4 text-violet animate-spin" />
+                      <span className="text-xs text-violet">
+                        {t('chat.live.thinking', { agent: formatAgentName(aid) })}
                       </span>
                       {state.startedAt && (
-                        <span className="text-sm font-mono font-semibold text-purple-200 tabular-nums">
-                          [{formatElapsed(Date.now() - state.startedAt)}]
+                        <span className="text-sm font-mono font-semibold text-violet tabular-nums">
+                          [{formatElapsed(Date.now() - state.startedAt, t)}]
                         </span>
                       )}
                     </div>
@@ -705,9 +710,9 @@ export default function LiveActivity({
                       ref={el => { if (el) scrollRefsRef.current[aid] = el }}
                       className={`${concurrentCount > 1 ? 'h-24' : 'h-32'} overflow-y-auto`}
                     >
-                      <div className="text-sm text-slate-300 whitespace-pre-wrap break-words">
-                        {state.content}
-                        <span className="animate-pulse text-purple-400">▌</span>
+                      <div className="text-sm text-graphite whitespace-pre-wrap break-words">
+                        {maskBrand(state.content)}
+                        <span className="animate-pulse text-violet">▌</span>
                       </div>
                     </div>
                   </div>
@@ -717,15 +722,15 @@ export default function LiveActivity({
                     onClick={() => toggleExpanded(aid)}
                     className="text-left w-full"
                   >
-                    <div className="flex items-center gap-2 text-xs text-purple-300 hover:text-purple-200">
+                    <div className="flex items-center gap-2 text-xs text-violet">
                       <Brain className="w-3 h-3" />
-                      <span>{formatAgentName(aid)} thought for <span className="font-mono font-semibold text-purple-200">[{state.thinkingTime}s]</span></span>
+                      <span>{t('projectsUi.liveActivity.thoughtFor', { agent: formatAgentName(aid), seconds: state.thinkingTime })}</span>
                       {isExpanded(aid) ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
                     </div>
                     {isExpanded(aid) && (
-                      <div className="mt-2 bg-slate-800/50 rounded-lg p-3 max-h-48 overflow-y-auto">
-                        <div className="text-sm text-slate-300 whitespace-pre-wrap break-words">
-                          {state.content}
+                      <div className="mt-2 bg-paper border border-hairline rounded-lg p-3 max-h-48 overflow-y-auto">
+                        <div className="text-sm text-graphite whitespace-pre-wrap break-words">
+                          {maskBrand(state.content)}
                         </div>
                       </div>
                     )}
@@ -743,20 +748,20 @@ export default function LiveActivity({
         {Object.entries(agentsWriting).length > 0 && (
           <div className="mb-2 space-y-2">
             {Object.entries(agentsWriting).length > 1 && (
-              <div className="text-[11px] text-emerald-300/80 font-mono uppercase tracking-wide">
-                {Object.entries(agentsWriting).length} agents writing in parallel
+              <div className="text-xs text-success font-mono uppercase tracking-wide">
+                {t('projectsUi.liveActivity.parallelWriting', { agents: Object.entries(agentsWriting).length })}
               </div>
             )}
             {Object.entries(agentsWriting).map(([aid, state]) => (
-              <div key={`writing-${aid}`} className="bg-slate-800/50 rounded-lg p-3 border border-emerald-700/40">
+              <div key={`writing-${aid}`} className="bg-paper rounded-lg p-3 border border-success-line">
                 <div className="flex items-center gap-2 mb-2">
-                  <Loader className="w-4 h-4 text-emerald-400 animate-spin" />
-                  <span className="text-xs text-emerald-300">
-                    {formatAgentName(aid)} writing output...
+                  <Loader className="w-4 h-4 text-success animate-spin" />
+                  <span className="text-xs text-success">
+                    {t('chat.live.writing', { agent: formatAgentName(aid) })}
                   </span>
                   {state.startedAt && (
-                    <span className="text-sm font-mono font-semibold text-emerald-200 tabular-nums">
-                      [{formatElapsed(Date.now() - state.startedAt)}]
+                    <span className="text-sm font-mono font-semibold text-success tabular-nums">
+                      [{formatElapsed(Date.now() - state.startedAt, t)}]
                     </span>
                   )}
                 </div>
@@ -764,9 +769,9 @@ export default function LiveActivity({
                   ref={el => { if (el) writingScrollRefsRef.current[aid] = el }}
                   className={`${Object.entries(agentsWriting).length > 1 ? 'h-24' : 'h-32'} overflow-y-auto`}
                 >
-                  <div className="text-sm text-slate-300 whitespace-pre-wrap break-words font-mono">
-                    {state.content}
-                    <span className="animate-pulse text-emerald-400">▌</span>
+                  <div className="text-sm text-graphite whitespace-pre-wrap break-words font-mono">
+                    {maskBrand(state.content)}
+                    <span className="animate-pulse text-success">▌</span>
                   </div>
                 </div>
               </div>
@@ -784,8 +789,8 @@ export default function LiveActivity({
             {statusIcon}
             <span className={statusCls}>{statusLabel}</span>
             {showStatusElapsed && (
-              <span className="text-sm font-mono font-semibold text-slate-200 tabular-nums">
-                [{formatElapsed(statusElapsedMs)}]
+              <span className="text-sm font-mono font-semibold text-ink tabular-nums">
+                [{formatElapsed(statusElapsedMs, t)}]
               </span>
             )}
           </div>

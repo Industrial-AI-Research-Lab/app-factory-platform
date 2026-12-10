@@ -17,9 +17,8 @@ from collections import defaultdict
 from typing import Any, List, Optional, Union
 from urllib.parse import urlparse
 
-import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from tools.mcp_endpoint_policy import (
     is_allowlisted_mcp_hostname,
@@ -29,11 +28,11 @@ from tools.mcp_endpoint_policy import (
 
 from api.deps import get_storage, get_orchestrator, get_external_mcp_manager
 from api.runtime_sync import sync_runtime_after_config_change
+from api.secret_config_route import SecretConfigRoute
 from api.auth.middleware import require_role
 from api.auth.tenant_context import TenantContext, get_tenant_context
-from config.configuration_cow import prepare_configuration_cow_update
-from config.configuration_resolution import resolve_tenant_config_for_read
 from api.auth.mcp_export_key import get_tenant_context_for_cursor_json_http_export
+from config.tool_configuration_schema import tool_doc_visible_for_tenant
 from schemas.configuration_schemas import (
     ENTITY_DESCRIPTION_FIELDS,
     ToolConfigurationCreate,
@@ -55,6 +54,9 @@ from schemas.configuration_schemas import (
     McpServerConnectionUpdateResponse,
     MCPHeaderPair,
     A2AAuthConfig,
+    IntegrationAuthEnvError,
+    reject_auth_env_references,
+    AUTH_ENV_FIELDS,
     AUTH_SECRET_FIELDS,
     sync_entity_descriptions_for_save,
 )
@@ -65,9 +67,13 @@ from schemas.tenant_schemas import (
 from tools.external_mcp import (
     ExternalMCPClient,
     ExternalMCPConfig,
+    MCPDirectCommandDisabledError,
+    connect_failure_is_retriable,
     format_mcp_user_message,
+    selects_direct_mcp_command,
     stdio_docker_container_name,
     stdio_docker_remove_force,
+    validate_mcp_runtime_launch,
 )
 from storage.tool_doc_storage import (
     McpToolInsertConflict,
@@ -86,11 +92,17 @@ from tools.mcp_wizard_cleanup import (
     mark_server_wizard_cleanup_pending,
 )
 from tools.mcp_runtime_headers import runtime_headers_dict
+from tools.mcp_request_cap import REQUEST_CAP_FIELD, request_cap_bytes
 from tools.mcp_auth import build_mcp_auth
-from integrations.a2a_auth import validate_auth_env_vars
+from integrations.a2a_auth import validate_stored_auth
 from tools.mcp_server_lifecycle import McpLifecycleConflict, McpServerLifecycle, McpServerNotFound
+from tools.mcp_tool_annotations import METADATA_KEY as MCP_ANNOTATIONS_KEY
+from tools.mcp_tool_annotations import listed_annotations
 from tools.mcp_tool_ids import (
+    MCP_SEGMENT_ID_RE,
+    _tenant_matches,
     _tenant_owns_doc,
+    is_reserved_mcp_server_id,
     mcp_public_tool_id,
     mcp_public_tool_id_from_doc,
     mcp_rpc_name_from_doc,
@@ -106,6 +118,31 @@ SYSTEM_TENANT_ID = "__system__"
 DEFAULT_EXTERNAL_MCP_IMAGE = "node:22-bookworm-slim"
 _MCP_TOOL_NAME_SAFE = re.compile(r"^[a-zA-Z0-9_-]+$")
 _MCP_SERVER_ID_SAFE = re.compile(r"^[a-zA-Z0-9_-]+$")
+_BUILTIN_ROOT_ONLY_DETAIL = "Built-in tools are managed by root"
+_BUILTIN_SYSTEM_CATALOG_DETAIL = (
+    "Built-in tools exist only in the System catalog (__system__)"
+)
+_BUILTIN_IMMUTABLE_DETAIL = (
+    "Built-in tool name and parameter schema are bound to code and cannot be changed"
+)
+
+
+def _require_root_for_builtin(
+    ctx: TenantContext, existing: dict | None = None
+) -> None:
+    if not ctx.is_root:
+        raise HTTPException(status_code=403, detail=_BUILTIN_ROOT_ONLY_DETAIL)
+    if existing is not None and _doc_tenant_id_exact(existing) != SYSTEM_TENANT_ID:
+        raise HTTPException(status_code=404, detail=_BUILTIN_SYSTEM_CATALOG_DETAIL)
+
+
+def _reject_builtin_name_or_schema_change(existing: dict, updates: dict) -> None:
+    if "name" in updates and updates["name"] != existing.get("name"):
+        raise HTTPException(status_code=400, detail=_BUILTIN_IMMUTABLE_DETAIL)
+    from config.tool_configuration_schema import incoming_builtin_parameters_drift
+
+    if incoming_builtin_parameters_drift(existing, updates):
+        raise HTTPException(status_code=400, detail=_BUILTIN_IMMUTABLE_DETAIL)
 
 
 def _normalize_tool_doc_for_storage(doc: dict) -> None:
@@ -393,34 +430,82 @@ def _mask_secret_value(raw: object) -> str:
     return value[:4] + "***" + value[-4:] if len(value) > 8 else "***"
 
 
-def _mask_external_mcp_auth(doc: dict) -> dict:
-    """Return a copy of a tool doc with directly-stored MCP auth secrets masked (contract 5).
+def _masked_headers(raw: object) -> object:
+    # Header names are free-form (a gateway key arrives as `X-Api-Key` as often as
+    # `Authorization`), so every header value is masked, not a fixed list of names.
+    # Env values of stdio/docker servers are not masked anywhere (ADR-0013 amendment).
+    if isinstance(raw, dict):
+        return {name: _mask_secret_value(value) if value else value for name, value in raw.items()}
+    if isinstance(raw, list):
+        return [
+            {**h, "value": _mask_secret_value(h["value"])}
+            if isinstance(h, dict) and h.get("value")
+            else h
+            for h in raw
+        ]
+    return raw
 
-    Never mutates the stored/cached doc: copies each level it touches down to ``auth``. The
-    ``*_env`` fields are variable NAMES, not secrets, and are left as-is. Field list is the
-    same ``AUTH_SECRET_FIELDS`` A2A masks, so the two cannot drift apart.
-    """
+
+def _mcp_json_for_response(raw: str, tenant_id: str) -> str:
+    try:
+        parsed = json_loads_lenient(raw)
+    except Exception as exc:
+        logger.warning(
+            "[CONFIG-API] [CURSOR_JSON] tenant_id=%s — stored mcp.json does not parse, returned"
+            " as stored without header masking: %s",
+            tenant_id,
+            exc,
+        )
+        return raw
+    servers = parsed.get("mcpServers") if isinstance(parsed, dict) else None
+    if not isinstance(servers, dict):
+        return raw
+    masked = {
+        sid: {**entry, "headers": _masked_headers(entry["headers"])}
+        if isinstance(entry, dict) and "headers" in entry
+        else entry
+        for sid, entry in servers.items()
+    }
+    return json.dumps({**parsed, "mcpServers": masked}, ensure_ascii=False, indent=2)
+
+
+def _mcp_json_servers_with_stored_headers(servers: dict, stored_servers: dict) -> dict:
+    out = {}
+    for sid, entry in servers.items():
+        if isinstance(entry, dict) and "headers" in entry:
+            stored_entry = stored_servers.get(sid) if isinstance(stored_servers, dict) else None
+            stored = runtime_headers_dict(stored_entry) if isinstance(stored_entry, dict) else None
+            entry = {**entry, "headers": _restored_headers(entry["headers"], stored or {})}
+        out[sid] = entry
+    return out
+
+
+def _mask_external_mcp_secrets(doc: dict) -> dict:
+    """Never mutates the stored/cached doc: copies each level it touches. The ``*_env`` fields are
+    variable NAMES, not secrets, and are left as-is. Field list is the same
+    ``AUTH_SECRET_FIELDS`` A2A masks, so the two cannot drift apart."""
     meta = doc.get("metadata")
     if not isinstance(meta, dict):
         return doc
     rt = meta.get("external_mcp")
     if not isinstance(rt, dict):
         return doc
+    masked_rt = dict(rt)
     auth = rt.get("auth")
-    if not isinstance(auth, dict) or not any(auth.get(f) for f in AUTH_SECRET_FIELDS):
-        return doc
-    masked_auth = dict(auth)
-    for f in AUTH_SECRET_FIELDS:
-        if masked_auth.get(f):
-            masked_auth[f] = _mask_secret_value(masked_auth[f])
-    return {**doc, "metadata": {**meta, "external_mcp": {**rt, "auth": masked_auth}}}
+    if isinstance(auth, dict) and any(auth.get(f) for f in AUTH_SECRET_FIELDS):
+        masked_auth = dict(auth)
+        for f in AUTH_SECRET_FIELDS:
+            if masked_auth.get(f):
+                masked_auth[f] = _mask_secret_value(masked_auth[f])
+        masked_rt["auth"] = masked_auth
+    if "headers" in rt:
+        masked_rt["headers"] = _masked_headers(rt["headers"])
+    return {**doc, "metadata": {**meta, "external_mcp": masked_rt}}
 
 
-def _auth_from_metadata(metadata: object) -> dict | None:
-    """The ``external_mcp.auth`` block within a metadata dict, or None."""
+def _auth_from_metadata(metadata: object) -> object:
     rt = metadata.get("external_mcp") if isinstance(metadata, dict) else None
-    auth = rt.get("auth") if isinstance(rt, dict) else None
-    return auth if isinstance(auth, dict) else None
+    return rt.get("auth") if isinstance(rt, dict) else None
 
 
 def _external_mcp_timeout_from_metadata(metadata: object) -> float | None:
@@ -435,23 +520,53 @@ def _external_mcp_timeout_from_metadata(metadata: object) -> float | None:
         return None
 
 
-def _validate_external_mcp_auth_or_400(metadata: object) -> None:
-    """Reject an invalid ``metadata.external_mcp.auth`` at save time (contract 1).
-
-    Catches the same misconfigurations the discover route does — a malformed auth block
-    (e.g. oauth2 without token_url) or a secret ``*_env`` that isn't set — so a config that
-    would fail mid-run is refused at save with a clear reason, not stored to fail later.
-    """
-    if not isinstance(metadata, dict):
+async def _validate_external_mcp_save_or_400(
+    runtime: dict,
+    *,
+    tenant_id: str,
+    server_id: str,
+    previous: dict | None = None,
+    validated_endpoints: set[str] | None = None,
+) -> None:
+    if (
+        previous is not None
+        and _mcp_server_runtime_signature(runtime) == _mcp_server_runtime_signature(previous)
+    ):
         return
-    rt = metadata.get("external_mcp")
-    auth = rt.get("auth") if isinstance(rt, dict) else None
-    if not auth:
+    mode = str(runtime.get("mode") or "").strip().lower()
+    try:
+        validate_mcp_runtime_launch(
+            tenant_id=tenant_id,
+            server_id=server_id,
+            mode=mode if mode in ("stdio", "http", "streamable-http") else "auto",
+            endpoint=str(runtime.get("endpoint") or ""),
+            image=str(runtime.get("image") or ""),
+            command=str(runtime.get("command") or ""),
+        )
+        if _is_network_mode_runtime(runtime):
+            endpoint = str(runtime.get("endpoint") or "").strip()
+            if (
+                previous is not None
+                and endpoint == str(previous.get("endpoint") or "").strip()
+                and _is_network_mode_runtime(previous)
+            ):
+                return
+            if validated_endpoints is None or endpoint not in validated_endpoints:
+                await _validate_http_endpoint_or_raise(endpoint)
+                if validated_endpoints is not None:
+                    validated_endpoints.add(endpoint)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _validate_external_mcp_auth_or_400(metadata: object) -> None:
+    auth = _auth_from_metadata(metadata)
+    if auth is None:
         return
     try:
-        auth_config = auth if isinstance(auth, A2AAuthConfig) else A2AAuthConfig(**auth)
-        validate_auth_env_vars(auth_config)
-    except (ValidationError, ValueError) as exc:
+        reject_auth_env_references(auth)
+        A2AAuthConfig.model_validate(auth)
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"Invalid external MCP auth: {exc}") from exc
 
 
@@ -495,32 +610,81 @@ def _validate_external_mcp_timeout_or_400(metadata: object, ceiling: int) -> Non
         )
 
 
-def _restore_masked_external_mcp_auth(incoming_metadata: object, existing_metadata: object) -> None:
-    """Restore round-tripped masked auth secrets on update, in place on the incoming metadata.
+def _carries_secret_mask(value: object) -> bool:
+    return isinstance(value, str) and "***" in value
 
-    A GET masks direct secrets (``token``/``client_secret``/``refresh_token``) to ``abcd***wxyz``;
-    a client that PUTs that masked value back means "keep the stored secret", not "set it to the
-    literal mask". Swap each still-masked field for the real stored value. Same rule as the A2A
-    update route; the ``*_env`` names are never masked, so never restored.
-    """
+
+def _restored_headers(incoming: object, stored: dict[str, str]) -> object:
+    def keep(name: str, value: object) -> object:
+        if not _carries_secret_mask(value):
+            return value
+        if name not in stored:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Header '{name}' carries a masked value but has no stored value to keep; "
+                    f"enter the real value"
+                ),
+            )
+        return stored[name]
+
+    if isinstance(incoming, dict):
+        return {name: keep(str(name).strip(), value) for name, value in incoming.items()}
+    if isinstance(incoming, list):
+        return [
+            {**h, "value": keep(str(h.get("name") or "").strip(), h.get("value"))}
+            if isinstance(h, dict)
+            else h
+            for h in incoming
+        ]
+    return incoming
+
+
+def _reject_masked_external_mcp_secrets_or_400(metadata: object) -> None:
+    rt = metadata.get("external_mcp") if isinstance(metadata, dict) else None
+    if not isinstance(rt, dict):
+        return
+    auth = rt.get("auth")
+    if isinstance(auth, dict):
+        for f in AUTH_SECRET_FIELDS:
+            if _carries_secret_mask(auth.get(f)):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Auth field '{f}' carries a masked value but has no stored value to keep; "
+                        f"enter the real value"
+                    ),
+                )
+    if "headers" in rt:
+        _restored_headers(rt["headers"], {})
+
+
+def _restore_masked_external_mcp_secrets(
+    incoming_metadata: object, existing_metadata: object
+) -> None:
+    """Swap auth secrets and header values that still carry the GET mask (``abcd***wxyz``) for
+    the stored ones (headers matched by name), in place on ``incoming_metadata``. A masked auth
+    field with no stored value becomes None; a masked header with no stored value raises HTTP 400."""
     inc_rt = incoming_metadata.get("external_mcp") if isinstance(incoming_metadata, dict) else None
-    inc_auth = inc_rt.get("auth") if isinstance(inc_rt, dict) else None
-    if not isinstance(inc_auth, dict):
+    if not isinstance(inc_rt, dict):
         return
     ex_rt = existing_metadata.get("external_mcp") if isinstance(existing_metadata, dict) else None
-    ex_auth = ex_rt.get("auth") if isinstance(ex_rt, dict) else None
-    ex_auth = ex_auth if isinstance(ex_auth, dict) else {}
-    for f in AUTH_SECRET_FIELDS:
-        v = inc_auth.get(f)
-        if isinstance(v, str) and "***" in v:
-            inc_auth[f] = ex_auth.get(f)
+    ex_rt = ex_rt if isinstance(ex_rt, dict) else {}
+    inc_auth = inc_rt.get("auth")
+    if isinstance(inc_auth, dict):
+        ex_auth = ex_rt.get("auth") if isinstance(ex_rt.get("auth"), dict) else {}
+        for f in AUTH_SECRET_FIELDS:
+            if _carries_secret_mask(inc_auth.get(f)):
+                inc_auth[f] = ex_auth.get(f)
+    if "headers" in inc_rt:
+        inc_rt["headers"] = _restored_headers(inc_rt["headers"], runtime_headers_dict(ex_rt) or {})
 
 
 def _tool_doc_for_api_response(doc: dict) -> dict:
     """Normalize tool document for API (path A: wire ``name`` + ``rpc_name``)."""
     if not isinstance(doc, dict):
         return doc
-    doc = _mask_external_mcp_auth(doc)  # copy-on-mask; the stored/cached doc is never mutated
+    doc = _mask_external_mcp_secrets(doc)
     out = dict(doc)
     if out.get("source") == "mcp_server":
         from config.tool_configuration_schema import tool_wire_name_from_doc
@@ -534,10 +698,14 @@ def _tool_doc_for_api_response(doc: dict) -> dict:
         if rpc:
             out["rpc_name"] = rpc
         out.pop("llm_function_name", None)
+        out["code_defined"] = False
         return out
     public_id = mcp_public_tool_id_from_doc(out)
     if public_id:
         out["_id"] = public_id
+    from tools.attachment_tools import ATTACHMENT_TOOL_IDS
+
+    out["code_defined"] = str(out.get("name") or "") in ATTACHMENT_TOOL_IDS
     return out
 
 
@@ -549,14 +717,9 @@ async def _get_builtin_tool_doc_for_request(
     doc = await storage.get_tool_configuration(tool_ref)
     if not doc or doc.get("source") == "mcp_server":
         return None
-    if not ctx.is_root and doc.get("tenant_id") not in (ctx.tenant_id, "__system__", None):
+    tid = None if ctx.is_root else ctx.tenant_id
+    if not tool_doc_visible_for_tenant(doc, tid):
         return None
-    if not ctx.is_root and str(doc.get("tenant_id") or "") == SYSTEM_TENANT_ID:
-        doc = await resolve_tenant_config_for_read(
-            doc,
-            tenant_id=str(ctx.tenant_id),
-            resolve_configuration=storage.resolve_tool_configuration,
-        )
     return doc
 
 
@@ -677,11 +840,19 @@ def _sanitize_mcp_servers_tool_lists(mcp_servers: dict) -> tuple[dict, list[str]
         sid = str(sid_raw or "").strip()
         if not sid:
             continue
-        if not _MCP_SERVER_ID_SAFE.match(sid):
-            warnings.append(
-                f"Server key '{sid_raw}' is invalid (use letters, numbers, hyphen, underscore only) — skipped."
-            )
-            continue
+        try:
+            sid = validate_mcp_segment_id(sid, "mcp_server")
+        except McpSegmentIdError as exc:
+            if is_reserved_mcp_server_id(sid) and MCP_SEGMENT_ID_RE.match(sid):
+                warnings.append(
+                    f"Server key '{sid}' is reserved for probe runtime — kept "
+                    f"({exc})."
+                )
+            else:
+                warnings.append(
+                    f"Server key '{sid_raw}' is invalid or reserved — skipped ({exc})."
+                )
+                continue
         entry_copy = dict(entry) if isinstance(entry, dict) else {}
         for key in ("tools", "disabledTools"):
             if not isinstance(entry_copy.get(key), list):
@@ -913,31 +1084,6 @@ def _endpoint_host_label(endpoint: str) -> str:
     return "(invalid-url)"
 
 
-def _is_transient_mcp_failure(exc: BaseException) -> bool:
-    """True for errors where a short retry may help (remote HTTP MCP)."""
-    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
-        return True
-    if isinstance(
-        exc,
-        (
-            httpx.ConnectError,
-            httpx.ReadTimeout,
-            httpx.WriteError,
-            httpx.ConnectTimeout,
-            httpx.PoolTimeout,
-        ),
-    ):
-        return True
-    if isinstance(exc, OSError):
-        errno = getattr(exc, "errno", None)
-        if errno in (10061, 111, 110, 101):  # refused, conn refused variants, network down
-            return True
-    msg = str(exc).lower()
-    if any(x in msg for x in ("connection reset", "broken pipe", "temporarily unavailable")):
-        return True
-    return False
-
-
 def _mcp_discover_dedupe_key(body: MCPServerDiscoverRequest) -> str:
     """Stable key so one physical server is probed once per health run."""
     payload = {
@@ -992,7 +1138,17 @@ def _tool_doc_to_discover_request(
     endpoint = str(rt.get("endpoint") or "").strip()
     image = str(rt.get("image") or "").strip() or None
     command = str(rt.get("command") or "").strip() or None
-    mode = str(rt.get("mode") or "http").strip().lower()
+    stored_mode = rt.get("mode")
+    if not stored_mode:
+        try:
+            if selects_direct_mcp_command(
+                mode="auto", endpoint=endpoint, image=image, command=command
+            ):
+                stored_mode = "auto"
+        except ValueError:
+            # Keep a malformed endpoint in the batch so the probe can report it.
+            pass
+    mode = str(stored_mode or "http").strip().lower()
     container_port = _external_mcp_container_port(rt)
     endpoint_path = _external_mcp_endpoint_path(rt)
     try:
@@ -1107,13 +1263,30 @@ async def _execute_mcp_discovery_once(
     Health probes pass result_ready and wait on that future so per_server excludes teardown.
     signal_failure: False on non-final retries so transient errors do not complete the future.
     """
-    is_remote_runtime = _is_remote_runtime_discovery(body)
-    if is_remote_runtime:
-        await _validate_discovery_endpoint_or_raise(body)
+    mode = (body.mode or "").strip().lower()
+    launch_mode = mode if "mode" in body.model_fields_set else "auto"
     resolved_image = (body.image or "").strip() or None
+    command = (body.command or "").strip() or None
+    validate_mcp_runtime_launch(
+        tenant_id=tenant,
+        server_id=body.server_id,
+        mode=launch_mode if launch_mode in ("stdio", "http", "streamable-http") else "auto",
+        endpoint=body.endpoint,
+        image=resolved_image,
+        command=command,
+    )
+    is_remote_runtime = _is_remote_runtime_discovery(body)
     is_local_runtime = not is_remote_runtime
-    if is_local_runtime and not resolved_image and not (body.command or "").strip():
+    if is_local_runtime and not resolved_image and not command:
         resolved_image = await _resolve_discovery_default_image(storage)
+    logger.info(
+        "[EXTERNAL_MCP] [DISCOVERY] tenant=%s server=%s mode=%s remote=%s image=%s",
+        tenant,
+        body.server_id,
+        mode,
+        is_remote_runtime,
+        resolved_image or "",
+    )
     headers_dict = {h.name: h.value for h in body.headers} if body.headers else None
     discovery_request_id = uuid.uuid4().hex[:12]
     discovery_project_id = f"discovery-{tenant}-{discovery_request_id}"
@@ -1121,7 +1294,7 @@ async def _execute_mcp_discovery_once(
     manager = None
     discovered: list = []
     try:
-        if is_local_runtime and (body.mode or "").strip().lower() in ("http", "streamable-http"):
+        if is_local_runtime and mode in ("http", "streamable-http"):
             manager = get_external_mcp_manager()
             if manager is None:
                 raise RuntimeError("External MCP manager is not initialized")
@@ -1139,7 +1312,7 @@ async def _execute_mcp_discovery_once(
                 container_port=listen_port,
                 endpoint_path=ep_path,
                 startup_timeout_seconds=startup_timeout,
-                mode=(body.mode or "").strip().lower(),
+                mode=mode,
                 docker_env_vars=body.docker_env_vars,
                 docker_cmd_args=body.docker_cmd_args,
             )
@@ -1154,6 +1327,10 @@ async def _execute_mcp_discovery_once(
                 server_id=body.server_id,
             )
         else:
+            auth = None
+            if is_remote_runtime:
+                auth = build_mcp_auth(body.auth, tenant_id=tenant, server_id=body.server_id)
+                await _validate_discovery_endpoint_or_raise(body)
             stdio_nm = (
                 stdio_docker_container_name(discovery_project_id, body.server_id)
                 if resolved_image
@@ -1167,15 +1344,11 @@ async def _execute_mcp_discovery_once(
                     timeout_seconds=body.timeout_seconds,
                     mode=body.mode,
                     headers=headers_dict,
-                    # One shared provider per server so this probe reuses the token minted
-                    # for calls (contract 2). None for stdio/no-auth; ignored by stdio.
-                    auth=build_mcp_auth(body.auth, tenant_id=tenant, server_id=body.server_id),
+                    auth=auth,
                     image=resolved_image,
                     docker_env_vars=body.docker_env_vars,
                     docker_cmd_args=body.docker_cmd_args,
-                    command=body.command,
-                    args=body.command_args,
-                    env=body.command_env,
+                    command=command,
                     stdio_docker_name=stdio_nm,
                 )
             )
@@ -1267,6 +1440,11 @@ async def _execute_mcp_discovery_once(
             )
 
 
+# Shorter than the executor's REMOTE_CONNECT_RETRY_DELAYS: a remote health probe gets
+# HEALTH_CHECK_PER_SERVER_S (6 s) for all of its attempts together.
+MCP_DISCOVERY_RETRY_DELAYS = (0.5, 1.5)
+
+
 async def _execute_mcp_discovery_with_retries(
     body: MCPServerDiscoverRequest,
     *,
@@ -1283,7 +1461,7 @@ async def _execute_mcp_discovery_with_retries(
     same-task disconnect cannot block the next attempt or leave ``result_ready``
     pending until ``per_server`` timeout.
     """
-    delays = (0.5, 1.5)
+    delays = MCP_DISCOVERY_RETRY_DELAYS
     n_attempts = max(1, attempts)
 
     if not background_cleanup:
@@ -1304,7 +1482,7 @@ async def _execute_mcp_discovery_with_retries(
                 if (
                     attempt < n_attempts - 1
                     and is_remote
-                    and _is_transient_mcp_failure(e)
+                    and connect_failure_is_retriable(e)
                 ):
                     wait_s = delays[min(attempt, len(delays) - 1)]
                     logger.warning(
@@ -1370,7 +1548,7 @@ async def _execute_mcp_discovery_with_retries(
             if (
                 attempt < n_attempts - 1
                 and is_remote
-                and _is_transient_mcp_failure(e)
+                and connect_failure_is_retriable(e)
             ):
                 wait_s = delays[min(attempt, len(delays) - 1)]
                 logger.warning(
@@ -1394,11 +1572,13 @@ async def _execute_mcp_discovery_with_retries(
 router = APIRouter(
     prefix="/api/configurations/tools",
     tags=["configurations"],
+    route_class=SecretConfigRoute,
 )
 
 mcp_router = APIRouter(
     prefix="/api/configurations/mcp-tools",
     tags=["mcp-tools"],
+    route_class=SecretConfigRoute,
 )
 
 
@@ -1500,7 +1680,11 @@ async def list_tool_configurations(
     storage = _storage_or_fail()
     tid = None if ctx.is_root else ctx.tenant_id
     configs = await storage.get_tool_configurations(enabled_only=enabled_only, tenant_id=tid)
-    items = [_tool_doc_for_api_response(d) for d in configs if isinstance(d, dict)]
+    items = [
+        _tool_doc_for_api_response(d)
+        for d in configs
+        if isinstance(d, dict) and tool_doc_visible_for_tenant(d, tid)
+    ]
     if enabled is not None:
         items = [item for item in items if _tool_list_enabled(item) == enabled]
     if category:
@@ -1523,10 +1707,12 @@ async def list_tool_categories(ctx: TenantContext = Depends(get_tenant_context))
     """
     storage = _storage_or_fail()
     tid = None if ctx.is_root else ctx.tenant_id
-    raw = await storage.get_tool_configuration_category_values(tenant_id=tid)
+    configs = await storage.get_tool_configurations(enabled_only=False, tenant_id=tid)
     keys: set[str] = set()
-    for value in raw:
-        keys.add(_tool_list_category_key({"category": value}))
+    for doc in configs:
+        if not isinstance(doc, dict) or not tool_doc_visible_for_tenant(doc, tid):
+            continue
+        keys.add(_tool_list_category_key(doc))
     logger.info(
         "[CONFIG-API] Listed tool categories count=%s tenant=%s",
         len(keys),
@@ -1557,12 +1743,13 @@ async def get_tool_configuration(tool_id: str, ctx: TenantContext = Depends(get_
 async def create_tool_configuration(
     body: ToolConfigurationCreate, ctx: TenantContext = Depends(get_tenant_context),
 ):
-    """Create a new builtin tool configuration stamped with caller's tenant_id."""
     storage = _storage_or_fail()
-    effective_tenant = ctx.tenant_id or "__root__"
 
     if body.source == "mcp_server":
         return await create_mcp_tool_configuration(body, ctx)
+
+    _require_root_for_builtin(ctx)
+    effective_tenant = SYSTEM_TENANT_ID
 
     storage_id = body.id
 
@@ -1591,11 +1778,7 @@ async def create_tool_configuration(
     doc = {"_id": storage_id, **body.model_dump(exclude={"id"}, exclude_none=True)}
     sync_entity_descriptions_for_save(doc)
     _normalize_tool_doc_for_storage(doc)
-    # Always stamp with the caller's tenant — non-root cannot inject a foreign tenant_id.
-    if not ctx.is_root:
-        doc["tenant_id"] = effective_tenant
-    else:
-        doc.setdefault("tenant_id", effective_tenant)
+    doc["tenant_id"] = SYSTEM_TENANT_ID
     saved_id = await storage.save_tool_configuration(doc, actor_id=ctx.user_id)
     persisted = await storage.get_tool_configuration(saved_id)
     if not persisted:
@@ -1603,7 +1786,7 @@ async def create_tool_configuration(
 
     await _reload_tool_registry()
 
-    logger.info("[CONFIG-API] Created tool '%s' (tenant=%s)", saved_id, ctx.tenant_id)
+    logger.info("[CONFIG-API] Created tool '%s' (tenant=%s)", saved_id, SYSTEM_TENANT_ID)
     return _tool_doc_for_api_response(persisted)
 
 
@@ -1622,9 +1805,6 @@ async def update_tool_configuration(
     if not existing:
         raise HTTPException(status_code=404, detail=f"Tool '{tool_id}' not found")
 
-    if not ctx.is_root and existing.get("tenant_id") not in (ctx.tenant_id, SYSTEM_TENANT_ID, None):
-        raise HTTPException(status_code=403, detail="Cannot modify config from another tenant")
-
     updates = body.model_dump(exclude_unset=True, exclude_none=True)
     if not updates:
         raise HTTPException(status_code=400, detail="No fields to update")
@@ -1639,6 +1819,9 @@ async def update_tool_configuration(
     if existing.get("source") == "mcp_server":
         return await update_mcp_tool_configuration(tool_id, body, ctx)
 
+    _require_root_for_builtin(ctx, existing)
+    _reject_builtin_name_or_schema_change(existing, updates)
+
     if "name" in updates:
         from schemas.configuration_schemas import _validate_wire_tool_name
 
@@ -1647,23 +1830,7 @@ async def update_tool_configuration(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    try:
-        if ctx.is_root or existing.get("tenant_id") in (ctx.tenant_id, None):
-            merged = {**existing, **updates}
-            target_id = tool_id
-        else:
-            merged, target_id = await prepare_configuration_cow_update(
-                existing,
-                tenant_id=str(ctx.tenant_id),
-                updates=updates,
-                resolve_configuration=storage.resolve_tool_configuration,
-                get_configuration=storage.get_tool_configuration,
-                find_by_name=storage.find_tool_configuration_by_name,
-            )
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    merged = {**existing, **updates}
 
     if ENTITY_DESCRIPTION_FIELDS & updates.keys():
         sync_entity_descriptions_for_save(
@@ -1690,17 +1857,16 @@ async def update_tool_configuration(
 
 @router.delete("/{tool_id}", status_code=204)
 async def delete_tool_configuration(tool_id: str, ctx: TenantContext = Depends(get_tenant_context)):
-    """Delete a builtin tool configuration."""
     storage = _storage_or_fail()
 
     existing = await _get_tool_doc_for_request(storage, ctx, tool_id)
     if not existing:
         raise HTTPException(status_code=404, detail=f"Tool '{tool_id}' not found")
-    if not ctx.is_root and existing.get("tenant_id") not in (ctx.tenant_id, None):
-        raise HTTPException(status_code=403, detail="Cannot delete config from another tenant")
 
     if existing.get("source") == "mcp_server":
         return await delete_mcp_tool_configuration_route(tool_id, ctx)
+
+    _require_root_for_builtin(ctx, existing)
 
     mcp_server_id = existing.get("mcp_server")
     source = existing.get("source")
@@ -1774,7 +1940,7 @@ async def get_tenant_cursor_json(
             logger.warning(
                 "[CONFIG-API] [CURSOR_JSON] get failed tenant_id=%s: %s", tenant_id, e
             )
-    return {"tenant_id": tenant_id, "cursor_json": raw}
+    return {"tenant_id": tenant_id, "cursor_json": _mcp_json_for_response(raw, tenant_id)}
 
 
 @router.get("/mcp-servers/cursor-json-http")
@@ -1853,6 +2019,7 @@ async def save_tenant_cursor_json(
         if not isinstance(raw_servers, dict):
             raw_servers = {}
         old_servers = await _load_mcp_servers_from_tenant_json_async(storage, tenant_id)
+        raw_servers = _mcp_json_servers_with_stored_headers(raw_servers, old_servers)
         new_servers, save_warnings = _sanitize_mcp_servers_tool_lists(raw_servers)
         preserve_servers_sync = new_servers
         import_diff = _compute_mcp_json_import_diff(old_servers, new_servers)
@@ -1862,6 +2029,7 @@ async def save_tenant_cursor_json(
             tenant_id=tenant_id,
             actor_id=ctx.user_id,
             mcp_servers=new_servers,
+            tool_selection_changes=import_diff["servers_tool_list_changed"],
         )
 
         servers_to_import_ids, catchup_missing, discover_state, shared_refused = (
@@ -1957,7 +2125,7 @@ async def save_tenant_cursor_json(
     )
     return {
         "tenant_id": tenant_id,
-        "cursor_json": raw,
+        "cursor_json": _mcp_json_for_response(raw, tenant_id),
         "import_diff": import_diff,
         "warnings": save_warnings,
     }
@@ -1973,14 +2141,10 @@ async def discover_mcp_server_tools(
         validate_mcp_segment_id(str(body.server_id or "").strip(), "server_id")
     except McpSegmentIdError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # Contract 1: a named secret env var that isn't set on the backend is a config error —
-    # reject it here, not 5 minutes later at first token fetch. (Field-shape errors like
-    # oauth2-without-token_url are already rejected by Pydantic as 422 on request parse.)
-    if body.auth is not None:
-        try:
-            validate_auth_env_vars(body.auth)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        reject_auth_env_references(body.auth)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     logger.info(
         "[EXTERNAL_MCP] discovery start tenant=%s server=%s mode=%s endpoint=%s image=%s command=%s",
         ctx.tenant_id,
@@ -1998,17 +2162,6 @@ async def discover_mcp_server_tools(
     discover_ceiling = await _tenant_mcp_call_timeout_ceiling(storage, tenant)
     if float(body.timeout_seconds) > float(discover_ceiling):
         body = body.model_copy(update={"timeout_seconds": float(discover_ceiling)})
-    is_remote_runtime = _is_remote_runtime_discovery(body)
-    resolved_preview = (body.image or "").strip() or None
-    if not is_remote_runtime and not resolved_preview and not (body.command or "").strip():
-        resolved_preview = await _resolve_discovery_default_image(storage)
-    logger.info(
-        "[EXTERNAL_MCP] discovery resolved runtime server=%s mode=%s runtime=%s resolved_image=%s",
-        body.server_id,
-        body.mode,
-        "remote-direct" if is_remote_runtime else "local-in-docker",
-        resolved_preview or "",
-    )
     try:
         discovered = await _execute_mcp_discovery_once(body, tenant=tenant, storage=storage)
     except HTTPException:
@@ -2038,6 +2191,7 @@ async def discover_mcp_server_tools(
                 description=item.get("description", "") or "",
                 schema=item.get("schema"),
                 mcp_server=body.server_id,
+                annotations=listed_annotations(item.get("annotations")),
             )
         )
 
@@ -2127,6 +2281,7 @@ def _mcp_health_item(
     host_label: str = "",
     mode: str = "",
     tools_count: int | None = None,
+    missing_tools: list[str] | None = None,
     duration_ms: float | None = None,
 ) -> MCPServerHealthItem:
     """Build health row with runtime_key aligned to discovery dedupe."""
@@ -2139,6 +2294,7 @@ def _mcp_health_item(
             endpoint_host=host_label or _mcp_health_host_label(body),
             runtime_key=_mcp_discover_dedupe_key(body),
             tools_count=tools_count,
+            missing_tools=missing_tools or [],
             message=message,
             duration_ms=duration_ms,
         )
@@ -2177,6 +2333,7 @@ async def _probe_one_mcp_health(
     storage,
     sem: asyncio.Semaphore,
     deadline: float,
+    registered_tools: frozenset[str] | None = None,
 ) -> MCPServerHealthItem:
     """Probe one MCP server under batch wall-clock / concurrency limits."""
     host_label = _mcp_health_host_label(body)
@@ -2211,6 +2368,8 @@ async def _probe_one_mcp_health(
         probe_body = body.model_copy(update={"timeout_seconds": per_server})
         try:
             if is_remote:
+                if probe_body.auth is not None:
+                    validate_stored_auth(probe_body.auth)
                 try:
                     await _validate_discovery_endpoint_or_raise(probe_body)
                 except HTTPException as pol_e:
@@ -2324,11 +2483,20 @@ async def _probe_one_mcp_health(
                     len(discovered),
                     dt_ms,
                 )
+                live_names = {
+                    str(tool.get("name") or "").strip()
+                    for tool in discovered
+                    if isinstance(tool, dict)
+                }
                 return _mcp_health_item(
                     probe_body,
                     status="ok",
                     host_label=host_label,
                     tools_count=len(discovered),
+                    missing_tools=(
+                        None if registered_tools is None
+                        else sorted(live_names - registered_tools - {""})
+                    ),
                     message="list_tools succeeded",
                     duration_ms=dt_ms,
                 )
@@ -2492,7 +2660,7 @@ async def delete_mcp_server(
     return McpServerLifecycleResponse(**result)
 
 
-_CONNECTION_PATCH_KEYS = ("endpoint", "mode", "timeout_seconds", "headers", "auth")
+_CONNECTION_PATCH_KEYS = ("endpoint", "mode", "timeout_seconds", "max_request_bytes", "headers", "auth")
 
 
 def _connection_patch_from_body(body: McpServerConnectionUpdate) -> dict:
@@ -2590,38 +2758,17 @@ async def _fanout_mcp_server_connection(
             )
         raise HTTPException(status_code=404, detail=f"MCP server '{server_id}' not found")
 
-    # Same SSRF/allowlist gate as discover — only when endpoint actually changes,
-    # so header-only rotation on a grandfathered URL still works.
-    if "endpoint" in patch:
-        sample_rt = _runtime_from_tool_doc(owned[0])
-        # ZIP/stdio runtimes derive endpoint from image/command; rewriting it here
-        # skips provenance helpers and leaves tools pointed at a stale URL.
-        for doc in owned:
-            rt = _runtime_from_tool_doc(doc)
-            if str(rt.get("image") or "").strip() or str(rt.get("command") or "").strip():
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        "Cannot change endpoint on a zip- or stdio-hosted MCP server "
-                        "via connection settings"
-                    ),
-                )
-        old_ep = str(sample_rt.get("endpoint") or "").strip()
-        new_ep = str(patch.get("endpoint") or "").strip()
-        if new_ep != old_ep:
-            await _validate_mcp_entry_runtime_or_raise({**sample_rt, **patch})
-
     ceiling = await _tenant_mcp_call_timeout_ceiling(storage, tenant_id)
     prepared: list[tuple[dict, dict, dict]] = []
     for doc in owned:
-        # Per-doc patch copy: _restore_masked_external_mcp_auth mutates auth in
+        # Per-doc patch copy: _restore_masked_external_mcp_secrets mutates auth in
         # place; a shared patch would leak owned[0]'s secret into later docs.
         doc_patch = copy.deepcopy(patch)
         meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
         old_rt = meta.get("external_mcp") if isinstance(meta.get("external_mcp"), dict) else {}
         new_rt = {**old_rt, **doc_patch}
         probe_meta = {"external_mcp": new_rt}
-        _restore_masked_external_mcp_auth(probe_meta, {"external_mcp": old_rt})
+        _restore_masked_external_mcp_secrets(probe_meta, {"external_mcp": old_rt})
         new_rt = probe_meta["external_mcp"]
         if _auth_from_metadata(probe_meta) != _auth_from_metadata({"external_mcp": old_rt}):
             _validate_external_mcp_auth_or_400(probe_meta)
@@ -2629,6 +2776,27 @@ async def _fanout_mcp_server_connection(
             _validate_external_mcp_timeout_or_400(probe_meta, ceiling)
         # Snapshot before any write so rollback cannot see a half-mutated meta.
         prepared.append((doc, copy.deepcopy(meta), copy.deepcopy(new_rt)))
+
+    # A ZIP or stdio runtime's address follows from its image or command under the provenance
+    # rules, so it cannot be edited here. Other endpoints get the SSRF check only when the address
+    # changes: a header rotation that resends the saved endpoint must keep working.
+    if "endpoint" in patch:
+        for _, _, runtime in prepared:
+            if str(runtime.get("image") or "").strip() or str(runtime.get("command") or "").strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Cannot change endpoint on a zip- or stdio-hosted MCP server via connection settings",
+                )
+
+    validated_endpoints: set[str] = set()
+    for _, prior_meta, new_rt in prepared:
+        await _validate_external_mcp_save_or_400(
+            new_rt,
+            tenant_id=tenant_id,
+            server_id=server_id,
+            previous=_external_mcp_from_metadata(prior_meta),
+            validated_endpoints=validated_endpoints,
+        )
 
     written: list[tuple[dict, dict]] = []
     try:
@@ -2760,6 +2928,18 @@ async def health_check_all_mcp_servers(
         tid = None if ctx.is_root else ctx.tenant_id
         tenant = ctx.tenant_id or "__root__"
     docs = await get_mcp_tool_configurations(storage, enabled_only=False, tenant_id=tid)
+    # Missing tools are listed only for the server entries the caller's mcp.json holds, where the
+    # panel says to add them, so they come from the docs the mcp.json sync loads. That gives a
+    # runtime_key one list from every check, which the panel needs: it replaces rows by that key.
+    mcp_json_tenant = ctx.tenant_id or "__root__"
+    mcp_json_docs = docs
+    if tid != mcp_json_tenant:
+        mcp_json_docs = await get_mcp_tool_configurations(
+            storage, enabled_only=False, tenant_id=mcp_json_tenant
+        )
+    registered_by_server, keys_in_mcp_json = _registrations_for_missing_tools(
+        mcp_json_docs, mcp_json_tenant
+    )
     by_key: dict[str, MCPServerDiscoverRequest] = {}
     sids_seen_in_docs: set[str] = set()
     # Truncate each server's timeout to ITS OWNER tenant's ceiling (contract 4), cached
@@ -2851,6 +3031,8 @@ async def health_check_all_mcp_servers(
     servers_out: List[MCPServerHealthItem] = list(not_found)
     try:
         for probe_req in to_probe:
+            in_mcp_json = _mcp_discover_dedupe_key(probe_req) in keys_in_mcp_json
+            registered = registered_by_server.get(str(probe_req.server_id or "").strip(), ())
             task = asyncio.create_task(
                 _probe_one_mcp_health(
                     probe_req,
@@ -2858,6 +3040,7 @@ async def health_check_all_mcp_servers(
                     storage=storage,
                     sem=sem,
                     deadline=deadline,
+                    registered_tools=frozenset(registered) if in_mcp_json else None,
                 )
             )
             task_to_body[task] = probe_req
@@ -2971,6 +3154,34 @@ def _normalize_mcp_health_server_ids(raw: Optional[List[str]]) -> Optional[List[
     return out
 
 
+def _registrations_for_missing_tools(
+    docs: list, tenant: str
+) -> tuple[dict[str, set[str]], set[str]]:
+    """Rpc names per server registered for ``tenant`` (own or __system__, enabled or not), and
+    the runtime key of each server entry in ``tenant``'s mcp.json whose mode a save keeps (an
+    image entry has no mode or port and saves as stdio). ``docs``: what the mcp.json sync loads."""
+    registered: dict[str, set[str]] = {}
+    for doc in docs:
+        if not isinstance(doc, dict):
+            continue
+        sid = str(doc.get("mcp_server") or "").strip()
+        if sid and _tenant_matches(doc, tenant):
+            registered.setdefault(sid, set()).add(mcp_rpc_name_from_doc(doc))
+    keys_in_mcp_json: set[str] = set()
+    try:
+        entries = _mcp_json_entries_by_server(docs, tenant)
+    except Exception:
+        return registered, keys_in_mcp_json  # the sync fails on it too, leaving mcp.json as it was
+    for entry, doc in entries.values():
+        try:
+            req = _tool_doc_to_discover_request(doc)
+        except Exception:
+            continue  # the probe loop skips this doc too
+        if req is not None and _cursor_entry_to_external_mcp_runtime(entry).get("mode") == req.mode:
+            keys_in_mcp_json.add(_mcp_discover_dedupe_key(req))
+    return registered, keys_in_mcp_json
+
+
 def _cursor_json_entry_from_tool(tool_doc: dict) -> dict | None:
     """Build mcpServers entry from one tool config."""
     if not isinstance(tool_doc, dict):
@@ -2979,7 +3190,8 @@ def _cursor_json_entry_from_tool(tool_doc: dict) -> dict | None:
         return None
     meta = tool_doc.get("metadata") if isinstance(tool_doc.get("metadata"), dict) else {}
     rt = meta.get("external_mcp") if isinstance(meta.get("external_mcp"), dict) else {}
-    mode = str(rt.get("mode") or "http").strip().lower()
+    stored_mode = rt.get("mode")
+    mode = str(stored_mode or "http").strip().lower()
     timeout_ms = int(float(rt.get("timeout_seconds") or 30.0) * 1000)
     headers_obj = runtime_headers_dict(rt)
 
@@ -3010,6 +3222,8 @@ def _cursor_json_entry_from_tool(tool_doc: dict) -> dict | None:
             "timeout": timeout_ms,
             "disabled": False,
         }
+        if command and (not stored_mode or mode in ("stdio", "auto")):
+            out["command"] = command
         return out
 
     if command:
@@ -3024,14 +3238,33 @@ def _cursor_json_entry_from_tool(tool_doc: dict) -> dict | None:
     return None
 
 
-def _entry_score(v: dict) -> int:
-    if not isinstance(v, dict):
+def _entry_score(entry: dict) -> int:
+    if not isinstance(entry, dict):
         return 0
-    score = 0
-    for k in ("url", "image", "command", "headers", "env", "args"):
-        if k in v and v.get(k):
+    score = int(any(entry.get(key) for key in ("url", "image", "command")))
+    for key in ("headers", "env", "args"):
+        if entry.get(key):
             score += 1
     return score
+
+
+def _mcp_json_entries_by_server(docs: list, tenant_id: str) -> dict[str, tuple[dict, dict]]:
+    """Per server, the entry ``tenant_id``'s mcp.json gets and the doc it is built from: of the
+    docs the tenant owns, the entry with the highest ``_entry_score``, the last one on a tie."""
+    chosen: dict[str, tuple[dict, dict]] = {}
+    for d in docs or []:
+        if not isinstance(d, dict) or not _tenant_owns_doc(d, tenant_id):
+            continue
+        sid = str(d.get("mcp_server") or "").strip()
+        if not sid:
+            continue
+        entry = _cursor_json_entry_from_tool(d)
+        if not entry:
+            continue
+        old = chosen.get(sid)
+        if old is None or _entry_score(entry) >= _entry_score(old[0]):
+            chosen[sid] = (entry, d)
+    return chosen
 
 
 _CURSOR_HTTP_TRANSPORTS = frozenset({"http", "streamable-http"})
@@ -3148,6 +3381,8 @@ def _cursor_entry_to_external_mcp_runtime(entry: dict) -> dict:
     elif image:
         out["mode"] = "stdio"
         out["image"] = image
+        if command:
+            out["command"] = command
         if args:
             out["docker_cmd_args"] = [str(x) for x in args]
         if env:
@@ -3162,21 +3397,24 @@ def _cursor_entry_to_external_mcp_runtime(entry: dict) -> dict:
     return out
 
 
-def _mcp_server_runtime_signature(runtime: dict) -> str:
+def _mcp_server_runtime_signature(runtime: dict) -> tuple[str, str, str, str]:
     """Stable key to compare whether two MCP server blocks are the same endpoint/runtime."""
     if not isinstance(runtime, dict):
-        return ""
+        return "", "", "", ""
     endpoint = str(runtime.get("endpoint") or "").strip()
     image = str(runtime.get("image") or "").strip()
     command = str(runtime.get("command") or "").strip()
     mode = str(runtime.get("mode") or "").strip().lower()
-    return f"{mode}|{endpoint}|{image}|{command}"
+    return mode, endpoint, image, command
 
 
 def _runtime_from_tool_doc(doc: dict) -> dict:
-    meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
-    rt = meta.get("external_mcp") if isinstance(meta.get("external_mcp"), dict) else {}
-    return rt
+    return _external_mcp_from_metadata(doc.get("metadata"))
+
+
+def _external_mcp_from_metadata(metadata: object) -> dict:
+    runtime = metadata.get("external_mcp") if isinstance(metadata, dict) else None
+    return runtime if isinstance(runtime, dict) else {}
 
 
 def _sibling_mcp_auth(docs: list) -> dict | None:
@@ -3193,37 +3431,44 @@ def _sibling_mcp_auth(docs: list) -> dict | None:
     return None
 
 
-async def _stored_server_auth(storage, *, tenant_id: str, server_id: str) -> dict | None:
-    """Stored ``external_mcp.auth`` for a server, taken from its own tenant-owned tool docs.
-
-    Create paths (batch / single) inherit this when the client omits auth: the UI discover-import
-    and cursor payloads never carry it and a GET only ever exposes it masked, so a tool added to an
-    existing oauth2 server would otherwise persist authless and 401 at call time while its siblings
-    work. Restricted to tenant-owned docs so a tenant can't inherit a shared/__system__ credential.
-    """
+async def _stored_server_docs(storage, *, tenant_id: str, server_id: str) -> list[dict]:
+    """A server's tool docs that a tool added to it takes auth and the request limit from, since
+    the UI discover-import never sends either (a GET shows auth only masked). Only the tenant's own
+    docs, so a tenant can't inherit a shared __system__ credential."""
     docs = await get_mcp_tool_configurations(storage, enabled_only=False, tenant_id=tenant_id)
-    owned = [
+    return [
         d for d in (docs or [])
         if isinstance(d, dict)
         and d.get("source") == "mcp_server"
         and str(d.get("mcp_server") or "").strip() == server_id
         and _tenant_owns_doc(d, tenant_id)
     ]
-    return _sibling_mcp_auth(owned)
 
 
 def _inherit_missing_external_mcp_auth(metadata: object, sibling_auth: dict | None) -> None:
-    """Set ``external_mcp.auth`` from a sibling only when the client supplied none.
-
-    Runs AFTER _validate_external_mcp_auth_or_400 so the inherited (already-stored, trusted) block
-    is not re-validated — re-validating it would 400 a create merely because the sibling's secret
-    env drifted unset, the same footgun the PUT update path avoids.
-    """
     if not sibling_auth:
         return
     rt = metadata.get("external_mcp") if isinstance(metadata, dict) else None
     if isinstance(rt, dict) and "auth" not in rt:
-        rt["auth"] = sibling_auth
+        rt["auth"] = _inline_auth_for_new_mcp_tool(sibling_auth)
+
+
+def _inherit_missing_request_limit(runtime: dict, server_docs) -> None:
+    if REQUEST_CAP_FIELD in runtime:
+        return
+    for doc in server_docs:
+        limit = request_cap_bytes(_runtime_from_tool_doc(doc))
+        if limit is not None:
+            runtime[REQUEST_CAP_FIELD] = limit
+            return
+
+
+def _inline_auth_for_new_mcp_tool(auth: dict) -> dict:
+    try:
+        validate_stored_auth(A2AAuthConfig.model_validate(auth))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid external MCP auth: {exc}") from exc
+    return {key: value for key, value in auth.items() if key not in AUTH_ENV_FIELDS}
 
 
 async def _discover_tools_from_cursor_server_entry(
@@ -3235,6 +3480,11 @@ async def _discover_tools_from_cursor_server_entry(
     one — without it discovery of an oauth2/bearer server would go out unauthenticated and 401.
     """
     runtime = _cursor_entry_to_external_mcp_runtime(entry)
+    auth = None
+    if _is_network_mode_runtime(runtime):
+        auth = build_mcp_auth(
+            inherited_auth, tenant_id=tenant_id, server_id=server_id
+        )
     await _validate_mcp_entry_runtime_or_raise(runtime)
     mode = str(runtime.get("mode") or "http").strip().lower()
     timeout = float(runtime.get("timeout_seconds") or 30.0)
@@ -3246,11 +3496,7 @@ async def _discover_tools_from_cursor_server_entry(
     client = ExternalMCPClient(
         ExternalMCPConfig(
             server_id=server_id,
-            auth=build_mcp_auth(
-                runtime.get("auth") or inherited_auth,
-                tenant_id=tenant_id,
-                server_id=server_id,
-            ),
+            auth=auth,
             endpoint=endpoint,
             tenant_id=tenant_id,
             timeout_seconds=timeout,
@@ -3260,8 +3506,6 @@ async def _discover_tools_from_cursor_server_entry(
             docker_env_vars=runtime.get("docker_env_vars"),
             docker_cmd_args=runtime.get("docker_cmd_args"),
             command=runtime.get("command"),
-            args=runtime.get("command_args"),
-            env=runtime.get("command_env"),
             stdio_docker_name=stdio_nm,
         )
     )
@@ -3330,6 +3574,16 @@ async def _upsert_discovered_tool_configs(
     inherited_auth: dict | None = None,
 ) -> set[str]:
     """Persist tools from discover. When names_filter is set, only those tool names."""
+    try:
+        server_id = validate_mcp_segment_id(str(server_id or "").strip(), "mcp_server")
+    except McpSegmentIdError as exc:
+        logger.warning(
+            "[MCP_DISCOVER] skip server tenant_id=%s server=%s err=%s",
+            tenant_id,
+            server_id,
+            exc,
+        )
+        return set()
     runtime = await derive_zip_runtime_provenance(
         storage,
         tenant_id=tenant_id,
@@ -3340,6 +3594,7 @@ async def _upsert_discovered_tool_configs(
     # tools[]-added tool isn't persisted authless (call_tool would then 401 while siblings work).
     if inherited_auth and "auth" not in runtime:
         runtime["auth"] = inherited_auth
+    _inherit_missing_request_limit(runtime, existing_by_name.values())
     imported: set[str] = set()
     for item in discovered or []:
         if not isinstance(item, dict):
@@ -3362,6 +3617,21 @@ async def _upsert_discovered_tool_configs(
         elif rpc_name in desired_disabled:
             enabled = False
         incoming_upstream = str(item.get("description") or "").strip()
+        metadata = {
+            **(
+                doc.get("metadata")
+                if isinstance(doc, dict) and isinstance(doc.get("metadata"), dict)
+                else {}
+            ),
+            "external_mcp": runtime,
+        }
+        # The listing is the source of the hints: a tool that stops declaring
+        # readOnlyHint must stop being retried as read-only.
+        annotations = listed_annotations(item.get("annotations"))
+        if annotations:
+            metadata[MCP_ANNOTATIONS_KEY] = annotations
+        else:
+            metadata.pop(MCP_ANNOTATIONS_KEY, None)
         new_doc = {
             "_id": tool_id,
             "rpc_name": rpc_name,
@@ -3372,14 +3642,7 @@ async def _upsert_discovered_tool_configs(
             "schema": item.get("schema"),
             "enabled": enabled,
             "tenant_id": tenant_id,
-            "metadata": {
-                **(
-                    doc.get("metadata")
-                    if isinstance(doc, dict) and isinstance(doc.get("metadata"), dict)
-                    else {}
-                ),
-                "external_mcp": runtime,
-            },
+            "metadata": metadata,
         }
         from tools.mcp_llm_function_names import LlmFunctionNameError, preserved_wire_name_for_identity
 
@@ -3525,6 +3788,103 @@ async def _import_servers_and_tools_from_cursor_json(
         }
 
 
+def _cursor_tool_docs_by_server(
+    docs: list, tenant_id: str,
+) -> tuple[dict[str, list[dict]], dict[str, set[str]]]:
+    # ADR-0013: edits reach only tenant-owned docs, since changing a shared doc would disable or
+    # delete the platform server for every tenant. Shared RPC names are returned so tools[] cannot
+    # create a tenant copy that takes over a shared tool's identity without a fork.
+    owned_by_server: dict[str, list[dict]] = {}
+    shared_rpcs_by_server: dict[str, set[str]] = {}
+    for d in docs or []:
+        if not isinstance(d, dict) or d.get("source") != "mcp_server":
+            continue
+        sid = str(d.get("mcp_server") or "").strip()
+        if not sid:
+            continue
+        if _tenant_owns_doc(d, tenant_id):
+            owned_by_server.setdefault(sid, []).append(d)
+        else:
+            rpc = mcp_rpc_name_from_doc(d)
+            if rpc:
+                shared_rpcs_by_server.setdefault(sid, set()).add(rpc)
+    return owned_by_server, shared_rpcs_by_server
+
+
+def _cursor_tool_selection(entry: dict) -> tuple[set[str], set[str]] | None:
+    tools = entry.get("tools")
+    disabled_tools = entry.get("disabledTools")
+    if not isinstance(tools, list) and not isinstance(disabled_tools, list):
+        return None
+    enabled = (
+        {str(x).strip() for x in tools if str(x).strip()} if isinstance(tools, list) else set()
+    )
+    disabled = (
+        {str(x).strip() for x in disabled_tools if str(x).strip()}
+        if isinstance(disabled_tools, list)
+        else set()
+    )
+    return enabled, disabled
+
+
+def _cursor_tool_additions(
+    server_id: str,
+    allowed: set[str],
+    existing_names: set[str],
+    shared_rpcs: set[str],
+    sibling_auth: dict | None,
+) -> tuple[set[str], set[str], dict | None]:
+    new_names = allowed - existing_names
+    removed_names = existing_names - allowed
+    shadow_names = new_names & shared_rpcs
+    if shadow_names:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "mcp_tool_is_shared",
+                "message": (
+                    f"MCP server '{server_id}': tool(s) {sorted(shadow_names)} belong to a "
+                    f"shared platform server — fork the server to get your own copy instead "
+                    f"of adding them in mcp.json."
+                ),
+            },
+        )
+    if len(removed_names) == 1 and len(new_names) == 1:
+        old_name = next(iter(removed_names))
+        new_name = next(iter(new_names))
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "mcp_tool_rename_forbidden",
+                "message": (
+                    f"MCP server '{server_id}': renaming tools in mcp.json is not supported "
+                    f"('{old_name}' -> '{new_name}'). Remove '{old_name}' from tools[] and Save, "
+                    f"then add '{new_name}' in a separate step (Discover or save after removal)."
+                ),
+            },
+        )
+    auth = _inline_auth_for_new_mcp_tool(sibling_auth) if new_names and sibling_auth else None
+    return new_names, removed_names, auth
+
+
+def _preflight_cursor_tool_addition_auth(
+    server_id: str,
+    entry: dict,
+    server_docs: list[dict],
+    shared_rpcs: set[str],
+    auth: object,
+) -> None:
+    if not isinstance(auth, dict) or not auth:
+        return
+    selection = _cursor_tool_selection(entry)
+    if selection is None:
+        return
+    enabled, disabled = selection
+    _cursor_tool_additions(
+        server_id, enabled | disabled, set(_index_mcp_docs_by_rpc(server_docs)), shared_rpcs, auth
+    )
+
+
 async def _apply_explicit_tool_selection_from_cursor_json(
     *,
     storage,
@@ -3541,48 +3901,18 @@ async def _apply_explicit_tool_selection_from_cursor_json(
     docs = await get_mcp_tool_configurations(
         storage, enabled_only=False, tenant_id=tenant_id,
     )
-    by_server: dict[str, list[dict]] = {}
-    shared_rpcs_by_server: dict[str, set[str]] = {}
-    for d in docs or []:
-        if not isinstance(d, dict) or d.get("source") != "mcp_server":
-            continue
-        sid = str(d.get("mcp_server") or "").strip()
-        if not sid:
-            continue
-        # The fetch spans {tenant, __system__}. mcp.json expresses only the
-        # tenant's own installs — acting on shared docs here would disable or
-        # delete the platform offering for every tenant (ADR-0013). Their rpcs
-        # are still tracked per doc, so tools[] cannot mint a shadow of one on a
-        # server the tenant merely co-inhabits.
-        if not _tenant_owns_doc(d, tenant_id):
-            # `mcp_rpc_name_from_doc` is imported function-locally further down,
-            # which makes the name local to this whole body — reaching it here
-            # would raise UnboundLocalError.
-            rpc = _mcp_doc_identity(d)[1]
-            if rpc:
-                shared_rpcs_by_server.setdefault(sid, set()).add(rpc)
-            continue
-        by_server.setdefault(sid, []).append(d)
+    by_server, shared_rpcs_by_server = _cursor_tool_docs_by_server(docs, tenant_id)
 
     for server_id_raw, entry in mcp_servers.items():
         server_id = str(server_id_raw or "").strip()
         if not server_id or not isinstance(entry, dict):
             continue
-        has_tools = isinstance(entry.get("tools"), list)
-        has_disabled = isinstance(entry.get("disabledTools"), list)
-        if not (has_tools or has_disabled):
+        selection = _cursor_tool_selection(entry)
+        if selection is None:
             continue
 
-        enabled_set = {
-            str(x).strip()
-            for x in (entry.get("tools") or [])
-            if str(x).strip()
-        }
-        disabled_set = {
-            str(x).strip()
-            for x in (entry.get("disabledTools") or [])
-            if str(x).strip()
-        }
+        has_tools = isinstance(entry.get("tools"), list)
+        enabled_set, disabled_set = selection
         allowed = enabled_set | disabled_set
         if not allowed:
             # Explicit empty selection means remove all tools for this server.
@@ -3592,46 +3922,15 @@ async def _apply_explicit_tool_selection_from_cursor_json(
             continue
 
         server_docs = by_server.get(server_id, [])
-        existing_names = set(_index_mcp_docs_by_rpc(server_docs).keys())
-        new_names_in_json = {n for n in allowed if n not in existing_names}
-        removed_names = existing_names - allowed
-        sibling_auth = _sibling_mcp_auth(server_docs)
-
-        # A shared doc already holds this (server, rpc). Minting a tenant-owned
-        # copy here would reassign the identity behind the platform's back and
-        # capture its wire — forking is the only sanctioned copy (ADR-0013).
-        # Checked per doc, not per server: owning one doc on a shared server id
-        # must not re-open shadow-minting for the rest of it.
-        shadow_names = new_names_in_json & shared_rpcs_by_server.get(server_id, set())
-        if shadow_names:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "code": "mcp_tool_is_shared",
-                    "message": (
-                        f"MCP server '{server_id}': tool(s) {sorted(shadow_names)} belong to a "
-                        f"shared platform server — fork the server to get your own copy instead "
-                        f"of adding them in mcp.json."
-                    ),
-                },
-            )
-
-        # Renaming via tools[] (remove old name + add new name in one save) is forbidden.
+        existing_by_name = _index_mcp_docs_by_rpc(server_docs)
+        new_names_in_json, removed_names, sibling_auth = _cursor_tool_additions(
+            server_id,
+            allowed,
+            set(existing_by_name),
+            shared_rpcs_by_server.get(server_id, set()),
+            _sibling_mcp_auth(server_docs),
+        )
         if removed_names and new_names_in_json:
-            if len(removed_names) == 1 and len(new_names_in_json) == 1:
-                old_name = next(iter(removed_names))
-                new_name = next(iter(new_names_in_json))
-                raise HTTPException(
-                    status_code=400,
-                    detail={
-                        "code": "mcp_tool_rename_forbidden",
-                        "message": (
-                            f"MCP server '{server_id}': renaming tools in mcp.json is not supported "
-                            f"('{old_name}' -> '{new_name}'). Remove '{old_name}' from tools[] and Save, "
-                            f"then add '{new_name}' in a separate step (Discover or save after removal)."
-                        ),
-                    },
-                )
             logger.info(
                 "[CONFIG-API] [CURSOR_JSON] server=%s tenant_id=%s tools removed=%s added=%s — "
                 "validate new names on server before deleting removed tools",
@@ -3682,7 +3981,6 @@ async def _apply_explicit_tool_selection_from_cursor_json(
                         ),
                     },
                 )
-            existing_by_name = _index_mcp_docs_by_rpc(server_docs)
             await _upsert_discovered_tool_configs(
                 storage=storage,
                 tenant_id=tenant_id,
@@ -3698,8 +3996,6 @@ async def _apply_explicit_tool_selection_from_cursor_json(
             )
 
         for d in server_docs:
-            from tools.mcp_tool_ids import mcp_rpc_name_from_doc
-
             rpc_name = mcp_rpc_name_from_doc(d)
             tid = str(d.get("_id") or "").strip()
             if not tid or not rpc_name:
@@ -3719,6 +4015,7 @@ async def _apply_removed_servers_from_cursor_json(
     tenant_id: str,
     actor_id: str | None,
     mcp_servers: dict,
+    tool_selection_changes: list[str] | None = None,
 ) -> None:
     """Remove servers from DB when they are removed from Cursor JSON."""
     if not isinstance(mcp_servers, dict):
@@ -3731,24 +4028,28 @@ async def _apply_removed_servers_from_cursor_json(
     docs = await get_mcp_tool_configurations(
         storage, enabled_only=False, tenant_id=tenant_id,
     )
-    existing_by_server: dict[str, list[dict]] = {}
-    for d in docs or []:
-        if not isinstance(d, dict) or d.get("source") != "mcp_server":
-            continue
-        # Absence from the tenant's mcp.json means "uninstall" only for docs the
-        # tenant owns; a shared __system__ server is not theirs to remove.
-        if not _tenant_owns_doc(d, tenant_id):
-            continue
-        sid = str(d.get("mcp_server") or "").strip()
-        if sid:
-            existing_by_server.setdefault(sid, []).append(d)
+    existing_by_server, shared_rpcs_by_server = _cursor_tool_docs_by_server(docs, tenant_id)
+    for sid in tool_selection_changes or ():
+        server_docs = existing_by_server.get(sid)
+        if server_docs:
+            _preflight_cursor_tool_addition_auth(
+                sid,
+                mcp_servers[sid],
+                server_docs,
+                shared_rpcs_by_server.get(sid, set()),
+                _sibling_mcp_auth(server_docs),
+            )
     removed_servers = [sid for sid in existing_by_server.keys() if sid not in desired_servers]
     added_servers = [sid for sid in desired_servers if sid not in existing_by_server]
+    # Reserved probe keys may have no catalog tools; ignore them when detecting a
+    # catalog server rename.
+    ordinary_removed = [s for s in removed_servers if not is_reserved_mcp_server_id(s)]
+    ordinary_added = [s for s in added_servers if not is_reserved_mcp_server_id(s)]
+    reserved_added = [s for s in added_servers if is_reserved_mcp_server_id(s)]
 
-    # One removed + one added key: migrate only when runtime matches (true rename), else delete+add.
-    if len(removed_servers) == 1 and len(added_servers) == 1:
-        old_sid = removed_servers[0]
-        new_sid = added_servers[0]
+    if len(ordinary_removed) == 1 and len(ordinary_added) == 1:
+        old_sid = ordinary_removed[0]
+        new_sid = ordinary_added[0]
         new_entry = mcp_servers.get(new_sid) if isinstance(mcp_servers, dict) else None
         new_entry = new_entry if isinstance(new_entry, dict) else {}
         new_runtime = await derive_zip_runtime_provenance(
@@ -3766,10 +4067,30 @@ async def _apply_removed_servers_from_cursor_json(
             # (headers/timeout) still come from the new entry.
             if old_runtime.get("auth") and "auth" not in new_runtime:
                 new_runtime["auth"] = old_runtime["auth"]
-            for d in old_docs:
-                mcp_name = str(d.get("rpc_name") or d.get("name") or "").strip()
-                if not mcp_name:
-                    continue
+            _inherit_missing_request_limit(new_runtime, old_docs)
+            renamed_tools = [
+                (d, mcp_name)
+                for d in old_docs
+                if (mcp_name := str(d.get("rpc_name") or d.get("name") or "").strip())
+            ]
+            if renamed_tools and new_sid in (tool_selection_changes or ()):
+                _preflight_cursor_tool_addition_auth(
+                    new_sid,
+                    new_entry,
+                    [d for d, _ in renamed_tools],
+                    shared_rpcs_by_server.get(new_sid, set()),
+                    new_runtime.get("auth"),
+                )
+            validated_endpoints: set[str] = set()
+            for doc in old_docs:
+                await _validate_external_mcp_save_or_400(
+                    new_runtime,
+                    tenant_id=tenant_id,
+                    server_id=new_sid,
+                    previous=_runtime_from_tool_doc(doc),
+                    validated_endpoints=validated_endpoints,
+                )
+            for d, mcp_name in renamed_tools:
                 meta = d.get("metadata") if isinstance(d.get("metadata"), dict) else {}
                 d["mcp_server"] = new_sid
                 d["metadata"] = {**meta, "external_mcp": new_runtime}
@@ -3789,14 +4110,48 @@ async def _apply_removed_servers_from_cursor_json(
                 new_sid,
                 len(old_docs),
             )
-            return
-        logger.info(
-            "[CONFIG-API] [CURSOR_JSON] server key change is delete+add tenant_id=%s %s -> %s "
-            "(runtime differs)",
-            tenant_id,
-            old_sid,
-            new_sid,
-        )
+            # After ordinary migrate, drain reserved ids still absent from JSON so sync
+            # cannot rewrite them.
+            removed_servers = [s for s in removed_servers if is_reserved_mcp_server_id(s)]
+            if not removed_servers:
+                return
+        else:
+            logger.info(
+                "[CONFIG-API] [CURSOR_JSON] server key change is delete+add tenant_id=%s %s -> %s "
+                "(runtime differs)",
+                tenant_id,
+                old_sid,
+                new_sid,
+            )
+    elif len(ordinary_removed) == 1 and not ordinary_added and reserved_added:
+        old_sid = ordinary_removed[0]
+        old_docs = existing_by_server.get(old_sid, [])
+        old_runtime = _runtime_from_tool_doc(old_docs[0]) if old_docs else {}
+        for new_sid in reserved_added:
+            new_entry = mcp_servers.get(new_sid) if isinstance(mcp_servers, dict) else None
+            new_entry = new_entry if isinstance(new_entry, dict) else {}
+            new_runtime = await derive_zip_runtime_provenance(
+                storage,
+                tenant_id=tenant_id,
+                server_id=new_sid,
+                runtime=_cursor_entry_to_external_mcp_runtime(new_entry),
+            )
+            if _mcp_server_runtime_signature(old_runtime) == _mcp_server_runtime_signature(
+                new_runtime
+            ):
+                logger.warning(
+                    "[CONFIG-API] [CURSOR_JSON] refused rename onto reserved probe sid "
+                    "tenant_id=%s %s -> %s — leaving ordinary server intact",
+                    tenant_id,
+                    old_sid,
+                    new_sid,
+                )
+                # Refuse leaves ordinary intact; still drain other reserved ids absent
+                # from JSON.
+                removed_servers = [s for s in removed_servers if is_reserved_mcp_server_id(s)]
+                if not removed_servers:
+                    return
+                break
 
     if not removed_servers:
         return
@@ -3841,7 +4196,9 @@ async def _sync_tenant_cursor_json_from_tools(
         docs = await get_mcp_tool_configurations(
         storage, enabled_only=False, tenant_id=tenant_id,
     )
-        servers = {}
+        servers = {
+            sid: entry for sid, (entry, _doc) in _mcp_json_entries_by_server(docs, tenant_id).items()
+        }
         server_enabled_tools: dict[str, set[str]] = {}
         server_disabled_tools: dict[str, set[str]] = {}
         for d in docs or []:
@@ -3862,12 +4219,6 @@ async def _sync_tenant_cursor_json_from_tools(
                     server_enabled_tools.setdefault(sid, set()).add(tool_name)
                 else:
                     server_disabled_tools.setdefault(sid, set()).add(tool_name)
-            entry = _cursor_json_entry_from_tool(d)
-            if not entry:
-                continue
-            old = servers.get(sid)
-            if old is None or _entry_score(entry) >= _entry_score(old):
-                servers[sid] = entry
         for sid, entry in servers.items():
             enabled = sorted(server_enabled_tools.get(sid, set()))
             disabled = sorted(server_disabled_tools.get(sid, set()))
@@ -3968,36 +4319,36 @@ def _is_network_mode_discovery(body: MCPServerDiscoverRequest) -> bool:
         return True
     if mode == "stdio":
         return False
-    parsed = urlparse(body.endpoint or "")
-    return parsed.scheme in ("http", "https")
+    return _is_remote_runtime_discovery(body)
 
 
 def _is_network_mode_runtime(runtime: dict) -> bool:
-    """True when cursor-json / runtime dict uses remote HTTP(S) discovery (not stdio/docker)."""
     if not isinstance(runtime, dict):
         return False
-    if str(runtime.get("image") or "").strip() or str(runtime.get("command") or "").strip():
+    if str(runtime.get("image") or "").strip():
         return False
     mode = str(runtime.get("mode") or "").strip().lower()
-    if mode in ("http", "streamable-http"):
-        return True
+    if mode == "stdio":
+        return False
     endpoint = str(runtime.get("endpoint") or "").strip()
-    if endpoint:
-        parsed = urlparse(endpoint)
-        return parsed.scheme in ("http", "https")
-    return False
+    if not endpoint:
+        return False
+    return mode in ("http", "streamable-http") or urlparse(endpoint).scheme in ("http", "https")
 
 
 def _is_remote_runtime_discovery(body: MCPServerDiscoverRequest) -> bool:
+    if (body.image or "").strip():
+        return False
     endpoint = (body.endpoint or "").strip()
-    parsed = urlparse(endpoint) if endpoint else None
-    has_remote_endpoint = bool(parsed and parsed.scheme in ("http", "https"))
-    image = (body.image or "").strip()
-    return has_remote_endpoint and not image
+    return bool(endpoint and urlparse(endpoint).scheme in ("http", "https"))
 
 
 async def _validate_http_endpoint_or_raise(endpoint: str) -> None:
-    """SSRF guard for remote HTTP(S) MCP discovery (discover API and cursor-json import)."""
+    """Raise HTTP 400 if the host, or any address it resolves to right now, is not allowed.
+
+    A failed DNS lookup lets the endpoint through. Redirects and the addresses used by
+    later connections are not checked here.
+    """
     ep = str(endpoint or "").strip()
     if not ep:
         raise HTTPException(
@@ -4029,10 +4380,11 @@ async def _validate_http_endpoint_or_raise(endpoint: str) -> None:
             detail=f"{_MCP_DISCOVERY_VALIDATION_PREFIX}: endpoint host is not in allowlist",
         )
 
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(
             host,
-            parsed.port or (443 if parsed.scheme == "https" else 80),
+            port,
             type=socket.SOCK_STREAM,
         )
     except socket.gaierror:
@@ -4054,10 +4406,8 @@ async def _validate_http_endpoint_or_raise(endpoint: str) -> None:
 
 
 async def _validate_mcp_entry_runtime_or_raise(runtime: dict) -> None:
-    """Validate ``metadata.external_mcp`` / cursor-json runtime before ``ExternalMCPClient``."""
-    if not _is_network_mode_runtime(runtime):
-        return
-    await _validate_http_endpoint_or_raise(str(runtime.get("endpoint") or ""))
+    if _is_network_mode_runtime(runtime):
+        await _validate_http_endpoint_or_raise(str(runtime.get("endpoint") or ""))
 
 
 async def _validate_discovery_endpoint_or_raise(body: MCPServerDiscoverRequest) -> None:
@@ -4077,7 +4427,9 @@ def _mcp_discovery_failure_detail(
     if isinstance(exc, HTTPException):
         detail = exc.detail
         message = detail if isinstance(detail, str) else str(detail)
-    elif network_discovery:
+    elif isinstance(exc, IntegrationAuthEnvError):
+        message = str(exc)
+    elif network_discovery and not isinstance(exc, MCPDirectCommandDisabledError):
         message = _MCP_DISCOVERY_UNREACHABLE_DETAIL
     else:
         message = f"{_MCP_DISCOVERY_VALIDATION_PREFIX}: {format_mcp_user_message(exc)}"
@@ -4300,13 +4652,18 @@ async def create_mcp_tool_configuration(
         metadata=doc.get("metadata"),
     )
     _validate_external_mcp_auth_or_400(doc["metadata"])
+    _reject_masked_external_mcp_secrets_or_400(doc["metadata"])
     _validate_external_mcp_timeout_or_400(
         doc["metadata"],
         await _tenant_mcp_call_timeout_ceiling(storage, str(doc["tenant_id"])),
     )
-    _inherit_missing_external_mcp_auth(
-        doc["metadata"],
-        await _stored_server_auth(storage, tenant_id=str(doc["tenant_id"]), server_id=server_id),
+    server_docs = await _stored_server_docs(
+        storage, tenant_id=str(doc["tenant_id"]), server_id=server_id
+    )
+    _inherit_missing_external_mcp_auth(doc["metadata"], _sibling_mcp_auth(server_docs))
+    _inherit_missing_request_limit(_runtime_from_tool_doc(doc), server_docs)
+    await _validate_external_mcp_save_or_400(
+        _runtime_from_tool_doc(doc), tenant_id=str(doc["tenant_id"]), server_id=server_id
     )
     doc["_id"] = await _migrate_mcp_tool_storage_id(
         storage,
@@ -4376,13 +4733,20 @@ async def create_mcp_tools_batch(
         metadata=body.metadata,
     )
     _validate_external_mcp_auth_or_400(shared_metadata)
+    _reject_masked_external_mcp_secrets_or_400(shared_metadata)
     _validate_external_mcp_timeout_or_400(
         shared_metadata,
         await _tenant_mcp_call_timeout_ceiling(storage, effective_tenant),
     )
-    _inherit_missing_external_mcp_auth(
-        shared_metadata,
-        await _stored_server_auth(storage, tenant_id=effective_tenant, server_id=server_id),
+    server_docs = await _stored_server_docs(
+        storage, tenant_id=effective_tenant, server_id=server_id
+    )
+    _inherit_missing_external_mcp_auth(shared_metadata, _sibling_mcp_auth(server_docs))
+    _inherit_missing_request_limit(_external_mcp_from_metadata(shared_metadata), server_docs)
+    await _validate_external_mcp_save_or_400(
+        _external_mcp_from_metadata(shared_metadata),
+        tenant_id=effective_tenant,
+        server_id=server_id,
     )
 
     for item in body.tools:
@@ -4458,6 +4822,9 @@ async def create_mcp_tools_batch(
             "metadata": copy.deepcopy(shared_metadata),
             "enabled": True,
         }
+        annotations = listed_annotations(item.annotations)
+        if annotations:
+            doc["metadata"][MCP_ANNOTATIONS_KEY] = annotations
         _normalize_tool_doc_for_storage(doc)
         if not ctx.is_root:
             doc["tenant_id"] = effective_tenant
@@ -4726,6 +5093,8 @@ async def update_mcp_tool_configuration(
 
     merged = {**existing, **updates}
     merged["source"] = "mcp_server"
+    server_id = str(merged.get("mcp_server") or "").strip()
+    tenant_for_id = str(merged.get("tenant_id") or ctx.tenant_id or "__root__")
     # Contract 1 parity with create: a PUT can carry a new external_mcp.auth block, so reject a
     # bad one here too. Runs before the re-keying migration below, which deletes the old doc: a
     # 400 after that would destroy the doc the request was refused. Auth lives outside
@@ -4733,11 +5102,8 @@ async def update_mcp_tool_configuration(
     if "metadata" in updates:
         # Restore before comparing/validating: a round-tripped masked secret ("abcd***wxyz")
         # means "keep the stored value", so it must not be validated or written as the mask.
-        _restore_masked_external_mcp_auth(merged.get("metadata"), existing.get("metadata"))
-        # Validate only a genuinely CHANGED auth block. The edit modal always resends metadata,
-        # so gating on "metadata sent" would re-reject an unchanged stored auth whose env secret
-        # drifted unset on an edit that never touched auth. Compared after restore so a masked
-        # round-trip reads as unchanged.
+        _restore_masked_external_mcp_secrets(merged.get("metadata"), existing.get("metadata"))
+        # The edit modal resends metadata, including legacy auth on unrelated edits.
         if _auth_from_metadata(merged.get("metadata")) != _auth_from_metadata(existing.get("metadata")):
             _validate_external_mcp_auth_or_400(merged.get("metadata"))
         # Validate the timeout only when it actually CHANGED (parity with the auth gate
@@ -4753,8 +5119,12 @@ async def update_mcp_tool_configuration(
                     str(merged.get("tenant_id") or existing.get("tenant_id") or ctx.tenant_id or "__root__"),
                 ),
             )
-    server_id = str(merged.get("mcp_server") or "").strip()
-    tenant_for_id = str(merged.get("tenant_id") or ctx.tenant_id or "__root__")
+        await _validate_external_mcp_save_or_400(
+            _runtime_from_tool_doc(merged),
+            tenant_id=tenant_for_id,
+            server_id=server_id,
+            previous=_runtime_from_tool_doc(existing),
+        )
     existing_id = str(existing.get("_id") or "")
     mcp_name = str(merged.get("name") or "").strip()
     if server_id and mcp_name:
@@ -5029,16 +5399,29 @@ async def fork_shared_mcp_server(
             },
         )
 
+    for index, doc in enumerate(to_copy):
+        fork_doc = copy.deepcopy(doc)
+        for drop in ("_id", "created_at", "updated_at", "created_by", "updated_by"):
+            fork_doc.pop(drop, None)
+        fork_doc["tenant_id"] = tenant
+        fork_doc["source"] = "mcp_server"
+        runtime = _runtime_from_tool_doc(fork_doc)
+        if runtime.get("auth") is not None:
+            runtime["auth"] = _inline_auth_for_new_mcp_tool(runtime["auth"])
+        to_copy[index] = fork_doc
+
+    validated_endpoints: set[str] = set()
+    for fork_doc in to_copy:
+        await _validate_external_mcp_save_or_400(
+            _runtime_from_tool_doc(fork_doc),
+            tenant_id=tenant,
+            server_id=sid,
+            validated_endpoints=validated_endpoints,
+        )
+
     created: list[dict] = []
     try:
-        for doc in to_copy:
-            fork_doc = copy.deepcopy(doc)
-            for drop in ("_id", "created_at", "updated_at", "created_by", "updated_by"):
-                fork_doc.pop(drop, None)
-            fork_doc["tenant_id"] = tenant
-            fork_doc["source"] = "mcp_server"
-            # Metadata (incl. embedded platform credentials) copies verbatim: the
-            # shared offering hands its key to the tenant; rotation stops here.
+        for fork_doc in to_copy:
             await save_tool_document(storage, fork_doc, actor_id=ctx.user_id)
             saved = (
                 await finder(tenant, str(fork_doc.get("name") or ""))

@@ -1,23 +1,21 @@
 import { useState } from 'react'
 import { Upload, AlertTriangle, X } from 'lucide-react'
-import { apiFetch, formatApiDetail } from '../utils_api'
+import { apiFetch, readApiError } from '../utils_api'
+import { maskBrand } from '../utils/brand'
 import useAuth from '../hooks/useAuth'
+import { useTranslation } from '../localization/useTranslation'
+import { useLocaleFormat } from '../localization/useLocaleFormat'
+import { useErrorMessage } from '../localization/useErrorMessage'
+import { apiRepairDetail } from '../localization/apiError'
+import { bundleActionLabel, bundleKindLabel, inlineBundleApplyPrompt } from '../localization/adminEntityCopy'
 
 const ALL_KINDS = ['agents', 'workflows', 'tools', 'run_configurations', 'a2a_servers']
 
-const KIND_LABEL = {
-  agents: 'Agent',
-  workflows: 'Workflow',
-  tools: 'Tool',
-  run_configurations: 'Run Configuration',
-  a2a_servers: 'A2A Server',
-}
-
 const ACTION_STYLE = {
-  insert: 'bg-emerald-600 text-white',
-  update: 'bg-blue-600 text-white',
-  skip: 'bg-slate-600 text-white',
-  error: 'bg-red-600 text-white',
+  insert: 'bg-success-soft text-success',
+  update: 'bg-info-soft text-info',
+  skip: 'bg-mist text-ink',
+  error: 'bg-danger-soft text-danger',
 }
 
 // Pure parser. Accepts three shapes and always returns the slice
@@ -60,9 +58,13 @@ function buildMiniBundle(items, kind) {
 }
 
 export default function InlineImportJson({ kind, onImported }) {
+  const t = useTranslation()
+  const { formatNumber } = useLocaleFormat()
+  const errorMessage = useErrorMessage()
   const { user } = useAuth()
   const tenantId = user?.tenant_id || ''
-  const kindLabel = KIND_LABEL[kind] || kind
+  const title = t(kind === 'tools' ? 'adminUi.importTool' : 'adminUi.importAgent')
+  const isSystem = kind === 'tools' && user?.role === 'root'
 
   const [open, setOpen] = useState(false)
   const [rawText, setRawText] = useState('')
@@ -72,7 +74,7 @@ export default function InlineImportJson({ kind, onImported }) {
   const [previewing, setPreviewing] = useState(false)
   const [applying, setApplying] = useState(false)
   const [applyResult, setApplyResult] = useState(null)
-  const [error, setError] = useState(null)
+  const [failure, setFailure] = useState(null)
 
   const reset = () => {
     setRawText('')
@@ -80,7 +82,7 @@ export default function InlineImportJson({ kind, onImported }) {
     setParseError(null)
     setPreview(null)
     setApplyResult(null)
-    setError(null)
+    setFailure(null)
   }
 
   const close = () => {
@@ -100,19 +102,17 @@ export default function InlineImportJson({ kind, onImported }) {
         const otherKinds = Object.keys(ignored)
         if (otherKinds.length > 0) {
           const list = otherKinds
-            .map(k => `${ignored[k]} ${KIND_LABEL[k] || k}${ignored[k] === 1 ? '' : 's'}`)
+            .map(k => bundleKindLabel(t, k) + ' (' + formatNumber(ignored[k]) + ')')
             .join(', ')
-          setParseError(
-            `No ${kind} in the input. Found ${list} — open the matching page to import those.`,
-          )
+          setParseError(t('adminUi.importJsonFoundOthers', { list }))
         } else {
-          setParseError(`No ${kind} found in the input`)
+          setParseError(t('adminUi.importJsonNoItems'))
         }
         return
       }
       setParsed({ items, ignored })
     } catch (e) {
-      setParseError(`Invalid JSON: ${e.message}`)
+      setParseError(t('adminUi.importJsonInvalid', { message: e.message }))
     }
   }
 
@@ -123,14 +123,14 @@ export default function InlineImportJson({ kind, onImported }) {
       setRawText(text)
       doParse(text)
     } catch (e) {
-      setParseError(`Failed to read file: ${e.message}`)
+      setParseError(t('adminUi.importJsonReadFailed', { message: e.message }))
     }
   }
 
   const doPreview = async () => {
     if (!parsed || !tenantId) return
     setPreviewing(true)
-    setError(null)
+    setFailure(null)
     setPreview(null)
     try {
       const bundle = buildMiniBundle(parsed.items, kind)
@@ -140,12 +140,11 @@ export default function InlineImportJson({ kind, onImported }) {
         body: JSON.stringify({ bundle, target_tenant_id: tenantId }),
       })
       if (!res.ok) {
-        const e = await res.json().catch(() => ({}))
-        throw new Error(formatApiDetail(e.detail) || 'Preview failed')
+        throw await readApiError(res)
       }
       setPreview(await res.json())
     } catch (e) {
-      setError(e.message)
+      setFailure(e)
     } finally {
       setPreviewing(false)
     }
@@ -155,9 +154,9 @@ export default function InlineImportJson({ kind, onImported }) {
     if (!parsed || !preview || !tenantId) return
     const summary = preview.summary?.[kind] || {}
     const writeCount = (summary.insert || 0) + (summary.update || 0)
-    if (!confirm(`Apply ${writeCount} ${kindLabel}(s) to tenant "${tenantId}"?`)) return
+    if (!confirm(inlineBundleApplyPrompt(t, tenantId, writeCount, isSystem))) return
     setApplying(true)
-    setError(null)
+    setFailure(null)
     try {
       const bundle = buildMiniBundle(parsed.items, kind)
       const res = await apiFetch('/admin/config-bundle/apply', {
@@ -166,89 +165,89 @@ export default function InlineImportJson({ kind, onImported }) {
         body: JSON.stringify({ bundle, target_tenant_id: tenantId }),
       })
       if (!res.ok) {
-        const e = await res.json().catch(() => ({}))
-        throw new Error(formatApiDetail(e.detail) || 'Apply failed')
+        throw await readApiError(res)
       }
       setApplyResult(await res.json())
       if (onImported) onImported()
     } catch (e) {
-      setError(e.message)
+      setFailure(e)
     } finally {
       setApplying(false)
     }
   }
 
+  const error = failure && errorMessage(failure)
+  const repairDetail = failure && apiRepairDetail(failure, 400, 422)
+
   return (
     <>
       <button
         onClick={() => setOpen(true)}
-        className="px-3 py-1.5 text-xs bg-slate-700 hover:bg-slate-600 rounded flex items-center gap-1"
-        title={`Import ${kindLabel}s from JSON`}
+        className="px-3 py-1.5 text-xs bg-paper border border-hairline hover:bg-mist-soft rounded flex items-center gap-1"
+        title={title}
       >
-        <Upload className="w-3.5 h-3.5" /> Import JSON
+        <Upload className="w-3.5 h-3.5" /> {t('adminUi.importJson')}
       </button>
 
       {open && (
-        <div className="fixed inset-0 bg-black/60 z-50 flex items-start justify-center pt-10 pb-10 overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-700 rounded-lg w-full max-w-3xl mx-4">
-            <div className="px-5 py-3 border-b border-slate-700 flex items-center justify-between">
-              <h2 className="text-lg font-semibold text-slate-100">
-                Import {kindLabel}s from JSON
+        <div className="fixed inset-0 bg-scrim/20 z-50 flex items-start justify-center p-4 py-10 overflow-y-auto">
+          <div className="bg-paper border border-hairline rounded-lg w-full max-w-3xl">
+            <div className="px-5 py-3 border-b border-hairline flex items-center justify-between">
+              <h2 className="text-lg font-semibold text-ink">
+                {title}
               </h2>
-              <button onClick={close} className="text-slate-400 hover:text-slate-200">
+              <button onClick={close} aria-label={t('adminUi.close')} className="text-ash hover:text-ink">
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             <div className="p-5 space-y-4">
-              <p className="text-sm text-slate-400">
-                Paste JSON below or upload a file. Accepts a full Config Bundle
-                (only the <code className="text-slate-200">{kind}</code> portion
-                will be imported), an array of {kindLabel}s, or a single {kindLabel} object.
-                Target tenant: <code className="text-slate-200">{tenantId}</code>.
+              <p className="text-sm text-ash">
+                {t('adminUi.importJsonHelp')}{' '}
+                {isSystem ? t('adminUi.importJsonTargetSystem') : t('adminUi.importJsonTargetTenant', { tenant: tenantId })}
               </p>
 
               <input
                 type="file"
                 accept="application/json,.json"
                 onChange={e => handleFile(e.target.files?.[0] || null)}
-                className="text-sm text-slate-300 file:mr-2 file:px-3 file:py-1.5 file:rounded file:border-0 file:bg-slate-700 file:text-slate-200 file:hover:bg-slate-600"
+                className="max-w-full text-sm text-graphite file:mr-2 file:px-3 file:py-1.5 file:rounded file:border file:border-solid file:border-control-line file:bg-paper file:text-ink file:hover:bg-mist-soft"
               />
 
               <textarea
                 value={rawText}
                 onChange={e => setRawText(e.target.value)}
                 onBlur={() => rawText && doParse(rawText)}
-                placeholder='{"items": {"agents": [...]}} or [...] or {...}'
+                placeholder={t('adminUi.importJsonExample', { kind })}
                 rows={8}
-                className="w-full bg-slate-800 border border-slate-700 rounded px-3 py-2 text-sm font-mono text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                className="code-input w-full rounded border px-3 py-2 font-mono text-sm"
               />
               {rawText && !parsed && !parseError && (
-                <button onClick={() => doParse(rawText)} className="px-3 py-1.5 text-xs bg-slate-700 hover:bg-slate-600 rounded">
-                  Parse
+                <button onClick={() => doParse(rawText)} className="px-3 py-1.5 text-xs bg-paper border border-hairline hover:bg-mist-soft rounded">
+                  {t('adminUi.importJsonParse')}
                 </button>
               )}
 
               {parseError && (
-                <div className="p-3 bg-red-900/40 border border-red-700 rounded text-red-200 text-sm flex items-start gap-2">
+                <div className="p-3 bg-danger-soft border border-danger-line rounded text-danger text-sm flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
-                  <span>{parseError}</span>
+                  <span>{maskBrand(parseError)}</span>
                 </div>
               )}
 
               {parsed && (
-                <div className="bg-slate-800 border border-slate-700 rounded p-3 space-y-2">
-                  <div className="text-sm text-slate-200">
-                    Ready to import <strong>{parsed.items.length}</strong> {kindLabel}{parsed.items.length === 1 ? '' : 's'}.
+                <div className="bg-paper border border-hairline rounded p-3 space-y-2">
+                  <div className="text-sm text-ink">
+                    {t('adminUi.importJsonReady', { amount: formatNumber(parsed.items.length) })}
                   </div>
                   {Object.keys(parsed.ignored).length > 0 && (
-                    <div className="p-2 bg-yellow-900/30 border border-yellow-700 rounded text-yellow-200 text-xs flex items-start gap-2">
+                    <div className="p-2 bg-warning-soft border border-warning-line rounded text-warning text-xs flex items-start gap-2">
                       <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
                       <div>
-                        <div className="font-medium mb-1">Other kinds in input — ignored on this page:</div>
+                        <div className="font-medium mb-1">{t('adminUi.importJsonOtherKinds')}</div>
                         <ul className="list-disc list-inside">
                           {Object.entries(parsed.ignored).map(([k, n]) => (
-                            <li key={k}>{n} {KIND_LABEL[k] || k}{n === 1 ? '' : 's'} — use the {KIND_LABEL[k] || k}s page</li>
+                            <li key={k}>{t('adminUi.importJsonOtherKind', { kind: bundleKindLabel(t, k), amount: formatNumber(n) })}</li>
                           ))}
                         </ul>
                       </div>
@@ -258,17 +257,17 @@ export default function InlineImportJson({ kind, onImported }) {
                     <button
                       onClick={doPreview}
                       disabled={previewing}
-                      className="px-3 py-1.5 text-xs bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded"
+                      className="px-3 py-1.5 text-xs bg-action text-action-fg hover:bg-action-hover disabled:opacity-50 rounded"
                     >
-                      {previewing ? 'Previewing…' : 'Preview changes'}
+                      {previewing ? t('adminUi.previewing') : t('adminUi.importJsonPreview')}
                     </button>
                     {preview && !applyResult && (
                       <button
                         onClick={doApply}
                         disabled={applying}
-                        className="px-3 py-1.5 text-xs bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 rounded"
+                        className="px-3 py-1.5 text-xs bg-action text-action-fg hover:bg-action-hover disabled:opacity-50 rounded"
                       >
-                        {applying ? 'Applying…' : 'Apply'}
+                        {applying ? t('adminUi.applying') : t('adminUi.apply')}
                       </button>
                     )}
                   </div>
@@ -276,19 +275,22 @@ export default function InlineImportJson({ kind, onImported }) {
               )}
 
               {error && (
-                <div className="p-3 bg-red-900/40 border border-red-700 rounded text-red-200 text-sm flex items-start gap-2">
+                <div className="p-3 bg-danger-soft border border-danger-line rounded text-danger text-sm flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
-                  <span>{error}</span>
+                  <div className="min-w-0 break-words">
+                    <span>{maskBrand(error)}</span>
+                    {repairDetail && <p>{repairDetail}</p>}
+                  </div>
                 </div>
               )}
 
-              {preview && <DiffResult result={preview} kind={kind} label="Preview" />}
-              {applyResult && <DiffResult result={applyResult} kind={kind} label="Applied" />}
+              {preview && <DiffResult result={preview} kind={kind} label={t('adminUi.importPreview')} />}
+              {applyResult && <DiffResult result={applyResult} kind={kind} label={t('adminUi.importApplied')} />}
             </div>
 
-            <div className="px-5 py-3 border-t border-slate-700 flex justify-end">
-              <button onClick={close} className="px-3 py-1.5 text-xs bg-slate-700 hover:bg-slate-600 rounded">
-                {applyResult ? 'Close' : 'Cancel'}
+            <div className="px-5 py-3 border-t border-hairline flex justify-end">
+              <button onClick={close} className="px-3 py-1.5 text-xs bg-paper border border-hairline hover:bg-mist-soft rounded">
+                {applyResult ? t('adminUi.close') : t('adminUi.cancel')}
               </button>
             </div>
           </div>
@@ -299,46 +301,48 @@ export default function InlineImportJson({ kind, onImported }) {
 }
 
 function DiffResult({ result, kind, label }) {
+  const t = useTranslation()
+  const { formatNumber } = useLocaleFormat()
   const items = result.items?.[kind] || []
   const counts = result.summary?.[kind]
   if (!counts || counts.total === 0) {
     return (
-      <div className="bg-slate-800 border border-slate-700 rounded p-3 text-sm text-slate-400">
-        {label}: no {kind} affected.
+      <div className="bg-paper border border-hairline rounded p-3 text-sm text-ash">
+        {t('adminUi.importNoChanges', { label })}
       </div>
     )
   }
   return (
-    <div className="bg-slate-800 rounded border border-slate-700 overflow-hidden">
-      <div className="px-3 py-2 bg-slate-700/50 text-sm text-slate-200">
-        <span className="font-medium">{label} — {kind}</span>
-        <span className="ml-3 text-slate-400">
-          total={counts.total} · insert={counts.insert} · update={counts.update} · skip={counts.skip} · error={counts.error}
+    <div className="bg-paper rounded border border-hairline overflow-hidden">
+      <div className="px-3 py-2 bg-mist-soft text-sm text-ink">
+        <span className="font-medium">{label} — {bundleKindLabel(t, kind)}</span>
+        <span className="ml-3 text-ash">
+          {t('adminUi.bundleTotal')}{formatNumber(counts.total)} {t('adminUi.bundleInsert')}{formatNumber(counts.insert)} {t('adminUi.bundleUpdate')}{formatNumber(counts.update)} {t('adminUi.bundleSkip')}{formatNumber(counts.skip)} {t('adminUi.bundleError')}{formatNumber(counts.error)}
         </span>
       </div>
       <table className="w-full text-sm">
-        <thead className="bg-slate-800/80 text-slate-400 text-xs uppercase">
+        <thead className="bg-paper text-ash text-xs uppercase">
           <tr>
-            <th className="px-3 py-2 text-left w-24">Action</th>
+            <th className="px-3 py-2 text-left w-24">{t('adminUi.action')}</th>
             <th className="px-3 py-2 text-left">_id</th>
-            <th className="px-3 py-2 text-left">Detail</th>
+            <th className="px-3 py-2 text-left">{t('adminUi.detail')}</th>
           </tr>
         </thead>
-        <tbody className="divide-y divide-slate-700/50">
+        <tbody className="divide-y divide-hairline">
           {items.map((it, i) => (
             <tr key={i}>
               <td className="px-3 py-2">
-                <span className={`inline-block px-2 py-0.5 rounded text-xs font-semibold ${ACTION_STYLE[it.action] || 'bg-slate-500 text-white'}`}>
-                  {(it.action || 'unknown').toUpperCase()}
+                <span className={`inline-block px-2 py-0.5 rounded text-xs font-semibold ${ACTION_STYLE[it.action] || 'bg-ash text-ink'}`}>
+                  {bundleActionLabel(t, it.action)}
                 </span>
               </td>
-              <td className="px-3 py-2 font-mono text-slate-200">{it._id}</td>
-              <td className="px-3 py-2 text-slate-300">
-                {it.action === 'error' && <span className="text-red-400">{it.error}</span>}
+              <td className="px-3 py-2 font-mono text-ink">{it._id}</td>
+              <td className="px-3 py-2 text-graphite">
+                {it.action === 'error' && <span className="text-danger">{maskBrand(it.error)}</span>}
                 {it.action === 'update' && it.diff && it.diff.length > 0 && (
                   <details className="cursor-pointer">
-                    <summary className="text-slate-300 select-none">{it.diff.length} field(s) changed</summary>
-                    <ul className="mt-1 ml-4 text-xs text-slate-400 list-disc list-inside">
+                    <summary className="text-graphite select-none">{formatNumber(it.diff.length)} {t('adminUi.fieldsChanged')}</summary>
+                    <ul className="mt-1 ml-4 text-xs text-ash list-disc list-inside">
                       {it.diff.map((d, j) => (
                         <li key={j}><code className="font-mono">{d.field}</code></li>
                       ))}
@@ -346,8 +350,8 @@ function DiffResult({ result, kind, label }) {
                   </details>
                 )}
                 {it.ref_notes && it.ref_notes.length > 0 && (
-                  <ul className="mt-1 ml-4 text-xs text-amber-400 list-disc list-inside">
-                    {it.ref_notes.map((n, j) => <li key={j}>{n}</li>)}
+                  <ul className="mt-1 ml-4 text-xs text-warning list-disc list-inside">
+                    {it.ref_notes.map((n, j) => <li key={j}>{maskBrand(n)}</li>)}
                   </ul>
                 )}
               </td>

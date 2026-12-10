@@ -2,10 +2,11 @@
  * Tool journal pairing for the chat feed.
  *
  * Mirrors the backend rule (ADR-0008): a result closes the EARLIEST
- * still-open call with the same (run_id, tool_call_id) — providers may
- * reuse a call id across rounds within one run, so the id alone is
- * ambiguous. Messages must be ascending by sequence (useMessages keeps
- * them sorted).
+ * still-open call with the same (run_id, task_id, tool_call_id) — providers
+ * may reuse a call id across rounds within one run, and map items run side
+ * by side in one run as separate tasks, so the id alone is ambiguous. A
+ * record with no task id pairs only with records that have none. Messages
+ * must be ascending by sequence (useMessages keeps them sorted).
  */
 
 export function buildToolJournalIndex(messages) {
@@ -17,7 +18,7 @@ export function buildToolJournalIndex(messages) {
   for (const m of messages || []) {
     if (!m || typeof m !== 'object') continue
     const callId = m.data?.tool_call_id
-    const key = JSON.stringify([m.run_id ?? null, callId])
+    const key = JSON.stringify([m.run_id ?? null, m.data?.task_id ?? null, callId])
     if (m.type === 'tool_call') {
       if (!callId) continue
       seenCallKeys.add(key)

@@ -8,6 +8,8 @@
  * hidden by default and revealed by the Raw toggle; nothing is dropped.
  */
 
+import { maskBrand } from './brand.js'
+
 // Low-signal, high-volume event types hidden in the default (signal) view.
 // `.delta` chunks are stripped before the log by filterEventsForDisplay, but a
 // live one can still arrive, so the suffix is covered here too.
@@ -19,6 +21,8 @@ export const TELE_TYPES = new Set([
   'tool_started',
   'tool_executed',
   'snapshot_created',
+  'sandbox_opened',
+  'sandbox_closed',
 ])
 
 export function isTelemetryType(type) {
@@ -36,7 +40,7 @@ export function categoryOf(type) {
   if (t.startsWith('auction')) return 'Auction'
   if (t.startsWith('approval')) return 'Approval'
   if (t.startsWith('project')) return 'Project'
-  if (t.startsWith('container')) return 'Container'
+  if (t.startsWith('container') || t.startsWith('sandbox_')) return 'Container'
   if (t === 'snapshot_created') return 'Snapshot'
   if (t.startsWith('deploy')) return 'Deploy'
   if (t === 'collapsed_thought') return 'Thought'
@@ -125,7 +129,9 @@ function collectSearchValues(node, out, budget, depth) {
   if (node == null || depth > SEARCH_MAX_DEPTH || budget.n >= SEARCH_TEXT_CAP) return
   const t = typeof node
   if (t === 'string') {
-    const s = node.length > SEARCH_STRING_CAP ? node.slice(0, SEARCH_STRING_CAP) : node
+    // Mask like EventCard renders this same data (maskBrand/maskBrandJson), or
+    // a query for the masked text on screen would miss.
+    const s = maskBrand(node.length > SEARCH_STRING_CAP ? node.slice(0, SEARCH_STRING_CAP) : node)
     out.push(s)
     budget.n += s.length + 1
   } else if (t === 'number') {
@@ -152,7 +158,13 @@ function buildSearchText(event, data, agentLabel, agentId, tool, phase, cat) {
   // The walk can't reproduce these from `data`. Then every leaf value in `data`, then
   // top-level `event.content` (synthetic collapsed_thought carries content there, and
   // has no `data`).
-  const out = [event.type, agentLabel, agentId, tool, phase, cat]
+  // agentLabel/tool are masked: EventPrimaryLine renders both through maskBrand
+  // (the agent chip, the inline tool name) — unmasked here would desync search
+  // from what's on screen, same as every leaf below. agentId sits raw next to
+  // the masked agentLabel so a raw id pasted from Loki still matches; tool has
+  // no separate id field, so the raw string goes in alongside its masked form
+  // for the same reason.
+  const out = [event.type, maskBrand(agentLabel), agentId, maskBrand(tool), tool, phase, cat]
   const budget = { n: out.join(' ').length }
   collectSearchValues(data, out, budget, 0)
   collectSearchValues(event.content, out, budget, 0)
@@ -216,6 +228,22 @@ export function annotateEvents(events) {
 
 export const STATUS_LABEL = { success: 'success', error: 'error', run: 'running', info: 'info' }
 
+// agent/tool/server values are free-text labels masked where they render
+// (EventPrimaryLine's row, EventModelCog's server line — same field masked
+// on the A2A/MCP settings tables). The EventModelCog "Edit" link is built
+// from a separate wire id (_serverEditRef), never from this label, so
+// masking it here can't break the link. model is a vendor model id, never
+// user-controlled free text, so it stays unmasked.
+const MASKED_FACET_KEYS = new Set(['agent', 'tool', 'server'])
+
+// Choke point shared by the dropdown option text and the filter chip text,
+// so both always match what the event row actually renders.
+export function facetValueLabel(facet, value) {
+  if (facet.key === 'status') return STATUS_LABEL[value] || value
+  if (MASKED_FACET_KEYS.has(facet.key)) return maskBrand(value)
+  return value
+}
+
 // Search tokens over event-derived data plus fields eventEnrichment joins from
 // outside the stream: `model` (agent_llm_calls) and `server`/`address` (configs).
 const TOKEN_FIELDS = new Set(['agent', 'tool', 'status', 'type', 'phase', 'category', 'model', 'server', 'address'])
@@ -237,17 +265,26 @@ export function parseQuery(query) {
   return { terms, tokens }
 }
 
+// Masks whichever fields facetValueLabel()/the row render masked (agent
+// label, tool, server), same reasoning as buildSearchText above: a
+// `field:value` query for the masked text on screen must hit. _agentId
+// stays raw alongside the masked label — same never-masked wire id
+// buildSearchText mixes in for the plain-term haystack.
 function tokenHaystack(ev, field) {
   switch (field) {
-    case 'agent': return `${ev._agentLabel} ${ev._agentId}`
-    case 'tool': return ev._tool
+    case 'agent': return `${maskBrand(ev._agentLabel)} ${ev._agentId}`
+    // tool/server/address have no separate raw-id field like agent's
+    // _agentId — the same field is both the masked label and the raw wire
+    // value, so both forms go in: pasting the masked label seen on screen
+    // and pasting the raw id copied from Loki/a deep-link must both match.
+    case 'tool': return `${maskBrand(ev._tool)} ${ev._tool || ''}`
     case 'status': return `${ev._status} ${STATUS_LABEL[ev._status] || ''}`
     case 'type': return ev.type || ''
     case 'phase': return ev._phase
     case 'category': return ev._cat
     case 'model': return ev._model || ''
-    case 'server': return ev._server || ''
-    case 'address': return ev._address || ''
+    case 'server': return `${maskBrand(ev._server || '')} ${ev._server || ''}`
+    case 'address': return `${maskBrand(ev._address || '')} ${ev._address || ''}`
     default: return ''
   }
 }

@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight } from 'lucide-react'
-import Editor from '@monaco-editor/react'
-import { apiFetch } from '../../utils_api'
+import Editor from '../../localization/LocalizedCodeEditor'
+import { apiFetch, readApiError } from '../../utils_api'
+import { maskBrand } from '../../utils/brand'
 import PluginParamsReference from './PluginParamsReference'
+import { useTranslation } from '../../localization/useTranslation'
+import { useErrorMessage } from '../../localization/useErrorMessage'
+import Switch from '../ui/Switch'
 
 // The per-plugin settings object is { enabled, ...config }. The toggle owns
 // `enabled` (always written as a JSON boolean — a string "false" would read as
@@ -22,17 +26,17 @@ function applyEnabled(config, enabled) {
   return { ...config, enabled: !!enabled }
 }
 
-function parseConfig(text) {
+export function parsePluginConfig(text) {
   const t = (text || '').trim()
   if (!t) return { ok: true, value: {} }
   let parsed
   try {
     parsed = JSON.parse(t)
   } catch {
-    return { ok: false, error: 'Invalid JSON' }
+    return { ok: false, errorKey: 'workflowUi.editor.invalidJson' }
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { ok: false, error: 'Configuration must be a JSON object' }
+    return { ok: false, errorKey: 'workflowUi.plugin.expectedObject' }
   }
   return { ok: true, value: parsed }
 }
@@ -58,10 +62,12 @@ export function hasSchemaError(markers) {
   return Array.isArray(markers) && markers.some((m) => m && m.severity === 8)
 }
 
-// Collapsed matches the historical 150px field; expanded mirrors MonacoJsonField (AppFactory-304).
+// Collapsed matches the historical 150px field; expanded mirrors MonacoJsonField.
 export const PLUGIN_MONACO_HEIGHT = { collapsed: '150px', expanded: '360px' }
 
 export default function PluginsCard({ plugins = {}, onChange, onErrorChange }) {
+  const t = useTranslation()
+  const errorMessage = useErrorMessage()
   const [catalog, setCatalog] = useState([])
   const [loading, setLoading] = useState(true)
   const [fetchError, setFetchError] = useState(null)
@@ -76,7 +82,7 @@ export default function PluginsCard({ plugins = {}, onChange, onErrorChange }) {
   // plugin exposes config keys yet, so a bare box is just a mystery. A plugin
   // that already has saved config opens so existing config is never hidden.
   const [expanded, setExpanded] = useState({})
-  // name -> Monaco field taller than the default 150px (AppFactory-307 Expand)
+  // name -> Monaco field taller than the default 150px
   const [editorTall, setEditorTall] = useState({})
 
   // Fetch once: the catalog of AVAILABLE plugins is registry-driven, so a fresh
@@ -90,7 +96,7 @@ export default function PluginsCard({ plugins = {}, onChange, onErrorChange }) {
       setFetchError(null)
       try {
         const res = await apiFetch('/settings/plugins')
-        if (!res.ok) throw new Error('Failed to load plugin catalog')
+        if (!res.ok) throw await readApiError(res)
         const data = await res.json()
         if (cancelled) return
         const list = Array.isArray(data.plugins) ? data.plugins : []
@@ -104,7 +110,7 @@ export default function PluginsCard({ plugins = {}, onChange, onErrorChange }) {
         setConfigText(seeded)
         setExpanded(opened)
       } catch (err) {
-        if (!cancelled) setFetchError(err.message || 'Failed to load plugin catalog')
+        if (!cancelled) setFetchError(err)
       } finally {
         if (!cancelled) setLoading(false)
       }
@@ -121,11 +127,7 @@ export default function PluginsCard({ plugins = {}, onChange, onErrorChange }) {
   // client. Two sources block Save: configErr (JSON parse) and schemaErr (schema
   // validation); either one is enough.
   //
-  // The effect depends ONLY on the two error maps (the real triggers) and reads the
-  // callback from a ref. Taking onErrorChange as a dep loops forever when the
-  // parent passes an inline callback whose setState makes a new object each
-  // render (TenantManagement): notify → parent re-render → new callback
-  // identity → effect re-fires → "Maximum update depth exceeded".
+  // Depending on an inline callback would rerun this effect whenever its parent renders.
   const onErrorChangeRef = useRef(onErrorChange)
   useEffect(() => {
     onErrorChangeRef.current = onErrorChange
@@ -133,15 +135,15 @@ export default function PluginsCard({ plugins = {}, onChange, onErrorChange }) {
   useEffect(() => {
     const hasError =
       Object.values(configErr).some(Boolean) || Object.values(schemaErr).some(Boolean)
-    onErrorChangeRef.current?.(hasError ? 'Fix invalid plugin configuration before saving' : null)
-  }, [configErr, schemaErr])
+    onErrorChangeRef.current?.(hasError ? t('adminUi.fixInvalidPluginConfigurationBeforeSaving') : null)
+  }, [configErr, schemaErr, t])
 
   const handleToggle = useCallback(
     (name) => {
       const nextEnabled = !(plugins[name]?.enabled === true)
       // Keep whatever the editor holds if it currently parses; otherwise fall
       // back to the last saved config so a mid-edit toggle can't lose keys.
-      const res = parseConfig(configText[name])
+      const res = parsePluginConfig(configText[name])
       const baseConfig = res.ok ? res.value : configWithoutEnabled(plugins[name])
       onChange?.({ ...plugins, [name]: applyEnabled(baseConfig, nextEnabled) })
     },
@@ -151,8 +153,8 @@ export default function PluginsCard({ plugins = {}, onChange, onErrorChange }) {
   const handleConfigChange = useCallback(
     (name, text) => {
       setConfigText((prev) => ({ ...prev, [name]: text }))
-      const res = parseConfig(text)
-      setConfigErr((prev) => ({ ...prev, [name]: res.ok ? null : res.error }))
+      const res = parsePluginConfig(text)
+      setConfigErr((prev) => ({ ...prev, [name]: res.ok ? null : res.errorKey }))
       if (res.ok) {
         const enabled = plugins[name]?.enabled === true
         onChange?.({ ...plugins, [name]: applyEnabled(res.value, enabled) })
@@ -189,20 +191,20 @@ export default function PluginsCard({ plugins = {}, onChange, onErrorChange }) {
   }, [catalog])
 
   return (
-    <div className="mt-4 border-t border-slate-700 pt-4">
-      <h2 className="text-sm font-semibold mb-1">Plugins</h2>
-      <p className="text-xs text-slate-400 mb-3">
-        Enable and configure plugins for this tenant. Changes apply from the next agent run — no restart needed.
+    <div className="mt-4 border-t border-hairline pt-4">
+      <h2 className="text-sm font-semibold mb-1">{t('adminUi.plugins')}</h2>
+      <p className="text-xs text-ash mb-3">
+        {t('adminUi.enableAndConfigurePluginsForThisTenant')}
       </p>
 
-      {loading && <div className="text-slate-400 text-sm">Loading plugins…</div>}
+      {loading && <div className="text-ash text-sm">{t('adminUi.loadingPlugins')}</div>}
       {fetchError && (
-        <div className="text-red-300 text-sm bg-red-900/30 border border-red-800 rounded px-3 py-2">
-          {fetchError}
+        <div className="text-danger text-sm bg-danger-soft border border-danger-line rounded px-3 py-2">
+          {errorMessage(fetchError, 'workflowUi.plugin.loadFailed')}
         </div>
       )}
       {!loading && !fetchError && catalog.length === 0 && (
-        <div className="text-slate-400 text-sm">No plugins are available.</div>
+        <div className="text-ash text-sm">{t('adminUi.noPluginsAreAvailable')}</div>
       )}
 
       <div className="space-y-3">
@@ -210,25 +212,25 @@ export default function PluginsCard({ plugins = {}, onChange, onErrorChange }) {
           const enabled = plugins[p.name]?.enabled === true
           // Parse error wins the message (schema validation on unparseable JSON is
           // moot); a schema error still blocks Save and force-opens the editor.
-          const err =
+          const errorKey =
             configErr[p.name] ||
-            (schemaErr[p.name] ? 'Configuration does not match the plugin schema' : null)
+            (schemaErr[p.name] ? 'workflowUi.plugin.schemaMismatch' : null)
           // Force-open on error: a collapsed editor must never hide the reason
           // Save is blocked.
-          const open = expanded[p.name] || !!err
+          const open = expanded[p.name] || !!errorKey
           return (
-            <div key={p.name} className="bg-slate-900/40 border border-slate-700 rounded p-3">
+            <div key={p.name} className="bg-canvas border border-hairline rounded p-3">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <div className="text-sm font-medium text-slate-200 font-mono">{p.name}</div>
-                  {p.description && <div className="text-xs text-slate-400 mt-0.5">{p.description}</div>}
+                  <div className="text-sm font-medium text-ink font-mono">{maskBrand(p.name)}</div>
+                  {p.description && <div className="text-xs text-ash mt-0.5">{maskBrand(p.description)}</div>}
                   {Array.isArray(p.subscribed_hooks) && p.subscribed_hooks.length > 0 && (
                     <div className="flex flex-wrap gap-1 mt-1.5">
                       {p.subscribed_hooks.map((h) => (
                         <span
                           key={h}
-                          className="px-1.5 py-0.5 rounded bg-slate-700 text-[10px] text-slate-300 font-mono"
-                          title="Hook this plugin subscribes to (set in code, read-only)"
+                          className="px-1.5 py-0.5 rounded bg-mist text-xs text-graphite font-mono"
+                          title={t('adminUi.hookThisPluginSubscribesToSetIn')}
                         >
                           {h}
                         </span>
@@ -236,22 +238,11 @@ export default function PluginsCard({ plugins = {}, onChange, onErrorChange }) {
                     </div>
                   )}
                 </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={enabled}
-                  aria-label={`${enabled ? 'Disable' : 'Enable'} ${p.name}`}
-                  onClick={() => handleToggle(p.name)}
-                  className={`shrink-0 relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
-                    enabled ? 'bg-blue-600' : 'bg-slate-600'
-                  }`}
-                >
-                  <span
-                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                      enabled ? 'translate-x-4' : 'translate-x-0.5'
-                    }`}
-                  />
-                </button>
+                <Switch
+                  checked={enabled}
+                  onChange={() => handleToggle(p.name)}
+                  label={t(enabled ? 'workflowUi.plugin.disable' : 'workflowUi.plugin.enable', { name: maskBrand(p.name) })}
+                />
               </div>
 
               <PluginParamsReference schema={p.config_schema} guide={p.guide} groups={p.param_groups} />
@@ -261,29 +252,29 @@ export default function PluginsCard({ plugins = {}, onChange, onErrorChange }) {
                   type="button"
                   aria-expanded={open}
                   onClick={() => setExpanded((prev) => ({ ...prev, [p.name]: !open }))}
-                  className="flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200"
+                  className="flex items-center gap-1 text-xs text-ash hover:text-ink"
                 >
                   {open ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
-                  Advanced configuration (JSON)
+                  {t('adminUi.advancedConfigurationJson')}
                 </button>
                 {open && (
                   <div className="mt-1.5">
                     <div className="mb-1 flex items-center justify-between gap-2">
-                      <p className="text-[11px] text-slate-500">
-                        Optional. Start typing a key for suggestions; unknown keys are flagged.
+                      <p className="text-xs text-ash">
+                        {t('adminUi.optionalStartTypingAKeyForSuggestions')}
                       </p>
                       <button
                         type="button"
                         onClick={() =>
                           setEditorTall((prev) => ({ ...prev, [p.name]: !prev[p.name] }))
                         }
-                        className="shrink-0 text-[11px] text-slate-400 hover:text-slate-200"
+                        className="shrink-0 text-xs text-ash hover:text-ink"
                       >
-                        {editorTall[p.name] ? 'Collapse editor' : 'Expand editor'}
+                        {editorTall[p.name] ? t('adminUi.collapseEditor') : t('adminUi.expandEditor')}
                       </button>
                     </div>
                     <div
-                      className={`border rounded ${err ? 'border-red-600' : 'border-slate-600'}`}
+                      className={`border rounded ${errorKey ? 'border-danger-line' : 'border-hairline'}`}
                       onKeyDown={(e) => e.stopPropagation()}
                     >
                       <Editor
@@ -293,7 +284,6 @@ export default function PluginsCard({ plugins = {}, onChange, onErrorChange }) {
                             : PLUGIN_MONACO_HEIGHT.collapsed
                         }
                         language="json"
-                        theme="vs-dark"
                         path={`internal://plugin-config/${p.name}`}
                         defaultValue={configText[p.name] ?? ''}
                         onChange={(text) => handleConfigChange(p.name, text ?? '')}
@@ -313,7 +303,7 @@ export default function PluginsCard({ plugins = {}, onChange, onErrorChange }) {
                         }}
                       />
                     </div>
-                    {err && <div className="text-[11px] text-red-400 mt-0.5">{err}</div>}
+                    {errorKey && <div className="text-xs text-danger mt-0.5">{t(errorKey)}</div>}
                   </div>
                 )}
               </div>

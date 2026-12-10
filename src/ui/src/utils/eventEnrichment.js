@@ -1,4 +1,5 @@
 import { cleanAgentName } from './eventFacets.js'
+import { maskBrand } from './brand.js'
 
 // Joins per-run agent_llm_calls onto events. Events carry no model, so we index
 // the calls by the keys events DO carry and resolve the finest available match.
@@ -116,7 +117,13 @@ export function enrichEvents(events, { modelIndex, configMaps } = {}) {
     const server = s?.server || ''
     const address = s?.address || ''
     const base = { ...ev, _model: model, _modelCallId: m?.callId || '', _server: server, _address: address, _serverKind: s?.kind || '', _serverEditRef: s?.editRef || '' }
-    const extra = [model, server, address].filter(Boolean).join(' ').toLowerCase()
+    // server/address are masked here to match how eventFacets (facetValueLabel/
+    // tokenHaystack) and EventModelCog's popover actually display them — model
+    // is a vendor model id, never user-controlled free text, so it stays raw.
+    // Both forms go in, same as tokenHaystack's 'server'/'address' cases: an
+    // engineer pastes either the masked label on screen or the raw address
+    // copied from a Loki log line into this free-text search.
+    const extra = [model, maskBrand(server), server, maskBrand(address), address].filter(Boolean).join(' ').toLowerCase()
     return extra ? { ...base, _search: `${ev._search || ''} ${extra}` } : base
   })
 }

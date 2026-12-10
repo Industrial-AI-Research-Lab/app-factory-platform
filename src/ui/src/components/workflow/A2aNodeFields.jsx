@@ -1,7 +1,10 @@
+import { useTranslation } from '../../localization/useTranslation'
+import { useErrorMessage } from '../../localization/useErrorMessage'
 import { useState, useEffect } from 'react'
 import { Link } from 'react-router-dom'
 import { ExternalLink, Plus, Trash2, RefreshCw, AlertTriangle } from 'lucide-react'
-import { apiFetch } from '../../utils_api'
+import { apiFetch, readApiError } from '../../utils_api'
+import { maskBrand } from '../../utils/brand'
 
 const PART_OPTIONS = ['text', 'data']
 const CONTEXT_KEY_DATALIST_ID = 'a2a-context-keys'
@@ -27,6 +30,8 @@ function requiredParamExtensions(card) {
  * picks from keys that actually exist in this workflow instead of guessing them.
  */
 export default function A2aNodeFields({ form, servers, contextKeyOptions, onChange, disabled, validationIssues = [] }) {
+  const t = useTranslation()
+  const errorMessage = useErrorMessage()
   const reads = Array.isArray(form.reads) ? form.reads : []
   const writes = Array.isArray(form.writes) ? form.writes : []
 
@@ -44,10 +49,10 @@ export default function A2aNodeFields({ form, servers, contextKeyOptions, onChan
   // server record. Reset the local override whenever the picked server changes.
   const [discoveredCard, setDiscoveredCard] = useState(null)
   const [discovering, setDiscovering] = useState(false)
-  const [discoverError, setDiscoverError] = useState('')
+  const [discoverError, setDiscoverError] = useState(null)
   useEffect(() => {
     setDiscoveredCard(null)
-    setDiscoverError('')
+    setDiscoverError(null)
   }, [serverId])
 
   const card = discoveredCard || selectedServer?.cached_agent_card_summary || null
@@ -57,26 +62,22 @@ export default function A2aNodeFields({ form, servers, contextKeyOptions, onChan
   async function discoverCard() {
     if (!serverId || discovering) return
     setDiscovering(true)
-    setDiscoverError('')
+    setDiscoverError(null)
     try {
       // refresh-cache forces a live re-fetch + persists, but returns only counts — so we
       // re-GET the server to pull the full (rich) cached_agent_card_summary back.
       const refreshed = await apiFetch(`/configurations/a2a/${serverId}/refresh-cache`, { method: 'POST' })
       if (!refreshed.ok) {
-        throw new Error(refreshed.status === 403 ? 'forbidden' : `status ${refreshed.status}`)
+        throw await readApiError(refreshed)
       }
       const res = await apiFetch(`/configurations/a2a/${serverId}`)
-      if (!res.ok) throw new Error(`status ${res.status}`)
+      if (!res.ok) throw await readApiError(res)
       const data = await res.json()
       const summary = data?.cached_agent_card_summary || null
       setDiscoveredCard(summary)
-      if (!summary) setDiscoverError('Agent responded but published no card summary.')
+      if (!summary) setDiscoverError({ fallbackKey: 'workflowUi.a2a.noCardSummary' })
     } catch (e) {
-      setDiscoverError(
-        e.message === 'forbidden'
-          ? 'You need tenant-admin rights to refresh this card.'
-          : 'Could not reach the agent to discover its card.'
-      )
+      setDiscoverError({ error: e, fallbackKey: e.status === 403 ? 'workflowUi.a2a.forbidden' : 'workflowUi.a2a.discoverFailed' })
     } finally {
       setDiscovering(false)
     }
@@ -97,91 +98,91 @@ export default function A2aNodeFields({ form, servers, contextKeyOptions, onChan
     onChange('writes', writes.filter((_, i) => i !== idx))
 
   const inputCls =
-    'w-full px-2 py-1.5 bg-slate-700 border border-slate-600 rounded text-sm text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-50'
+    'w-full px-2 py-1.5 bg-paper border border-control-line rounded text-sm text-ink disabled:bg-mist-soft disabled:text-ash'
   const rowInputCls =
-    'w-full px-2 py-1 bg-slate-700 border border-slate-600 rounded text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-cyan-500 disabled:opacity-50'
+    'w-full px-2 py-1 bg-paper border border-control-line rounded text-xs text-ink disabled:bg-mist-soft disabled:text-ash'
 
   return (
     <>
       {/* Server picker */}
       <div>
-        <label className="block text-xs font-medium text-slate-400 mb-1">A2A Server</label>
+        <label className="block text-xs font-medium text-ash mb-1">{t('workflowUi.a2a.server')}</label>
         <select
           value={serverId}
           onChange={(e) => onChange('server_id', e.target.value)}
           disabled={disabled}
           className={inputCls}
         >
-          <option value="">Select A2A server…</option>
+          <option value="">{t('workflowUi.a2a.selectServer')}</option>
           {serverOptions.map((o) => (
-            <option key={o.value} value={o.value}>{o.label}</option>
+            <option key={o.value} value={o.value}>{maskBrand(o.label)}</option>
           ))}
           {/* Preserve a server_id that isn't in the current tenant's list (e.g. imported
               from another tenant) instead of silently dropping it on the next save. */}
           {!selectedKnown && (
-            <option value={serverId}>{serverId} (not in this tenant)</option>
+            <option value={serverId}>{t('workflowUi.a2a.unavailableId', { id: serverId })}</option>
           )}
         </select>
         <Link
           to="/configurations/a2a"
           target="_blank"
-          className="inline-flex items-center gap-1 mt-1.5 text-xs text-blue-400 hover:text-blue-300 transition-colors"
+          className="inline-flex items-center gap-1 mt-1.5 text-xs text-info hover:text-info/80 transition-colors"
         >
           <ExternalLink className="w-3 h-3" />
-          Manage A2A servers
+          {t('workflowUi.a2a.manageServers')}
         </Link>
         {!serverId && (
-          <div className="mt-2 p-2 bg-red-900/30 border border-red-700/50 rounded text-xs text-red-300">
-            Required: pick the A2A server this node calls. The node fails preflight without it.
+          <div className="mt-2 p-2 bg-danger-soft border border-danger-line rounded text-xs text-danger">
+            {t('workflowUi.a2a.requiredServer')}
           </div>
         )}
         {serverId && !selectedKnown && (
-          <div className="mt-2 p-2 bg-amber-900/30 border border-amber-700/50 rounded text-xs text-amber-300">
-            This server id is not registered for the current tenant — the node will fail preflight. Re-pick a server from the list.
+          <div className="mt-2 p-2 bg-warning-soft border border-warning-line rounded text-xs text-warning">
+            {t('workflowUi.a2a.unregisteredServer')}
           </div>
         )}
       </div>
 
       {/* Agent card — what the picked agent offers and requires */}
       {serverId && selectedKnown && (
-        <div className="rounded border border-cyan-700/40 bg-slate-900/40 p-2 space-y-2">
+        <div className="rounded border border-info-line bg-canvas p-2 space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-cyan-300">Agent card</span>
+            <span className="text-xs font-semibold uppercase tracking-wider text-info">{t('workflowUi.a2a.agentCard')}</span>
             <button
               type="button"
               onClick={discoverCard}
               disabled={discovering}
-              className="inline-flex items-center gap-1 text-[11px] text-cyan-400 hover:text-cyan-300 disabled:opacity-50"
-              title="Re-fetch the agent's card from its endpoint"
+              className="inline-flex items-center gap-1 text-xs text-info hover:text-info/80 disabled:opacity-50"
+              title={t('workflowUi.a2a.fetchHelp')}
             >
               <RefreshCw className={`w-3 h-3 ${discovering ? 'animate-spin' : ''}`} />
-              {discovering ? 'Discovering…' : card ? 'Refresh' : 'Discover'}
+              {discovering ? t('workflowUi.a2a.discovering') : card ? t('workflowUi.a2a.refresh') : t('workflowUi.a2a.discover')}
             </button>
           </div>
 
           {discoverError && (
-            <div className="flex items-start gap-1.5 p-1.5 bg-red-900/30 border border-red-700/50 rounded text-[11px] text-red-300">
+            <div className="flex items-start gap-1.5 p-1.5 bg-danger-soft border border-danger-line rounded text-xs text-danger">
               <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" />
-              <span>{discoverError}</span>
+              <span>{errorMessage(discoverError.error, discoverError.fallbackKey)}</span>
             </div>
           )}
 
           {!card && !discovering && !discoverError && (
-            <div className="text-[11px] text-slate-400">
-              No card cached yet. Click <span className="text-cyan-300">Discover</span> to see what this agent offers and requires.
+            <div className="text-xs text-ash">
+              {t('workflowUi.a2a.discoverHelp')}
             </div>
           )}
 
           {card && (
             <>
-              <div className="text-xs text-slate-300">
-                {card.name || 'agent'}{card.version ? <span className="text-slate-500"> · v{card.version}</span> : null}
+              <div className="text-xs text-graphite">
+                {maskBrand(card.name) || t('workflowUi.a2a.agent')}{card.version ? <span className="text-ash"> · v{card.version}</span> : null}
               </div>
 
               {/* Required inputs — the high-value guidance: these are auto-filled, NOT reads */}
               {requiredExts.length > 0 && (
-                <div className="rounded border border-amber-700/40 bg-amber-900/15 p-1.5 space-y-1">
-                  <div className="text-[11px] font-medium text-amber-300">Required inputs</div>
+                <div className="rounded border border-warning-line bg-warning-soft p-1.5 space-y-1">
+                  <div className="text-xs font-medium text-warning">{t('workflowUi.a2a.inputs')}</div>
                   {requiredExts.map((ext, i) => {
                     const props = ext.params.properties
                     const names = props && typeof props === 'object' ? Object.keys(props) : []
@@ -189,15 +190,15 @@ export default function A2aNodeFields({ form, servers, contextKeyOptions, onChan
                     return (
                       <div key={ext.uri || i} className="flex flex-wrap items-center gap-1">
                         {names.map((p) => (
-                          <span key={p} className="rounded bg-amber-500/15 border border-amber-600/40 px-1.5 py-0.5 text-[10px] text-amber-200">
-                            {p}{req.includes(p) ? ' *' : ''}
+                          <span key={p} className="rounded bg-warning-soft border border-warning-line px-1.5 py-0.5 text-xs text-warning">
+                            {maskBrand(p)}{req.includes(p) ? ' *' : ''}
                           </span>
                         ))}
                       </div>
                     )
                   })}
-                  <div className="text-[10px] text-slate-400 leading-snug">
-                    Auto-extracted from the run prompt and sent for you — don't add these as reads.
+                  <div className="text-xs text-ash leading-snug">
+                    {t('workflowUi.a2a.autoInputs')}
                   </div>
                 </div>
               )}
@@ -205,19 +206,19 @@ export default function A2aNodeFields({ form, servers, contextKeyOptions, onChan
               {/* Skills — collapsed; the examples hint at what the agent expects */}
               {skills.length > 0 && (
                 <details>
-                  <summary className="cursor-pointer text-[11px] text-cyan-300">
-                    {skills.length} skill{skills.length === 1 ? '' : 's'}
+                  <summary className="cursor-pointer text-xs text-info">
+                    {t('workflowUi.a2a.skillCount', { count: skills.length })}
                   </summary>
                   <div className="mt-1 space-y-1.5">
                     {skills.map((skill, i) => (
-                      <div key={skill.id || i} className="rounded bg-slate-800/60 p-1.5">
-                        <div className="text-[11px] text-slate-200">{skill.name || skill.id}</div>
+                      <div key={skill.id || i} className="rounded bg-paper border border-hairline p-1.5">
+                        <div className="text-xs text-ink">{maskBrand(skill.name || skill.id)}</div>
                         {skill.description && (
-                          <div className="text-[10px] text-slate-400 leading-snug">{skill.description}</div>
+                          <div className="text-xs text-ash leading-snug">{maskBrand(skill.description)}</div>
                         )}
                         {Array.isArray(skill.examples) && skill.examples.length > 0 && (
-                          <div className="mt-1 text-[10px] text-slate-500 italic truncate">
-                            e.g. “{skill.examples[0]}”
+                          <div className="mt-1 text-xs text-ash italic truncate">
+                            {t('workflowUi.a2a.skillExample', { example: maskBrand(skill.examples[0]) })}
                           </div>
                         )}
                       </div>
@@ -232,7 +233,7 @@ export default function A2aNodeFields({ form, servers, contextKeyOptions, onChan
 
       <div className="grid grid-cols-2 gap-2">
         <div>
-          <label className="block text-xs font-medium text-slate-400 mb-1">Poll interval (seconds)</label>
+          <label className="block text-xs font-medium text-ash mb-1">{t('workflowUi.a2a.pollInterval')}</label>
           <input
             type="number"
             min="0.1"
@@ -240,12 +241,12 @@ export default function A2aNodeFields({ form, servers, contextKeyOptions, onChan
             value={form.a2a_poll_interval_seconds ?? 1}
             onChange={(e) => onChange('a2a_poll_interval_seconds', e.target.value)}
             disabled={disabled}
-            className={`${inputCls} ${pollIssue ? 'border-red-500' : ''}`}
+            className={`${inputCls} ${pollIssue ? 'border-danger-line' : ''}`}
           />
-          {pollIssue && <p className="mt-1 text-[10px] text-red-400">{pollIssue.short}</p>}
+          {pollIssue && <p className="mt-1 text-xs text-danger">{pollIssue.short}</p>}
         </div>
         <div>
-          <label className="block text-xs font-medium text-slate-400 mb-1">Task timeout (seconds)</label>
+          <label className="block text-xs font-medium text-ash mb-1">{t('workflowUi.a2a.timeout')}</label>
           <input
             type="number"
             min="1"
@@ -253,70 +254,70 @@ export default function A2aNodeFields({ form, servers, contextKeyOptions, onChan
             value={form.a2a_task_timeout_seconds ?? 3600}
             onChange={(e) => onChange('a2a_task_timeout_seconds', e.target.value)}
             disabled={disabled}
-            className={`${inputCls} ${timeoutIssue ? 'border-red-500' : ''}`}
+            className={`${inputCls} ${timeoutIssue ? 'border-danger-line' : ''}`}
           />
-          {timeoutIssue && <p className="mt-1 text-[10px] text-red-400">{timeoutIssue.short}</p>}
+          {timeoutIssue && <p className="mt-1 text-xs text-danger">{timeoutIssue.short}</p>}
         </div>
       </div>
 
       {/* Reads */}
       <div className="space-y-2">
         <div>
-          <label className="block text-xs font-medium text-slate-400">Reads (agent inputs)</label>
-          <p className="text-[11px] text-slate-500 leading-snug">
-            Each read pulls one workflow value and sends it to the agent. Pick the <span className="text-slate-400">source</span> (a key that exists in the run); the <span className="text-slate-400">label</span> is the name the agent sees — leave it blank to reuse the source name, or set it (e.g. <code className="text-slate-400">request</code>) when the agent expects a specific field.
+          <label className="block text-xs font-medium text-ash">{t('workflowUi.a2a.reads')}</label>
+          <p className="text-xs text-ash leading-snug">
+            {t('workflowUi.a2a.readHelp')}
           </p>
         </div>
         {reads.map((r, idx) => (
-          <div key={idx} className="rounded border border-slate-700 bg-slate-800/40 p-2 space-y-1.5">
+          <div key={idx} className="rounded border border-hairline bg-paper p-2 space-y-1.5">
             <div className="flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Read {idx + 1}</span>
+              <span className="text-xs font-semibold uppercase tracking-wider text-ash">{t('workflowUi.a2a.readNumber', { number: idx + 1 })}</span>
               <button
                 type="button"
                 onClick={() => removeRead(idx)}
                 disabled={disabled}
-                className="p-0.5 text-slate-500 hover:text-red-400 disabled:opacity-50"
-                title="Remove read"
+                className="p-0.5 text-ash hover:text-danger/80 disabled:opacity-50"
+                title={t('workflowUi.a2a.removeRead')}
               >
                 <Trash2 className="w-3.5 h-3.5" />
               </button>
             </div>
             <div>
-              <label className="block text-[10px] text-slate-500 mb-0.5">Source — workflow context key</label>
+              <label className="block text-xs text-ash mb-0.5">{t('workflowUi.a2a.source')}</label>
               <input
                 type="text"
                 list={CONTEXT_KEY_DATALIST_ID}
                 value={r.context_key || ''}
                 onChange={(e) => updateRead(idx, { context_key: e.target.value })}
                 disabled={disabled}
-                placeholder="e.g. user_prompt"
+                placeholder={t('workflowUi.a2a.sourceExample')}
                 className={rowInputCls}
               />
             </div>
             <div>
-              <label className="block text-[10px] text-slate-500 mb-0.5">Send as — label the agent sees</label>
+              <label className="block text-xs text-ash mb-0.5">{t('workflowUi.a2a.sendAs')}</label>
               <input
                 type="text"
                 value={r.key || ''}
                 onChange={(e) => updateRead(idx, { key: e.target.value })}
                 disabled={disabled}
-                placeholder={r.context_key ? `defaults to "${r.context_key}"` : 'defaults to the source key'}
+                placeholder={r.context_key ? t('workflowUi.a2a.defaultKey', { key: r.context_key }) : t('workflowUi.a2a.sourceDefault')}
                 className={rowInputCls}
               />
             </div>
             <div className="flex items-center gap-2">
-              <label className="text-[10px] text-slate-500">As</label>
+              <label className="text-xs text-ash">{t('workflowUi.a2a.as')}</label>
               <select
                 value={r.part || 'text'}
                 onChange={(e) => updateRead(idx, { part: e.target.value })}
                 disabled={disabled}
-                className="px-1.5 py-1 bg-slate-700 border border-slate-600 rounded text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-cyan-500 disabled:opacity-50"
+                className="px-1.5 py-1 bg-paper border border-control-line rounded text-xs text-ink disabled:bg-mist-soft disabled:text-ash"
               >
                 {PART_OPTIONS.map((p) => (
                   <option key={p} value={p}>{p}</option>
                 ))}
               </select>
-              <span className="text-[10px] text-slate-600">{r.part === 'data' ? 'structured data part' : 'text line'}</span>
+              <span className="text-xs text-ash">{r.part === 'data' ? t('workflowUi.a2a.dataPart') : t('workflowUi.a2a.textPart')}</span>
             </div>
           </div>
         ))}
@@ -330,65 +331,65 @@ export default function A2aNodeFields({ form, servers, contextKeyOptions, onChan
           type="button"
           onClick={addRead}
           disabled={disabled}
-          className="inline-flex items-center gap-1 text-xs text-cyan-400 hover:text-cyan-300 disabled:opacity-50"
+          className="inline-flex items-center gap-1 text-xs text-info hover:text-info/80 disabled:opacity-50"
         >
-          <Plus className="w-3 h-3" /> Add read
+          <Plus className="w-3 h-3" /> {t('workflowUi.a2a.addRead')}
         </button>
       </div>
 
       {/* Writes */}
       <div className="space-y-2">
         <div>
-          <label className="block text-xs font-medium text-slate-400">Writes (required outputs)</label>
-          <p className="text-[11px] text-slate-500 leading-snug">
-            Each write captures an artifact the agent returns and stores it under a context key for downstream nodes. Leave empty if the node only sends a message.
+          <label className="block text-xs font-medium text-ash">{t('workflowUi.a2a.writes')}</label>
+          <p className="text-xs text-ash leading-snug">
+            {t('workflowUi.a2a.writeHelp')}
           </p>
         </div>
         {writes.map((w, idx) => (
-          <div key={idx} className="rounded border border-slate-700 bg-slate-800/40 p-2 space-y-1.5">
+          <div key={idx} className="rounded border border-hairline bg-paper p-2 space-y-1.5">
             <div className="flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Write {idx + 1}</span>
+              <span className="text-xs font-semibold uppercase tracking-wider text-ash">{t('workflowUi.a2a.writeNumber', { number: idx + 1 })}</span>
               <button
                 type="button"
                 onClick={() => removeWrite(idx)}
                 disabled={disabled}
-                className="p-0.5 text-slate-500 hover:text-red-400 disabled:opacity-50"
-                title="Remove write"
+                className="p-0.5 text-ash hover:text-danger/80 disabled:opacity-50"
+                title={t('workflowUi.a2a.removeWrite')}
               >
                 <Trash2 className="w-3.5 h-3.5" />
               </button>
             </div>
             <div>
-              <label className="block text-[10px] text-slate-500 mb-0.5">Artifact name (from the agent's reply)</label>
+              <label className="block text-xs text-ash mb-0.5">{t('workflowUi.a2a.artifactName')}</label>
               <input
                 type="text"
                 value={w.artifact_name || ''}
                 onChange={(e) => updateWrite(idx, { artifact_name: e.target.value })}
                 disabled={disabled}
-                placeholder="e.g. restriction"
+                placeholder={t('workflowUi.a2a.artifactExample')}
                 className={rowInputCls}
               />
             </div>
             <div>
-              <label className="block text-[10px] text-slate-500 mb-0.5">Store as — context key</label>
+              <label className="block text-xs text-ash mb-0.5">{t('workflowUi.a2a.storeAs')}</label>
               <input
                 type="text"
                 value={w.context_key || ''}
                 onChange={(e) => updateWrite(idx, { context_key: e.target.value })}
                 disabled={disabled}
-                placeholder={w.artifact_name ? `defaults to "${w.artifact_name}"` : 'defaults to the artifact name'}
+                placeholder={w.artifact_name ? t('workflowUi.a2a.defaultKey', { key: w.artifact_name }) : t('workflowUi.a2a.artifactDefault')}
                 className={rowInputCls}
               />
             </div>
-            <label className="flex items-center gap-1.5 text-[11px] text-slate-400">
+            <label className="flex items-center gap-1.5 text-xs text-ash">
               <input
                 type="checkbox"
                 checked={w.required === true}
                 onChange={(e) => updateWrite(idx, { required: e.target.checked })}
                 disabled={disabled}
-                className="rounded border-slate-500 bg-slate-700 text-cyan-500 focus:ring-cyan-500 disabled:opacity-50"
+                className="rounded border-hairline bg-paper text-info focus:ring-ink disabled:opacity-50"
               />
-              Required — fail the node if the agent doesn't return it
+              {t('workflowUi.a2a.requiredArtifact')}
             </label>
           </div>
         ))}
@@ -396,9 +397,9 @@ export default function A2aNodeFields({ form, servers, contextKeyOptions, onChan
           type="button"
           onClick={addWrite}
           disabled={disabled}
-          className="inline-flex items-center gap-1 text-xs text-cyan-400 hover:text-cyan-300 disabled:opacity-50"
+          className="inline-flex items-center gap-1 text-xs text-info hover:text-info/80 disabled:opacity-50"
         >
-          <Plus className="w-3 h-3" /> Add write
+          <Plus className="w-3 h-3" /> {t('workflowUi.a2a.addWrite')}
         </button>
       </div>
     </>

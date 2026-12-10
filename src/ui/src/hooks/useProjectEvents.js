@@ -2,15 +2,29 @@ import { useState, useEffect, useRef, useMemo } from 'react'
 import { apiFetch, apiUrl } from '../utils_api'
 import { notify, notifyClear } from '../utils_notify'
 import { createFetchEventSource } from '../utils/fetchEventSource'
+import { ASSISTANT_HISTORY_EVENT } from './useAssistantThread'
 import {
   isStreamingDeltaEvent,
   mergeEventsChronological,
 } from '../utils/eventLogFilter'
 import { liveRevertInFlight, revertSideEffects, takeRevertDraft } from '../utils/revertEffects'
 import { runningMapProgress } from '../utils/mapProgress'
+import { incompleteReplyToast } from '../utils/incompleteReply'
+import { terminalSyncCanApply } from '../utils/terminalSync'
+import { revertFilesNotice } from '../utils/sandboxFiles'
+import { useTranslation } from '../localization/useTranslation'
+import { useActionTranslation } from '../localization/useActionTranslation'
 
 const STREAM_EVENTS_CAP = 3000
 const REPLAY_COMPLETE_EVENT = 'replay_complete'
+const SANDBOX_EVENTS = new Set(['sandbox_opened', 'sandbox_closed'])
+const REASON_KEY = Symbol('reasonKey')
+const terminalKeys = {
+  cancelled: 'runEvents.cancelled',
+  completed: 'runEvents.completed',
+  failed: 'runEvents.failed',
+}
+const cancelledReasonKey = 'projectsUi.actions.projectCancelledReason'
 
 /**
  * Custom hook for SSE event handling and project state management.
@@ -22,6 +36,8 @@ export default function useProjectEvents({
   sinceOverride,
   sseNonce,
 }) {
+  const t = useTranslation()
+  const translate = useActionTranslation()
   const [events, setEvents] = useState([])
   const [pendingApproval, setPendingApproval] = useState(null)
   const [pendingApprovals, setPendingApprovals] = useState([])
@@ -35,12 +51,16 @@ export default function useProjectEvents({
   const [isReverting, setIsReverting] = useState(false)
   const [chatPrefill, setChatPrefill] = useState('')
   const [messageResetNonce, setMessageResetNonce] = useState(0)
+  const [sandboxNonce, setSandboxNonce] = useState(0)
 
   const autoCancelledRef = useRef(false)
+  const connectedOnceRef = useRef(false)
   const finalizedRef = useRef(false)
   const lastExecEventAtRef = useRef(0)
   const notifiedAuthRef = useRef(false)
   const notifiedFinalRef = useRef(false)
+  // Finishing is news only to a page that saw the run unfinished; opening a finished project raises no toast.
+  const seenUnfinishedRef = useRef(false)
   const notifiedSseErrorRef = useRef(false)
   // True between a live project_reverting and its outcome (the SSE route never
   // replays project_reverting). It keeps a revert live when a dropped
@@ -53,6 +73,7 @@ export default function useProjectEvents({
   // unsound in both: timestamps collided across the dual-mint emit/save_event
   // bug, and Set growth was unbounded.
   const lastSeenEventIdRef = useRef('')
+  const lastStartedEventIdRef = useRef('')
   // AppFactory-154: approval_ids of delegation gates already resolved/cancelled or
   // cleared by a terminal/revert event. The ephemeral approval_requested is
   // persisted and replays on reconnect; without this set a gate the backend already
@@ -67,7 +88,7 @@ export default function useProjectEvents({
     () => mergeEventsChronological(events, streamEventsRef.current),
     [events, streamVersion],
   )
-  const mapProgress = useMemo(() => runningMapProgress(events), [events])
+  const mapProgress = useMemo(() => runningMapProgress(allEventsForStreaming), [allEventsForStreaming])
 
   // Restored through chatPrefill, not the composer: the project summary's
   // last_revert_prefill (an older revert's) fills only an empty chatPrefill.
@@ -172,22 +193,22 @@ export default function useProjectEvents({
         prev.forEach(a => { const id = a?.data?.approval_id; if (id) clearedDelegationGatesRef.current.add(id) })
         return prev.length ? [] : prev
       })
-      if (!stoppedReason) setStoppedReason(
-        project.status === 'cancelled' ? 'Project cancelled.'
-          : project.status === 'completed' ? 'Project completed'
-          : 'Project failed.'
-      )
+      if (!stoppedReason) {
+        setStoppedReason({ [REASON_KEY]: project.status === 'cancelled' ? cancelledReasonKey : terminalKeys[project.status] })
+      }
       setIsExecuting(false)
       finalizedRef.current = true
-      if (!notifiedFinalRef.current) {
+      if (!notifiedFinalRef.current && seenUnfinishedRef.current) {
         notify({
-          title: project.status === 'cancelled' ? 'Project cancelled' : project.status === 'completed' ? 'Project completed' : 'Project failed',
-          message: project.status === 'failed' ? 'Open Events to view error details.' : undefined,
+          titleKey: terminalKeys[project.status],
+          messageKey: project.status === 'failed' ? 'runEvents.failedNextStep' : undefined,
           variant: project.status === 'failed' ? 'error' : project.status === 'completed' ? 'success' : 'warning',
           ttl: 6000
         })
         notifiedFinalRef.current = true
       }
+    } else {
+      seenUnfinishedRef.current = true
     }
   }, [project?.status])
 
@@ -205,12 +226,77 @@ export default function useProjectEvents({
     if (currentRunId) params.set('run_id', currentRunId)
     const queryStr = params.toString() ? `?${params.toString()}` : ''
     const sseUrl = apiUrl(`/projects/${projectId}/events${queryStr}`)
-    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('access_token') : null
-    const authHeaders = token ? { Authorization: `Bearer ${token}` } : {}
     let sseConnection = null
+    let active = true
+    let lifecycleVersion = 0
+    let projectReadId = 0
+    let latestFullReadId = 0
+    let latestProjectSummary = null
+
+    const currentSummary = (readId, data) =>
+      latestProjectSummary && latestProjectSummary.readId > readId ? latestProjectSummary.data : data
+
+    const supersededByAttachmentRead = (readId) =>
+      latestProjectSummary?.attachmentsOnly && latestProjectSummary.readId > readId
+
+    const applyProjectSummary = (readId, data, isCurrent, attachmentsOnly = false) => {
+      if (latestProjectSummary && readId <= latestProjectSummary.readId) {
+        return latestProjectSummary.data
+      }
+      latestProjectSummary = { readId, data, attachmentsOnly }
+      setProject(prev => {
+        if (!isCurrent()) return prev
+        if (!attachmentsOnly) return data
+        if (!prev) return prev
+        return {
+          ...prev,
+          user_attachments: data.user_attachments,
+          user_attachments_truncated: data.user_attachments_truncated,
+          user_attachments_truncated_by_source: data.user_attachments_truncated_by_source,
+        }
+      })
+      return data
+    }
+
+    const refreshProject = ({ onCurrent, attachmentsOnly = false } = {}) => {
+      const readId = ++projectReadId
+      if (!attachmentsOnly) latestFullReadId = readId
+      const requestedAtVersion = lifecycleVersion
+      const isCurrent = () => active && requestedAtVersion === lifecycleVersion
+      return apiFetch(`/projects/${projectId}`).then(res => {
+        if (!res.ok) throw new Error(`Project read failed: ${res.status}`)
+        return res.json()
+      }).then(data => {
+        if (!isCurrent()) {
+          console.warn(`[PROJECT_SYNC] project_id=${projectId} request_version=${requestedAtVersion} current_version=${lifecycleVersion} active=${active} — ignored outdated project summary`)
+          return
+        }
+        if (!attachmentsOnly && readId === latestFullReadId && supersededByAttachmentRead(readId)) {
+          return refreshProject({ onCurrent })
+        }
+
+        // React may apply this update after a newer start or terminal event arrives.
+        const current = applyProjectSummary(readId, data, isCurrent, attachmentsOnly)
+        onCurrent?.(current)
+      }).catch(error => console.warn(
+        `[PROJECT_SYNC] project_id=${projectId} — project summary refresh failed:`, error
+      ))
+    }
     // Frames before the server's replay_complete marker are history, not live.
     // Every reconnect replays again, so onOpen re-arms this.
     let replaying = true
+
+    let attachmentRefreshPending = false
+    let attachmentRefreshing = false
+    const refreshAttachments = async () => {
+      if (attachmentRefreshing) return
+      attachmentRefreshing = true
+      while (active && !replaying && attachmentRefreshPending) {
+        attachmentRefreshPending = false
+        await refreshProject({ attachmentsOnly: true })
+      }
+      attachmentRefreshing = false
+    }
 
     // Watermark dedup — UUID v7 is lex-sortable as a string, so `>` ordering
     // matches chronological order. Any event with id <= the watermark is
@@ -260,6 +346,9 @@ export default function useProjectEvents({
 
       // Memory bound on logical events: cap at 5000, trim the oldest.
       setEvents((prev) => {
+        if (payload?.transition_id && prev.some(
+          (item) => item.data?.transition_id === payload.transition_id
+        )) return prev
         return prev.length >= 5000 ? [...prev.slice(-4999), entry] : [...prev, entry]
       })
     }
@@ -282,10 +371,10 @@ export default function useProjectEvents({
       finalizedRef.current = true
       if (!notifiedAuthRef.current) {
         notify({
-          title: 'Invalid OpenAI API key',
-          message: 'Open Settings to update your key, then create a new project.',
+          titleKey: 'runEvents.invalidApiKey',
+          messageKey: 'runEvents.invalidApiKeyNextStep',
           variant: 'error',
-          action: { label: 'Open Settings', href: '/settings' },
+          action: { labelKey: 'runEvents.openSettings', href: '/settings' },
           ttl: 8000
         })
         notifiedAuthRef.current = true
@@ -296,54 +385,75 @@ export default function useProjectEvents({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ reason: reason || 'Invalid OpenAI API key - auto-cancelled' })
         })
-        apiFetch(`/projects/${projectId}`).then(r => r.json()).then(data => setProject(data))
+        refreshProject()
       } catch (e) {
         console.error('Auto-cancel failed:', e)
       }
     }
 
-    const handler = (type) => (event) => {
+    const handler = (type) => (event, verifiedProject = null) => {
       try {
         const payload = JSON.parse(event.data)
         if (!isNewEvent(event.lastEventId)) return
+        if (SANDBOX_EVENTS.has(type)) setSandboxNonce((nonce) => nonce + 1)
+        if (type === ASSISTANT_HISTORY_EVENT) {
+          if (!replaying) window.dispatchEvent(new CustomEvent(type, { detail: payload }))
+          return
+        }
+        if (type === 'project_started' && event.lastEventId) {
+          lastStartedEventIdRef.current = event.lastEventId
+        }
         pushEvent(type, payload, event.lastEventId)
 
+        if (type === 'tool_executed' && payload?.tool_id === 'attachment_upload_from_sandbox' &&
+            payload?.status === 'completed') {
+          attachmentRefreshPending = true
+          void refreshAttachments()
+        }
+
+        if (replaying && !verifiedProject && (
+          type === 'project_completed' || type === 'project_failed' || type === 'project_stopped'
+        )) return
+
+        if (type === 'project_failed' || type === 'project_completed' ||
+            type === 'project_stopped' || type === 'project_reverted') {
+          lifecycleVersion += 1
+        }
+
+        const replyNotice = !replaying && incompleteReplyToast(type, payload, translate)
+        if (replyNotice) notify({ ...replyNotice, variant: 'warning', ttl: 10000 })
+
         if (type === 'project_started' || (typeof type === 'string' && type.endsWith('.started'))) {
+          lifecycleVersion += 1
+          if (type === 'project_started' && !replaying) {
+            setProject(prev => prev ? { ...prev, status: 'running' } : prev)
+          }
           finalizedRef.current = false
           setStopped(false)
           setStoppedReason(null)
           notifiedFinalRef.current = false
-          apiFetch(`/projects/${projectId}`).then(r => r.json()).then(data => setProject(data)).catch(() => {})
+          refreshProject()
         }
 
         if (type === 'project_failed') {
           setStopped(true)
-          setStoppedReason(payload?.error || 'Project failed')
+          setStoppedReason(payload?.error || { [REASON_KEY]: terminalKeys.failed })
           setIsExecuting(false)
           finalizedRef.current = true
-          try { if (sseConnection) sseConnection.close() } catch {}
-          if (!notifiedFinalRef.current) {
-            notify({ title: 'Project failed', message: (payload?.error || '').toString().slice(0, 500), variant: 'error', ttl: 8000 })
+          if (!notifiedFinalRef.current && !replaying) {
+            notify({ titleKey: terminalKeys.failed, messageKey: 'runEvents.failedNextStep', variant: 'error', ttl: 8000 })
             notifiedFinalRef.current = true
           }
-          apiFetch(`/projects/${projectId}`).then(res => res.json()).then(data => setProject(data))
+          if (!verifiedProject) {
+            refreshProject()
+          }
         }
 
         if (type === 'project_completed') {
-          // Refresh the project doc so `project.status` flips from "running"
-          // to "completed" locally. Without this, LiveActivity.visible()
-          // (which checks terminalStatuses against project.status) never
-          // hides the bottom strip after the workflow ends, leaving stale
-          // tool_executed/task_attempt events stopwatching indefinitely —
-          // verified on project ad25ded2 where Mongo had status="completed"
-          // at 11:46:25.766 but the FE diag at 12:01:56 still showed
-          // status="running" and the strip read "Tool read completed
-          // [15m 51s]". `project_started` and `project_failed` already
-          // refetch (lines above); completion was the missing symmetric
-          // branch. Marking finalizedRef mirrors the failure path so any
-          // late event doesn't flip isExecuting back to true.
           finalizedRef.current = true
-          apiFetch(`/projects/${projectId}`).then(r => r.json()).then(data => setProject(data)).catch(() => {})
+          if (!verifiedProject) {
+            refreshProject()
+          }
         }
 
         if (type === 'project_stopped') {
@@ -352,8 +462,10 @@ export default function useProjectEvents({
             finalizedRef.current = true
             setIsExecuting(false)
             setStopped(true)
-            setStoppedReason((prev) => prev || 'Project cancelled.')
-            apiFetch(`/projects/${projectId}`).then(r => r.json()).then(data => setProject(data)).catch(() => {})
+            setStoppedReason((prev) => prev || { [REASON_KEY]: cancelledReasonKey })
+            if (!verifiedProject) {
+              refreshProject()
+            }
           }
         }
 
@@ -362,7 +474,6 @@ export default function useProjectEvents({
         } else {
           if (type === 'project_started') { setIsExecuting(true); setStopped(false); setStoppedReason(null); setAuthError(null); notifyClear(); lastExecEventAtRef.current = Date.now() }
           if (type === 'project_completed') { setIsExecuting(false) }
-          if (type === 'project_failed') { setIsExecuting(false); try { if (sseConnection) sseConnection.close() } catch {} }
           if (type === 'approval_requested') setIsExecuting(false)
           if (type.endsWith('.started')) { setIsExecuting(true); setStopped(false); setStoppedReason(null); setAuthError(null); notifyClear(); lastExecEventAtRef.current = Date.now() }
           if (type.endsWith('.completed')) setIsExecuting(false)
@@ -376,6 +487,9 @@ export default function useProjectEvents({
 
         try {
           if (type && type.startsWith('phase.')) {
+            // Replayed history must not flip a finished project back to running; the fetched project has the true status.
+            // Read the flag here: the updater runs at the next render, when replay may already be over.
+            const startedLive = !replaying && type.endsWith('.started')
             setProject(prev => {
               if (!prev) return prev
               // Generic phase name extraction — workflow_engine emits
@@ -389,7 +503,7 @@ export default function useProjectEvents({
               const fromType = parts.length >= 3 ? parts.slice(1, -1).join('.') : ''
               const nextPhase = fromType || prev.current_phase || ''
               const patch = { ...prev, current_phase: nextPhase }
-              if (type.endsWith('.started')) patch.status = 'running'
+              if (startedLive) patch.status = 'running'
               return patch
             })
           }
@@ -404,7 +518,7 @@ export default function useProjectEvents({
 
         if (type === 'project_reverting') {
           setIsReverting(true)
-          notify({ title: 'Reverting...', message: 'Restoring previous state', variant: 'info', ttl: 2500 })
+          notify({ titleKey: 'runEvents.reverting', messageKey: 'runEvents.restoringState', variant: 'info', ttl: 2500 })
         }
 
         if (type === 'project_reverted') {
@@ -418,8 +532,7 @@ export default function useProjectEvents({
             prev.forEach(a => { const id = a?.data?.approval_id; if (id) clearedDelegationGatesRef.current.add(id) })
             return prev.length ? [] : prev
           })
-          apiFetch(`/projects/${projectId}`).then(r => r.json()).then(data => {
-            setProject(data)
+          refreshProject({ onCurrent: data => {
             // Restore pending approval from fetched project data
             try {
               const fromSummary = data?.pending_approvals
@@ -443,7 +556,7 @@ export default function useProjectEvents({
                 setChatPrefill(prev => prev && prev.trim() ? prev : candidate.trim())
               }
             } catch {}
-          }).catch(() => {})
+          } })
           setIsReverting(false)
           // The Events log survives a revert; keep its watermark so replay/live
           // duplicates cannot reapply effects.
@@ -452,7 +565,7 @@ export default function useProjectEvents({
             setStreamVersion((v) => v + 1)
           }
           if (fx.announceReverted) {
-            notify({ title: 'Project reverted', message: 'State restored from snapshot.', variant: 'success', ttl: 3000 })
+            notify(revertFilesNotice(payload) || { titleKey: 'runEvents.reverted', messageKey: 'runEvents.restored', variant: 'success', ttl: 3000 })
           }
           if (fx.resetComposer) {
             setMessageResetNonce(prev => prev + 1)
@@ -467,7 +580,14 @@ export default function useProjectEvents({
 
         if (type === 'project_revert_failed') {
           setIsReverting(false)
-          notify({ title: 'Revert failed', message: (payload?.error || 'Snapshot not found'), variant: 'error', ttl: 6000 })
+          refreshProject()
+          notify({
+            titleKey: 'runEvents.revertFailed',
+            error: payload,
+            messageKey: payload?.error ? 'runEvents.revertNextStep' : 'runEvents.snapshotMissing',
+            variant: 'error',
+            ttl: 6000,
+          })
         }
 
         if (type === 'approval_requested') {
@@ -527,7 +647,7 @@ export default function useProjectEvents({
             if (prev.data.approval_id !== normalized.approval_id) return prev
             return { type, data: normalized }
           })
-          apiFetch(`/projects/${projectId}`).then(res => res.json()).then(data => setProject(data)).catch(() => {})
+          refreshProject()
         } else if (type === 'approval_given') {
           if (payload?.approval_id) clearedDelegationGatesRef.current.add(payload.approval_id)
           setPendingDelegationApprovals(prev => prev.filter(a => a.data?.approval_id !== payload?.approval_id))
@@ -545,11 +665,11 @@ export default function useProjectEvents({
             } catch {}
             return null
           })
-          apiFetch(`/projects/${projectId}`).then(res => res.json()).then(data => setProject(data))
+          refreshProject()
         }
 
         if (type && type.startsWith('deploy_')) {
-          apiFetch(`/projects/${projectId}`).then(res => res.json()).then(data => setProject(data)).catch(() => {})
+          refreshProject()
         }
       } catch (e) {
         console.error('SSE parse error:', e)
@@ -589,7 +709,7 @@ export default function useProjectEvents({
       'agent.streaming.tool_call.error',
       'agent.streaming.text.delta', 'agent.streaming.text.done',
       'agent.streaming.error',
-      'agent.streaming.round.retry',
+      'agent.streaming.round.retry', 'agent.streaming.reply.incomplete',
       // AppFactory-154 delegation timeline events.
       'agent.delegation.started', 'agent.delegation.completed', 'agent.delegation.failed',
       // Termination signals — UI badges the matching thought when these fire.
@@ -608,10 +728,43 @@ export default function useProjectEvents({
     eventTypes.forEach((t) => { handlersByType[t] = handler(t) })
 
     sseConnection = createFetchEventSource(sseUrl, {
-      headers: authHeaders,
       onEvent: (type, data, id) => {
         if (type === REPLAY_COMPLETE_EVENT) {
           replaying = false
+          void refreshAttachments()
+          return
+        }
+        if (type === 'terminal_sync') {
+          try {
+            const terminal = JSON.parse(data)?.event
+            if (!terminal?.data?.transition_id) return
+            const startedAtRequest = lastStartedEventIdRef.current
+            const requestedAtVersion = lifecycleVersion
+            const readId = ++projectReadId
+            apiFetch(`/projects/${projectId}`).then((res) => {
+              if (!res.ok) throw new Error(`Project read failed: ${res.status}`)
+              return res.json()
+            }).then((data) => {
+              if (!active || requestedAtVersion !== lifecycleVersion) {
+                console.warn(`[PROJECT_SYNC] project_id=${projectId} request_version=${requestedAtVersion} current_version=${lifecycleVersion} active=${active} — ignored outdated terminal verification`)
+                return
+              }
+              const current = currentSummary(readId, data)
+              if (!terminalSyncCanApply(
+                terminal, current, startedAtRequest, lastStartedEventIdRef.current
+              )) return
+              handler(terminal.type)(
+                { data: JSON.stringify(terminal.data), lastEventId: '' }, current
+              )
+              if (supersededByAttachmentRead(readId)) {
+                return refreshProject()
+              }
+              const verifiedAtVersion = lifecycleVersion
+              applyProjectSummary(readId, current, () => active && verifiedAtVersion === lifecycleVersion)
+            }).catch((error) => console.warn('Terminal state verification failed:', error))
+          } catch (error) {
+            console.warn('Invalid terminal sync event:', error)
+          }
           return
         }
         const syntheticEvent = { data, lastEventId: id }
@@ -631,17 +784,22 @@ export default function useProjectEvents({
       onError: (err) => {
         console.warn('SSE error:', err)
         if (!notifiedSseErrorRef.current && !finalizedRef.current) {
-          notify({ title: 'Connection lost', message: 'Disconnected from backend. Reconnecting...', variant: 'warning', ttl: 5000 })
+          notify({ titleKey: 'runEvents.connectionLost', messageKey: 'runEvents.reconnecting', variant: 'warning', ttl: 5000 })
           notifiedSseErrorRef.current = true
         }
       },
       onOpen: () => {
         replaying = true
         notifiedSseErrorRef.current = false
+        // A backend that restarted saved its sandboxes on the way down, perhaps with no event
+        // left for the replay to bring, so whatever the page read from a sandbox may be gone.
+        if (connectedOnceRef.current) setSandboxNonce((nonce) => nonce + 1)
+        connectedOnceRef.current = true
       },
     })
 
     return () => {
+      active = false
       if (sseConnection) sseConnection.close()
     }
     // `project?.current_run_id` and `project?.run_id` are part of the SSE
@@ -688,8 +846,9 @@ export default function useProjectEvents({
     setAuthError,
     stopped,
     setStopped,
-    stoppedReason,
-    setStoppedReason,
+    stoppedReason: stoppedReason?.[REASON_KEY] ? t(stoppedReason[REASON_KEY]) : stoppedReason,
+    rawStoppedReason: typeof stoppedReason === 'string' ? stoppedReason : null,
+    setStoppedReasonKey: (key) => setStoppedReason(key ? { [REASON_KEY]: key } : null),
     isExecuting,
     setIsExecuting,
     isReverting,
@@ -697,6 +856,7 @@ export default function useProjectEvents({
     chatPrefill,
     setChatPrefill,
     messageResetNonce,
+    sandboxNonce,
     finalizedRef,
     lastExecEventAtRef,
     lastSeenEventIdRef,

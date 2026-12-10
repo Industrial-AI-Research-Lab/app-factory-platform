@@ -16,6 +16,7 @@ export function useModels({
   sortDir = 'asc',
   limit = DEFAULT_LIMIT,
   enabled = true,
+  tenantId,
 } = {}) {
   const [models, setModels] = useState([])
   const [loading, setLoading] = useState(false)
@@ -39,14 +40,14 @@ export function useModels({
   // → doFetch пересоздался → эффект сработал немедленно.
   // Теперь doFetch стабилен, а эффект триггерится только через paramsVersion.
   const paramsRef = useRef({})
-  paramsRef.current = { q, providerKey, reasoning, free, minInputPrice, maxInputPrice, minOutputPrice, maxOutputPrice, sortBy, sortDir, limit }
+  paramsRef.current = { q, providerKey, reasoning, free, minInputPrice, maxInputPrice, minOutputPrice, maxOutputPrice, sortBy, sortDir, limit, tenantId }
 
   // ── paramsVersion — единственный триггер перезапроса ────────────────
   // Инкрементируется когда реально меняется хоть один параметр.
   const [paramsVersion, setParamsVersion] = useState(0)
 
   // Сериализуем параметры для сравнения
-  const paramsKey = [q, providerKey, String(reasoning), String(free), minInputPrice, maxInputPrice, minOutputPrice, maxOutputPrice, sortBy, sortDir, limit].join('|')
+  const paramsKey = [q, providerKey, String(reasoning), String(free), minInputPrice, maxInputPrice, minOutputPrice, maxOutputPrice, sortBy, sortDir, limit, tenantId].join('|')
   const prevParamsKeyRef = useRef(paramsKey)
 
   useEffect(() => {
@@ -62,7 +63,7 @@ export function useModels({
   // ── buildParams читает из ref — стабильная функция ───────────────────
   const buildParams = useCallback((currentOffset) => {
     const p = new URLSearchParams()
-    const { q, providerKey, reasoning, free, minInputPrice, maxInputPrice, minOutputPrice, maxOutputPrice, sortBy, sortDir, limit } = paramsRef.current
+    const { q, providerKey, reasoning, free, minInputPrice, maxInputPrice, minOutputPrice, maxOutputPrice, sortBy, sortDir, limit, tenantId } = paramsRef.current
 
     if (q)           p.set('q', q)
     if (providerKey) providerKey.split(',').forEach(pr => p.append('provider', pr))
@@ -74,6 +75,7 @@ export function useModels({
     if (maxOutputPrice != null) p.set('max_output_price', maxOutputPrice)
     if (sortBy)      p.set('sort_by', sortBy)
     if (sortDir)     p.set('sort_dir', sortDir)
+    if (tenantId)    p.set('tenant_id', tenantId)
     p.set('offset', currentOffset)
     p.set('limit', limit)
     return p.toString()
@@ -136,7 +138,7 @@ export function useModels({
     doFetch(0, true, controller.signal)
 
     return () => controller.abort()
-  }, [enabled, doFetch, paramsVersion]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [enabled, doFetch, paramsVersion])
   // doFetch стабилен и не будет лишним триггером
 
   // ── Cleanup on unmount ───────────────────────────────────────────────

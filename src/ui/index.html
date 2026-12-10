@@ -2,6 +2,27 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      (() => {
+        const colorSchemes = { system: null, light: 'light', dark: 'dark', warm: 'light' }
+        let theme
+        try {
+          const storage = window.localStorage
+          theme = storage.getItem('appfactory:guest-preferences:theme')
+          if (!Object.hasOwn(colorSchemes, theme)) {
+            theme = JSON.parse(storage.getItem('appfactory:guest-preferences'))?.theme
+          }
+        } catch {
+          theme = 'system'
+        }
+        if (typeof theme !== 'string' || !Object.hasOwn(colorSchemes, theme) || colorSchemes[theme] === null) {
+          theme = window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+        }
+        document.documentElement.dataset.theme = theme
+        document.querySelector('meta[name="color-scheme"]').content = colorSchemes[theme]
+      })()
+    </script>
     <link rel="icon" type="image/svg+xml" href="/vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>AppFactory - Multi-Agent Orchestration</title>

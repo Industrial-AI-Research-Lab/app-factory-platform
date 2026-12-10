@@ -1,27 +1,30 @@
+import { useTranslation } from '../../../localization/useTranslation'
 import { Braces } from 'lucide-react'
 import { truncatePreviewText } from './previewUtils'
+import { maskBrandJson } from '../../../utils/brand'
 
 export default function JsonCard({ data }) {
-  const preview = truncatePreviewText(JSON.stringify(data, null, 2))
+  const t = useTranslation()
+  const preview = truncatePreviewText(maskBrandJson(data))
 
   return (
-    <div className="rounded-xl border border-slate-700 bg-slate-800/70 p-4">
+    <div className="rounded-xl border border-hairline bg-paper p-4">
       <div className="mb-4 flex items-start justify-between gap-3">
         <div>
-          <div className="text-sm font-semibold text-slate-100">Structured JSON</div>
-          <div className="text-xs text-slate-400">
-            Parsed successfully, but no specialized card matched this payload
+          <div className="text-sm font-semibold text-ink">{t('projectsUi.jsonCard.structuredJson')}</div>
+          <div className="text-xs text-ash">
+            {t('projectsUi.jsonCard.parsedSuccessfullyButNoSpecializedCardMatchedThisPayload')}
           </div>
         </div>
-        <Braces className="h-4 w-4 flex-shrink-0 text-slate-400" />
+        <Braces className="h-4 w-4 flex-shrink-0 text-ash" />
       </div>
 
-      <pre className="max-h-96 overflow-auto rounded-lg border border-slate-700 bg-slate-900/70 p-3 text-xs text-slate-300">
+      <pre className="max-h-96 overflow-auto rounded-lg border border-hairline bg-canvas p-3 text-xs text-graphite">
         {preview.text}
       </pre>
       {preview.isTruncated && (
-        <p className="mt-2 text-[11px] text-slate-400">
-          Preview truncated to 20,000 characters.
+        <p className="mt-2 text-xs text-ash">
+          {t('projectsUi.assistantMessage.previewTruncatedTo20000Characters')}
         </p>
       )}
     </div>

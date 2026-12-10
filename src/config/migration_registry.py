@@ -51,6 +51,10 @@ class MigrationFailed(MigrationError):
     """A migration step or its history write failed; inspect the dirty marker before retrying."""
 
 
+class MigrationDeferred(MigrationError):
+    """Retryable halt: upgrade stops without marking the version applied or dirty."""
+
+
 class IrreversibleMigration(MigrationError):
     """``downgrade`` would cross a migration without ``down``."""
 
@@ -65,6 +69,7 @@ class MigrationContext:
 
 
 UpFn = Callable[[MigrationContext], Awaitable[Optional[Dict[str, Any]]]]
+PreflightFn = Callable[[MigrationContext], Awaitable[Optional[str]]]
 
 
 @dataclass(frozen=True)
@@ -76,6 +81,7 @@ class MigrationSpec:
     fatal: bool
     checksum: str
     module: str
+    preflight: Optional[PreflightFn] = None
 
 
 def _checksum(module, includes) -> str:
@@ -144,10 +150,17 @@ def load_registry(package: Optional[str] = None) -> List[MigrationSpec]:
             raise RegistryError(
                 f"{module.__name__}: cannot read source for the checksum: {e}", module=info.name,
             ) from e
+        preflight = getattr(module, "preflight", None)
+        if preflight is not None and not inspect.iscoroutinefunction(preflight):
+            raise RegistryError(
+                f"{module.__name__}: preflight must be `async def preflight(ctx)`",
+                module=info.name,
+            )
         specs.append(MigrationSpec(
             version=version, name=name, up=up, down=down,
             fatal=bool(getattr(module, "FATAL", False)),
             checksum=checksum, module=module.__name__,
+            preflight=preflight,
         ))
     specs.sort(key=lambda s: s.version)
     seen_versions: Dict[int, str] = {}

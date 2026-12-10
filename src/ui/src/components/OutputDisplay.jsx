@@ -1,10 +1,16 @@
+import { useTranslation } from '../localization/useTranslation'
 import { useMemo, useState, useCallback } from 'react'
 import { Download, Clipboard } from 'lucide-react'
+import Button from './ui/Button'
 import { notify } from '../utils_notify'
-import { basename, monacoLanguage, toDisplayText } from '../utils/filePreview'
-import Editor from '@monaco-editor/react'
+import { basename, monacoLanguage } from '../utils/filePreview'
+import { maskBrand } from '../utils/brand'
+import { downloadTextFile, copyTextToClipboard } from '../utils/exportBytes'
+import { buildOutputItems } from '../utils/outputItems'
+import Editor from '../localization/LocalizedCodeEditor'
 
 export default function OutputDisplay({ data }) {
+  const t = useTranslation()
   // Approval gate payloads (workflow_engine._handle_approval_gate) nest the
   // file list under `data.context_snapshot.artifacts`. Older / direct callers
   // pass `data.artifacts`. Accept either so we don't render an empty card
@@ -14,75 +20,59 @@ export default function OutputDisplay({ data }) {
     : Array.isArray(data?.context_snapshot?.artifacts)
       ? data.context_snapshot.artifacts
       : []
-  const items = useMemo(() => {
-    return artifacts.map((a, idx) => ({
-      key: `${a.path || 'artifact'}-${idx}`,
-      path: a.path || `artifact-${idx}.txt`,
-      content: toDisplayText(a.content),
-      type: a.type || guessType(a.path),
-      timestamp: a.timestamp || a.created_at || ''
-    }))
-  }, [artifacts])
+  const items = useMemo(() => buildOutputItems(artifacts), [artifacts])
 
   const [active, setActive] = useState(items[0]?.key)
   const activeItem = useMemo(() => items.find(i => i.key === active) || items[0], [items, active])
 
   const copyActive = useCallback(async () => {
     try {
-      await navigator.clipboard.writeText(activeItem?.content || '')
-      notify({ title: 'Copied', message: 'Content copied to clipboard', variant: 'success', ttl: 2500 })
+      // Raw bytes — see exportBytes.js.
+      await copyTextToClipboard(activeItem?.content || '')
+      notify({ titleKey: 'projects.answer.copied', messageKey: 'projects.answer.clipboard', variant: 'success', ttl: 2500 })
     } catch (e) {
-      notify({ title: 'Copy failed', message: String(e), variant: 'error', ttl: 6000 })
+      notify({ titleKey: 'projects.answer.copyFailed', error: e, variant: 'error', ttl: 6000 })
     }
   }, [activeItem])
 
   const downloadActive = useCallback(() => {
     try {
-      const name = basename(activeItem?.path) || 'artifact.txt'
-      const blob = new Blob([activeItem?.content || ''], { type: 'text/plain;charset=utf-8' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = name
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      URL.revokeObjectURL(url)
+      downloadTextFile(activeItem?.content || '', basename(activeItem?.path) || 'artifact.txt')
     } catch (e) {
-      notify({ title: 'Download failed', message: String(e), variant: 'error', ttl: 6000 })
+      notify({ titleKey: 'projectsUi.shared.downloadFailed', error: e, variant: 'error', ttl: 6000 })
     }
   }, [activeItem])
 
   if (!items.length) {
     return (
-      <div className="bg-slate-900 rounded-lg border border-slate-700 p-4 text-slate-300">
-        No artifacts to preview.
+      <div className="bg-canvas rounded-lg border border-hairline p-4 text-graphite">
+        {t('projectsUi.outputDisplay.noArtifactsToPreview')}
       </div>
     )
   }
 
   return (
-    <div className="bg-slate-900 rounded-lg border border-slate-700 overflow-hidden">
+    <div className="bg-canvas rounded-lg border border-hairline overflow-hidden">
       {/* Header: summary */}
-      <div className="px-3 py-2 text-xs text-slate-400 border-b border-slate-700 flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline px-3 py-2 text-xs text-ash">
         <div>
-          {items.length} file{items.length !== 1 ? 's' : ''}
+          {t('projectsUi.shared.fileCount', { count: items.length })}
           {data?.execution_result && (
-            <span className="ml-2 text-slate-500">• execution result captured</span>
+            <span className="ml-2 text-ash">{t('projectsUi.outputDisplay.executionResultCaptured')}</span>
           )}
         </div>
         <div className="flex items-center gap-2">
-          <button onClick={copyActive} className="inline-flex items-center gap-1 bg-slate-700 hover:bg-slate-600 text-white text-xs px-2 py-1 rounded">
-            <Clipboard className="w-3 h-3" /> Copy
-          </button>
-          <button onClick={downloadActive} className="inline-flex items-center gap-1 bg-blue-600 hover:bg-blue-700 text-white text-xs px-2 py-1 rounded">
-            <Download className="w-3 h-3" /> Download
-          </button>
+          <Button onClick={copyActive} size="sm" variant="secondary">
+            <Clipboard aria-hidden="true" />{t('projects.answer.copy')}
+          </Button>
+          <Button onClick={downloadActive} size="sm">
+            <Download aria-hidden="true" />{t('projectsUi.filePreview.download')}
+          </Button>
         </div>
       </div>
 
       {/* Tabs */}
-      <div className="px-2 pt-2 overflow-x-auto border-b border-slate-800">
+      <div className="px-2 pt-2 overflow-x-auto border-b border-hairline">
         <div className="flex gap-1 min-w-max">
           {items.map(it => (
             <button
@@ -90,28 +80,27 @@ export default function OutputDisplay({ data }) {
               onClick={() => setActive(it.key)}
               className={`px-3 py-1.5 text-xs rounded-t-md border-b-2 transition-colors ${
                 active === it.key
-                  ? 'text-slate-100 border-blue-500 bg-slate-800'
-                  : 'text-slate-400 border-transparent hover:text-slate-200 hover:bg-slate-800/60'
+                  ? 'text-ink border-ink bg-paper'
+                  : 'text-ash border-transparent hover:text-ink hover:bg-mist-soft'
               }`}
-              title={it.path}
+              title={maskBrand(it.path)}
             >
-              {basename(it.path)}
+              {maskBrand(basename(it.path))}
             </button>
           ))}
         </div>
       </div>
 
       {/* Path label */}
-      <div className="px-3 py-1 text-[11px] text-slate-500 border-b border-slate-800 font-mono truncate">
-        {activeItem?.path}
+      <div className="px-3 py-1 text-xs text-ash border-b border-hairline font-mono truncate">
+        {maskBrand(activeItem?.path)}
       </div>
 
       {/* Monaco Editor */}
       <div className="h-[460px]">
         <Editor
           language={monacoLanguage(activeItem?.path)}
-          theme="vs-dark"
-          value={activeItem?.content || ''}
+          value={maskBrand(activeItem?.content || '')}
           options={{
             readOnly: true,
             wordWrap: 'on',
@@ -124,9 +113,4 @@ export default function OutputDisplay({ data }) {
       </div>
     </div>
   )
-}
-
-function guessType(p) {
-  const ext = (p || '').toLowerCase().split('.').pop()
-  return ext || 'text'
 }

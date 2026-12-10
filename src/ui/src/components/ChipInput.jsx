@@ -74,7 +74,7 @@ export default function ChipInput({ values = [], onChange, suggestions = [], pla
     <div className={disabled ? 'opacity-50 pointer-events-none' : ''}>
       {/* Selected chips + input */}
       <div
-        className="flex flex-wrap items-center gap-1.5 min-h-[34px] px-2 py-1.5 bg-slate-700 border border-slate-600 rounded text-sm focus-within:ring-1 focus-within:ring-blue-500 cursor-text"
+        className="flex flex-wrap items-center gap-1.5 min-h-[34px] px-2 py-1.5 bg-mist border border-control-line rounded text-sm focus-within:ring-2 focus-within:ring-focus cursor-text"
         onClick={() => inputRef.current?.focus()}
       >
         {values.map(val => {
@@ -82,13 +82,14 @@ export default function ChipInput({ values = [], onChange, suggestions = [], pla
           return (
           <span
             key={val}
-            className={`inline-flex items-center gap-1 px-2 py-0.5 border rounded text-xs ${extraClass || 'bg-blue-600/40 border-blue-500/50 text-blue-200'}`}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 border rounded text-xs ${extraClass || 'bg-info-soft border-info-line text-info'}`}
           >
             {val}
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); removeValue(val) }}
-              className="hover:text-red-300 transition-colors"
+              disabled={disabled}
+              className="hover:text-danger/80 transition-colors"
             >
               <X className="w-3 h-3" />
             </button>
@@ -109,7 +110,7 @@ export default function ChipInput({ values = [], onChange, suggestions = [], pla
           }}
           disabled={disabled}
           placeholder={values.length === 0 ? placeholder : ''}
-          className="flex-1 min-w-[80px] bg-transparent outline-none text-sm text-slate-200 placeholder:text-slate-500"
+          className="flex-1 min-w-[80px] bg-transparent outline-none text-sm text-ink placeholder:text-ash"
         />
       </div>
 
@@ -121,7 +122,8 @@ export default function ChipInput({ values = [], onChange, suggestions = [], pla
               key={s.value}
               type="button"
               onClick={() => addSuggestion(s.value)}
-              className="px-1.5 py-0.5 text-[10px] bg-slate-700/60 border border-slate-600/50 rounded text-slate-400 hover:text-slate-200 hover:border-slate-500 transition-colors"
+              disabled={disabled}
+              className="px-1.5 py-0.5 text-xs bg-mist-soft border border-hairline rounded text-ash hover:text-ink hover:border-ink/20 transition-colors"
             >
               + {s.label}
             </button>

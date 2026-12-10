@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle} from 'react'
 import { Link } from 'react-router-dom'
 import { AlertTriangle, ArrowLeft, Copy, Plus, RefreshCw, Save, Search, Trash2, X } from 'lucide-react'
-import TopNavLinks from '../components/TopNavLinks'
 import ModelPicker from '../components/ModelPicker'
-import { apiFetch, formatApiDetail } from '../utils_api'
+import { apiFetch, apiJson, readApiError } from '../utils_api'
+import { useTranslation } from '../localization/useTranslation'
+import { useErrorMessage } from '../localization/useErrorMessage'
+import { apiRepairDetail } from '../localization/apiError'
+import { maskBrand } from '../utils/brand'
 import { notify } from '../utils_notify'
 import useAuth from '../hooks/useAuth'
 import {
@@ -49,6 +52,7 @@ function normalizeRunConfig(item) {
     tenant_id: item?.tenant_id || null,
     models: item?.models || {},
     agent_configs: item?.agent_configs || {},
+    identity_locked: !!item?.identity_locked,
     _isNew: false,
   }
 }
@@ -71,6 +75,7 @@ function buildCleanAgentConfigs(configs) {
 
 // ─── AddAgentButton ───────────────────────────────────────────────────────────
 function AddAgentButton({ suggestions, existing, onAdd }) {
+  const t = useTranslation()
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState('')
   const ref = useRef(null)
@@ -104,24 +109,24 @@ function AddAgentButton({ suggestions, existing, onAdd }) {
       <button
         type="button"
         onClick={() => setOpen(v => !v)}
-        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs bg-blue-600 hover:bg-blue-700 rounded text-white"
+        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs bg-action hover:bg-action-hover rounded text-action-fg"
       >
         <Plus className="w-3.5 h-3.5" />
-        Add Agent
+        {t('workflowUi.runs.addAgent')}
       </button>
 
       {open && (
-        <div className="absolute z-50 mt-1 left-0 w-64 bg-slate-800 border border-slate-600 rounded-lg shadow-xl">
-          <div className="relative border-b border-slate-600">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-500" />
+        <div className="absolute z-50 mt-1 left-0 w-64 bg-paper border border-hairline rounded-lg shadow-xl">
+          <div className="relative border-b border-hairline">
+            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-ash" />
             <input
               autoFocus
               type="text"
               value={search}
               onChange={e => setSearch(e.target.value)}
               onKeyDown={e => { if (e.key === 'Enter' && search.trim()) handleAdd(search.trim()) }}
-              placeholder="Search agents…"
-              className="w-full bg-transparent pl-8 pr-3 py-2 text-sm text-slate-200 focus:outline-none"
+              placeholder={t('workflowUi.runs.searchAgents')}
+              className="w-full bg-transparent pl-8 pr-3 py-2 text-sm text-ink focus-visible:outline-offset-[-2px]"
             />
           </div>
           <div className="max-h-48 overflow-y-auto">
@@ -130,7 +135,7 @@ function AddAgentButton({ suggestions, existing, onAdd }) {
                 key={s}
                 type="button"
                 onClick={() => handleAdd(s)}
-                className="w-full text-left px-3 py-2 text-sm text-slate-200 hover:bg-slate-700"
+                className="w-full text-left px-3 py-2 text-sm text-ink hover:bg-mist-soft"
               >
                 {s}
               </button>
@@ -139,16 +144,16 @@ function AddAgentButton({ suggestions, existing, onAdd }) {
               <button
                 type="button"
                 onClick={() => handleAdd(search.trim())}
-                className="w-full text-left px-3 py-2 text-sm text-blue-300 hover:bg-slate-700 border-t border-slate-700"
+                className="w-full text-left px-3 py-2 text-sm text-info hover:bg-mist-soft border-t border-hairline"
               >
-                Add &ldquo;{search.trim()}&rdquo;
+                {t('workflowUi.runs.addCustom', { name: search.trim() })}
               </button>
             )}
             {filtered.length === 0 && !canAddCustom && (
-              <div className="px-3 py-3 text-xs text-slate-500 text-center">
+              <div className="px-3 py-3 text-xs text-ash text-center">
                 {existing.length > 0 && suggestions.every(s => existing.includes(s))
-                  ? 'All agents already added'
-                  : 'No matching agents'}
+                  ? t('workflowUi.runs.allAgentsAdded')
+                  : t('workflowUi.runs.noMatchingAgents')}
               </div>
             )}
           </div>
@@ -168,6 +173,8 @@ function AgentConfigCard({
   fallbackModel,
   agentModel,
 }) {
+  const t = useTranslation()
+  const errorMessage = useErrorMessage()
   const [modelConfig, setModelConfig] = useState(null)
   const [modelConfigError, setModelConfigError] = useState('')
   const effectiveModel = resolveRunAgentModel({
@@ -200,82 +207,73 @@ function AgentConfigCard({
     setModelConfigError('')
     if (!effectiveModel) return () => controller.abort()
 
-    apiFetch('/settings/model-config/' + modelConfigPath(effectiveModel), {
-      signal: controller.signal,
-    })
-      .then(async (response) => {
-        if (!response.ok) {
-          const payload = await response.json().catch(() => ({}))
-          throw new Error(formatApiDetail(payload.detail))
-        }
-        return response.json()
-      })
+    apiJson('/settings/model-config/' + modelConfigPath(effectiveModel), { signal: controller.signal })
       .then((nextConfig) => {
         if (!controller.signal.aborted) setModelConfig(nextConfig)
       })
       .catch((error) => {
-        if (error.name !== 'AbortError') setModelConfigError(error.message)
+        if (error.name !== 'AbortError') setModelConfigError(error)
       })
 
     return () => controller.abort()
   }, [effectiveModel])
 
   return (
-    <div className={`border rounded-lg p-4 bg-slate-900/50 ${isUnknown ? 'border-amber-500/50' : 'border-slate-700'}`}>
+    <div className={`border rounded-lg p-4 bg-canvas ${isUnknown ? 'border-warning-line' : 'border-hairline'}`}>
       <div className="flex items-center justify-between mb-3">
         <div className="flex items-center gap-2">
-          <span className="font-mono text-sm font-medium text-blue-300">{agentId}</span>
+          <span className="font-mono text-sm font-medium text-info">{agentId}</span>
           {isUnknown && (
-            <span title="Unknown agent ID — this override will be ignored at runtime" className="flex items-center gap-1 text-xs text-amber-400">
-              <AlertTriangle className="w-3 h-3" /> Unknown ID
+            <span title={t('workflowUi.runs.unknownAgentHelp')} className="flex items-center gap-1 text-xs text-warning">
+              <AlertTriangle className="w-3 h-3" /> {t('workflowUi.runs.unknownId')}
             </span>
           )}
         </div>
-        <button type="button" onClick={onRemove} className="text-slate-500 hover:text-red-400 transition-colors">
+        <button type="button" onClick={onRemove} aria-label={t('workflowUi.runs.removeAgent', { id: agentId })} className="text-ash hover:text-danger/80 transition-colors">
           <X className="w-4 h-4" />
         </button>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         <div>
-          <span className="text-xs text-slate-400 block mb-1">Model</span>
+          <span className="text-xs text-ash block mb-1">{t('workflowUi.runs.model')}</span>
           <ModelPicker value={cfg?.model || ''} onChange={v => onUpdate('model', v)} />
           {!cfg?.model && effectiveModel && (
-            <span className="text-[11px] text-slate-500">Inherited: {effectiveModel}</span>
+            <span className="text-xs text-ash">{t('workflowUi.runs.inheritedModel', { model: effectiveModel })}</span>
           )}
         </div>
 
         {showReasoning && <div>
-          <span className="text-xs text-slate-400 block mb-1">Reasoning Effort</span>
+          <span className="text-xs text-ash block mb-1">{t('workflowUi.runs.reasoningEffort')}</span>
           {useEffortSelect ? (
             <>
               <select
                 value={selectedEffort}
                 onChange={e => onUpdate('reasoning_effort', e.target.value || null)}
                 disabled={!modelConfig}
-                className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm text-slate-100"
+                className="w-full bg-paper border border-control-line rounded px-2 py-1.5 text-sm text-ink"
               >
                 <option value="">
                   {reasoning?.default_effort
-                    ? `(model default: ${reasoning.default_effort})`
-                    : '(agent/model default)'}
+                    ? t('workflowUi.runs.modelDefault', { effort: t(`models.effortValue.${reasoning.default_effort}`, { defaultValue: reasoning.default_effort }) })
+                    : t('workflowUi.runs.agentOrModelDefault')}
                 </option>
                 {selectedEffortIsUnsupported && (
                   <option value={selectedEffort} disabled>
-                    {selectedEffort} (not supported)
+                    {t('workflowUi.runs.unsupportedEffort', { effort: t(`models.effortValue.${selectedEffort}`, { defaultValue: selectedEffort }) })}
                   </option>
                 )}
                 {reasoningEfforts.map(effort => (
-                  <option key={effort} value={effort}>{effort}</option>
+                  <option key={effort} value={effort}>{t(`models.effortValue.${effort}`, { defaultValue: effort })}</option>
                 ))}
               </select>
               {reasoning?.mandatory && (
-                <span className="text-[11px] text-slate-500">Reasoning is required</span>
+                <span className="text-xs text-ash">{t('workflowUi.runs.reasoningRequired')}</span>
               )}
             </>
           ) : (
             <>
-              <label className="flex items-center gap-2 text-sm text-slate-200">
+              <label className="flex items-center gap-2 text-sm text-ink">
                 <input
                   type="checkbox"
                   checked={Boolean(selectedEffort)}
@@ -284,19 +282,19 @@ function AgentConfigCard({
                     'reasoning_effort',
                     e.target.checked ? (reasoning?.default_effort || 'medium') : null,
                   )}
-                  className="accent-blue-500"
+                  className="accent-ink"
                 />
-                Enable reasoning
+                {t('workflowUi.runs.enableReasoning')}
               </label>
-              <span className="text-[11px] text-slate-500">This model exposes no effort selector — using a best-effort default</span>
+              <span className="text-xs text-ash">{t('workflowUi.runs.noEffortSelector')}</span>
             </>
           )}
         </div>}
 
 
         <div>
-          <span className="text-xs text-slate-400 block mb-1">
-            Temperature{tempSet ? `: ${cfg.temperature}` : ''}
+          <span className="text-xs text-ash block mb-1">
+            {tempSet ? t('workflowUi.runs.temperatureValue', { value: cfg.temperature }) : t('workflowUi.runs.temperature')}
           </span>
           <div className="flex items-center gap-2 mt-1">
             <input
@@ -308,7 +306,7 @@ function AgentConfigCard({
                   ? (forcedTemperature ?? Math.min(maxTemperature, Math.max(minTemperature, 1)))
                   : null,
               )}
-              className="accent-blue-500 shrink-0"
+              className="accent-ink shrink-0"
             />
             {tempSet ? (
               <input
@@ -316,17 +314,17 @@ function AgentConfigCard({
                 value={temperatureControl.displayValue}
                 disabled={temperatureControl.disabled}
                 onChange={e => onUpdate('temperature', parseFloat(e.target.value))}
-                className="w-full accent-blue-500 disabled:opacity-50"
+                className="w-full accent-ink disabled:opacity-50"
               />
             ) : (
-              <span className="text-xs text-slate-500 italic">(agent default)</span>
+              <span className="text-xs text-ash italic">{t('workflowUi.runs.agentDefault')}</span>
             )}
           </div>
           {temperature?.supported === false && (
-            <span className="text-[11px] text-slate-500">Catalog marks this unsupported — may be dropped by the provider</span>
+            <span className="text-xs text-ash">{t('workflowUi.runs.unsupportedTemperature')}</span>
           )}
           {forcedTemperature != null && (
-            <span className="text-[11px] text-slate-500">Fixed at {forcedTemperature}</span>
+            <span className="text-xs text-ash">{t('workflowUi.runs.fixedTemperature', { value: forcedTemperature })}</span>
           )}
           {(temperatureControl.unsupportedValue || temperatureControl.forcedMismatch) && (
             <button
@@ -335,25 +333,25 @@ function AgentConfigCard({
                 'temperature',
                 temperatureControl.forcedMismatch ? forcedTemperature : null,
               )}
-              className="block text-[11px] text-blue-400 hover:text-blue-300"
+              className="block text-xs text-info hover:text-info/80"
             >
-              {temperatureControl.forcedMismatch ? 'Use required value' : 'Use model default'}
+              {temperatureControl.forcedMismatch ? t('workflowUi.runs.useRequiredValue') : t('workflowUi.runs.useModelDefault')}
             </button>
           )}
         </div>
 
         <div>
-          <span className="text-xs text-slate-400 block mb-1">Step Limit</span>
+          <span className="text-xs text-ash block mb-1">{t('workflowUi.runs.stepLimit')}</span>
           <input
             type="number" min="1"
             value={cfg?.step_limit ?? ''}
             onChange={e => onUpdate('step_limit', e.target.value ? parseInt(e.target.value, 10) : null)}
-            placeholder="(agent default)"
-            className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm text-slate-100"
+            placeholder={t('workflowUi.runs.agentDefault')}
+            className="w-full bg-paper border border-control-line rounded px-2 py-1.5 text-sm text-ink"
           />
         </div>
       </div>
-      {modelConfigError && <p className="mt-2 text-xs text-red-400">{modelConfigError}</p>}
+      {modelConfigError && <p className="mt-2 text-xs text-danger">{errorMessage(modelConfigError, 'workflowUi.runs.modelLoadFailed')}</p>}
     </div>
   )
 }
@@ -366,6 +364,7 @@ const AgentConfigsEditor = forwardRef(function AgentConfigsEditor({
   agentDefaults,
   fallbackModel,
 }, ref) {
+  const t = useTranslation()
   const [mode, setMode] = useState('visual')
   const [jsonText, setJsonText] = useState('')
   const [jsonError, setJsonError] = useState(null)
@@ -375,12 +374,15 @@ const AgentConfigsEditor = forwardRef(function AgentConfigsEditor({
       if (mode !== 'json') return { ok: true, value: null }
       try {
         const parsed = JSON.parse(jsonText)
-        if (typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Must be a JSON object')
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          setJsonError('workflowUi.runs.jsonObjectRequired')
+          return { ok: false, value: null }
+        }
         onChange(parsed)
         setJsonError(null)
         return { ok: true, value: parsed }
-      } catch (e) {
-        setJsonError(e.message)
+      } catch {
+        setJsonError('workflowUi.runs.invalidJson')
         return { ok: false, value: null }
       }
     }
@@ -395,12 +397,15 @@ const AgentConfigsEditor = forwardRef(function AgentConfigsEditor({
   const applyJson = () => {
     try {
       const parsed = JSON.parse(jsonText)
-      if (typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Must be a JSON object')
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        setJsonError('workflowUi.runs.jsonObjectRequired')
+        return
+      }
       onChange(parsed)
       setJsonError(null)
       setMode('visual')
-    } catch (e) {
-      setJsonError(e.message)
+    } catch {
+      setJsonError('workflowUi.runs.invalidJson')
     }
   }
 
@@ -425,18 +430,18 @@ const AgentConfigsEditor = forwardRef(function AgentConfigsEditor({
     <div>
       {/* Tab bar */}
       <div className="flex items-center gap-2 mb-3">
-        <div className="flex rounded overflow-hidden border border-slate-600">
+        <div className="flex rounded border border-control-line">
           <button
             type="button"
             onClick={() => mode === 'json' ? applyJson() : undefined}
-            className={`px-3 py-1 text-xs ${mode === 'visual' ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-300 hover:bg-slate-600'}`}
+            className={`rounded-l px-3 py-1 text-xs ${mode === 'visual' ? 'bg-ink text-ink-fg' : 'bg-paper text-graphite hover:bg-mist-soft'}`}
           >
-            Visual
+            {t('workflowUi.runs.visual')}
           </button>
           <button
             type="button"
             onClick={() => mode === 'visual' ? switchToJson() : undefined}
-            className={`px-3 py-1 text-xs ${mode === 'json' ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-300 hover:bg-slate-600'}`}
+            className={`rounded-r px-3 py-1 text-xs ${mode === 'json' ? 'bg-ink text-ink-fg' : 'bg-paper text-graphite hover:bg-mist-soft'}`}
           >
             JSON
           </button>
@@ -451,7 +456,7 @@ const AgentConfigsEditor = forwardRef(function AgentConfigsEditor({
         )}
 
         {mode === 'json' && (
-          <span className="text-xs text-slate-500">Edit JSON, then switch to Visual to apply</span>
+          <span className="text-xs text-ash">{t('workflowUi.runs.applyJsonHelp')}</span>
         )}
       </div>
 
@@ -459,8 +464,8 @@ const AgentConfigsEditor = forwardRef(function AgentConfigsEditor({
       {mode === 'visual' && (
         <div className="space-y-3">
           {existing.length === 0 && (
-            <div className="text-sm text-slate-500 py-4 text-center border border-dashed border-slate-700 rounded-lg">
-              No agent overrides. Click <strong>Add Agent</strong> to configure one.
+            <div className="text-sm text-ash py-4 text-center border border-dashed border-hairline rounded-lg">
+              {t('workflowUi.runs.noOverrides')}
             </div>
           )}
           {existing.map(agentId => (
@@ -485,11 +490,11 @@ const AgentConfigsEditor = forwardRef(function AgentConfigsEditor({
             value={jsonText}
             onChange={e => { setJsonText(e.target.value); setJsonError(null) }}
             rows={Math.max(8, existing.length * 7)}
-            className="w-full font-mono text-xs bg-slate-900 border border-slate-600 rounded-lg p-3 text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500 resize-y"
+            className="code-input w-full resize-y rounded-lg border p-3 font-mono text-xs"
             spellCheck={false}
           />
           {jsonError && (
-            <div className="mt-1 text-xs text-red-400">JSON error: {jsonError}</div>
+            <div className="mt-1 text-xs text-danger">{t(jsonError)}</div>
           )}
         </div>
       )}
@@ -498,11 +503,15 @@ const AgentConfigsEditor = forwardRef(function AgentConfigsEditor({
 })
 // ─── Main page ────────────────────────────────────────────────────────────────
 export default function RunConfigurations() {
+  const t = useTranslation()
+  const errorMessage = useErrorMessage()
   const [items, setItems] = useState([])
   const [selectedId, setSelectedId] = useState(null)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const agentConfigsEditorRef = useRef(null)
+  const savingRef = useRef(false)
+  const listFetchGen = useRef(0)
   const [agentSuggestions, setAgentSuggestions] = useState([])
   const [agentDefaults, setAgentDefaults] = useState({})
   const { user: currentUser } = useAuth()
@@ -512,8 +521,12 @@ export default function RunConfigurations() {
     [items, selectedId]
   )
   const isSystemConfig = selected?.tenant_id === '__system__'
-  const readOnly = isSystemConfig && !isRoot
-
+  const isTenantOverride =
+    !!selected && !selected._isNew && selected.tenant_id && selected.tenant_id !== '__system__'
+  const nameLocked =
+    !!selected?.identity_locked || (isSystemConfig && !isRoot)
+  const canDelete =
+    !!selected && (selected._isNew || isRoot || (isTenantOverride && selected.tenant_id === currentUser?.tenant_id))
 
   // Load agent ids for autocomplete
   useEffect(() => {
@@ -531,25 +544,54 @@ export default function RunConfigurations() {
       .catch(() => {})
   }, [])
 
-  const loadConfigs = async () => {
+  const loadConfigs = async ({ preferName, preferTenantId, preferId } = {}) => {
+    const gen = ++listFetchGen.current
     setLoading(true)
     try {
       const res = await apiFetch('/configurations/run-configurations/')
-      if (!res.ok) throw new Error(`Failed to load (${res.status})`)
+      if (gen !== listFetchGen.current) return
+      if (!res.ok) throw await readApiError(res)
       const data = await res.json()
+      if (gen !== listFetchGen.current) return
       const normalized = (data || []).map(normalizeRunConfig)
       setItems(normalized)
+      const prefer = typeof preferName === 'string' ? preferName.trim() : ''
+      const preferTenant =
+        typeof preferTenantId === 'string' ? preferTenantId.trim() : ''
+      const pinned = typeof preferId === 'string' ? preferId.trim() : ''
       if (normalized.length > 0) {
-        setSelectedId(prev =>
-          prev && normalized.some(x => x._id === prev) ? prev : normalized[0]._id
-        )
+        setSelectedId(prev => {
+          if (pinned && normalized.some(x => x._id === pinned)) return pinned
+          if (prev && normalized.some(x => x._id === prev)) return prev
+          // After Delete the UUID is gone. Root lists many same-Name rows across
+          // tenants — rematch in the deleted document's tenant, then system twin.
+          if (prefer) {
+            const nameMatch = (x) =>
+              (typeof x.name === 'string' ? x.name.trim() : '') === prefer
+            if (preferTenant) {
+              const scoped = normalized.find(
+                x => nameMatch(x) && x.tenant_id === preferTenant
+              )
+              if (scoped?._id) return scoped._id
+              const systemTwin = normalized.find(
+                x => nameMatch(x) && x.tenant_id === '__system__'
+              )
+              if (systemTwin?._id) return systemTwin._id
+            } else {
+              const byName = normalized.find(nameMatch)
+              if (byName?._id) return byName._id
+            }
+          }
+          return normalized[0]._id
+        })
       } else {
         setSelectedId(null)
       }
     } catch (err) {
-      notify({ title: 'Load failed', message: String(err?.message || err), variant: 'error' })
+      if (gen !== listFetchGen.current) return
+      notify({ title: errorMessage(err, 'workflowUi.runs.loadFailed'), variant: 'error' })
     } finally {
-      setLoading(false)
+      if (gen === listFetchGen.current) setLoading(false)
     }
   }
 
@@ -560,28 +602,29 @@ export default function RunConfigurations() {
   }
 
   const addNew = () => {
-    const baseId = `run_config_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
-    const draft = { ...emptyRunConfig(), _id: baseId }
+    const draftKey = `draft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+    const draft = { ...emptyRunConfig(), _id: draftKey, _isNew: true }
     setItems(prev => [draft, ...prev])
-    setSelectedId(baseId)
+    setSelectedId(draftKey)
   }
 
   const saveSelected = async () => {
-    if (!selected) return
-    const configId = selected._id?.trim()
+    if (!selected || savingRef.current || saving) return
     const configName = selected.name?.trim()
+    const isNew = !!selected._isNew
+    const configId = selected._id?.trim()
 
-    if (!configId) {
-      notify({ title: 'Validation error', message: 'ID is required', variant: 'error' })
+    if (!isNew && !configId) {
+      notify({ title: t('workflowUi.runs.validationError'), message: t('workflowUi.runs.idRequired'), variant: 'error' })
       return
     }
     if (!configName) {
-      notify({ title: 'Validation error', message: 'Name is required', variant: 'error' })
+      notify({ title: t('workflowUi.runs.validationError'), message: t('workflowUi.runs.nameRequired'), variant: 'error' })
       return
     }
     const flushResult = agentConfigsEditorRef.current?.flush()
     if (flushResult?.ok === false) {
-      notify({ title: 'Validation error', message: 'Agent configs JSON is invalid — fix errors before saving', variant: 'error' })
+      notify({ title: t('workflowUi.runs.validationError'), message: t('workflowUi.runs.invalidAgentConfigs'), variant: 'error' })
       return
     }
     const agentConfigs = flushResult?.value ?? selected.agent_configs
@@ -590,14 +633,13 @@ export default function RunConfigurations() {
     if (agentSuggestions.length > 0) {
       const unknownAgents = Object.keys(cleanAgentConfigs).filter(id => !agentSuggestions.includes(id))
       if (unknownAgents.length > 0) {
-        notify({ title: 'Validation error', message: `Unknown agent ID${unknownAgents.length > 1 ? 's' : ''}: ${unknownAgents.join(', ')}`, variant: 'error' })
+        notify({ title: t('workflowUi.runs.validationError'), message: t('workflowUi.runs.unknownAgents', { ids: unknownAgents.join(', ') }), variant: 'error' })
         return
       }
     }
 
     const descriptions = entityDescriptionsForSave(selected)
     const createPayload = {
-      _id: configId,
       name: configName,
       ...descriptions,
       is_default: !!selected.is_default,
@@ -615,9 +657,9 @@ export default function RunConfigurations() {
       agent_configs: cleanAgentConfigs,
     }
 
+    savingRef.current = true
     setSaving(true)
     try {
-      const isNew = !!selected._isNew
       const res = await apiFetch(
         isNew
           ? '/configurations/run-configurations/'
@@ -628,16 +670,20 @@ export default function RunConfigurations() {
           body: JSON.stringify(isNew ? createPayload : updatePayload),
         }
       )
-      if (!res.ok) {
-        const text = await res.text()
-        throw new Error(`Save failed (${res.status}): ${text}`)
-      }
-      notify({ title: 'Saved', message: `"${configName}" saved`, variant: 'success' })
-      await loadConfigs()
-      setSelectedId(configId)
+      if (!res.ok) throw await readApiError(res)
+      const saved = await res.json().catch(() => null)
+      const nextId = saved?._id || configId
+      notify({ title: t('workflowUi.runs.saved'), message: t('workflowUi.runs.configSaved', { name: maskBrand(configName) }), variant: 'success' })
+      await loadConfigs({ preferId: nextId })
+      if (nextId) setSelectedId(nextId)
     } catch (err) {
-      notify({ title: 'Save failed', message: String(err?.message || err), variant: 'error' })
+      notify({
+        title: errorMessage(err, 'workflowUi.runs.saveFailed'),
+        message: apiRepairDetail(err, 409, 422),
+        variant: 'error',
+      })
     } finally {
+      savingRef.current = false
       setSaving(false)
     }
   }
@@ -650,106 +696,116 @@ export default function RunConfigurations() {
       setSelectedId(nextItems[0]?._id || null)
       return
     }
-    if (!window.confirm(`Delete run configuration "${selected.name}"?`)) return
+    if (!window.confirm(t('workflowUi.runs.confirmDelete', { name: maskBrand(selected.name) }))) return
+    const deletedName = typeof selected.name === 'string' ? selected.name.trim() : ''
+    const deletedTenant =
+      typeof selected.tenant_id === 'string' ? selected.tenant_id.trim() : ''
     try {
       const res = await apiFetch(
         `/configurations/run-configurations/${encodeURIComponent(selected._id)}`,
         { method: 'DELETE' }
       )
-      if (!res.ok) throw new Error(`Delete failed (${res.status})`)
-      notify({ title: 'Deleted', message: `"${selected.name}" deleted`, variant: 'success' })
-      await loadConfigs()
+      if (!res.ok) throw await readApiError(res)
+      notify({ title: t('workflowUi.runs.deleted'), message: t('workflowUi.runs.configDeleted', { name: maskBrand(selected.name) }), variant: 'success' })
+      await loadConfigs({
+        preferName: deletedName,
+        preferTenantId: deletedTenant,
+      })
     } catch (err) {
-      notify({ title: 'Delete failed', message: String(err?.message || err), variant: 'error' })
+      notify({ title: errorMessage(err, 'workflowUi.runs.deleteFailed'), variant: 'error' })
     }
   }
 
   const cloneSelected = () => {
     if (!selected) return
-    const newId = `run_config_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+    const draftKey = `draft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
     const clone = {
-      _id: newId,
+      _id: draftKey,
       name: `Copy of ${selected.name || 'run configuration'}`,
       // selected is already form-normalized; copy the full triple so Save does not wipe.
       ...entityDescriptionsForForm(selected),
       is_default: false,
+      approval_mode: selected.approval_mode || '',
       models: structuredClone(selected.models),
       agent_configs: structuredClone(selected.agent_configs),
       _isNew: true,
     }
     setItems(prev => [clone, ...prev])
-    setSelectedId(newId)
+    setSelectedId(draftKey)
   }
 
   return (
-    <div className="min-h-screen bg-slate-900">
-      <div className="px-8 py-6 border-b border-slate-800">
+    <div className="min-h-screen bg-canvas">
+      <div className="px-8 py-6 border-b border-hairline">
         <div className="flex items-center justify-between gap-4">
           <div>
-            <h1 className="text-3xl font-bold text-slate-100">Run Configurations</h1>
-            <p className="text-slate-400 mt-1">Manage model templates for project runtime subsystems.</p>
+            <h1 className="text-3xl font-bold text-ink">{t('workflowUi.runs.title')}</h1>
+            <p className="text-ash mt-1">{t('workflowUi.runs.summary')}</p>
           </div>
-          <TopNavLinks />
         </div>
       </div>
 
       <div className="max-w-7xl mx-auto p-8">
         <div className="mb-6 flex items-center gap-3">
-          <Link to="/" className="inline-flex items-center gap-2 text-sm text-slate-300 hover:text-white">
+          <Link to="/" className="inline-flex items-center gap-2 text-sm text-graphite hover:text-ink">
             <ArrowLeft className="w-4 h-4" />
-            Back to Home
+            {t('workflowUi.runs.backHome')}
           </Link>
 
           <button
             onClick={addNew}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-action hover:bg-action-hover text-action-fg"
           >
-            <Plus className="w-4 h-4" /> New
+            <Plus className="w-4 h-4" /> {t('workflowUi.runs.new')}
           </button>
 
           <button
             onClick={saveSelected}
-            disabled={!selected || saving || readOnly}
-            title={readOnly ? 'System config — read-only. Use + New to create a copy.' : undefined}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-700 disabled:cursor-not-allowed text-white"
+            disabled={!selected || saving}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-action hover:bg-action-hover disabled:bg-mist disabled:text-ash disabled:cursor-not-allowed text-action-fg"
           >
             <Save className="w-4 h-4" />
-            {saving ? 'Saving...' : 'Save'}
+            {saving ? t('workflowUi.runs.saving') : t('workflowUi.runs.save')}
           </button>
           <button
             onClick={deleteSelected}
-            disabled={!selected || readOnly}
-            title={readOnly ? 'System config — read-only.' : undefined}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 disabled:bg-slate-700 disabled:cursor-not-allowed text-white"
+            disabled={!selected || !canDelete}
+            title={
+              selected && !canDelete
+                ? t('workflowUi.runs.inheritedDeleteHelp')
+                : undefined
+            }
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-danger-fill hover:bg-danger-fill-hover disabled:bg-mist disabled:text-ash disabled:cursor-not-allowed text-danger-fg"
           >
-            <Trash2 className="w-4 h-4" /> Delete
+            <Trash2 className="w-4 h-4" /> {t('workflowUi.runs.delete')}
           </button>
 
           <button
             onClick={cloneSelected}
             disabled={!selected}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:bg-slate-800 disabled:cursor-not-allowed text-slate-100"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-paper border border-hairline hover:bg-mist-soft disabled:bg-mist disabled:border-transparent disabled:cursor-not-allowed text-ink"
           >
-            <Copy className="w-4 h-4" /> Clone
+            <Copy className="w-4 h-4" /> {t('workflowUi.runs.clone')}
           </button>
 
           <button
             onClick={loadConfigs}
-            disabled={loading}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:bg-slate-800 text-slate-100"
+            disabled={loading || saving}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-paper border border-hairline hover:bg-mist-soft disabled:bg-mist disabled:border-transparent text-ink"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
+            {t('workflowUi.runs.refresh')}
           </button>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-6">
           {/* Left: list */}
-          <div className="bg-slate-800 border border-slate-700 rounded-xl p-4">
-            <h2 className="text-lg font-semibold text-slate-100 mb-4">Configurations</h2>
+          <div className="bg-paper border border-hairline rounded-xl p-4">
+            <h2 className="text-lg font-semibold text-ink mb-4">{t('workflowUi.runs.configurations')}</h2>
             <div className="space-y-2">
-              {items.length === 0 && (
-                <div className="text-sm text-slate-400">No run configurations found.</div>
+              {loading && <div role="status" className="text-sm text-ash">{t('workflowUi.runs.loading')}</div>}
+              {!loading && items.length === 0 && (
+                <div className="text-sm text-ash">{t('workflowUi.runs.empty')}</div>
               )}
               {items.map(item => (
                 <button
@@ -757,113 +813,122 @@ export default function RunConfigurations() {
                   onClick={() => setSelectedId(item._id)}
                   className={`w-full text-left p-3 rounded-lg border transition ${
                     selectedId === item._id
-                      ? 'bg-blue-900/30 border-blue-700 text-slate-100'
-                      : 'bg-slate-900/40 border-slate-700 text-slate-300 hover:bg-slate-700/40'
+                      ? 'bg-mist border-ink text-ink'
+                      : 'bg-canvas border-hairline text-graphite hover:bg-mist-soft'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <div className="font-medium truncate">{item.name || item._id}</div>
+                    <div className="font-medium truncate">{maskBrand(item.name) || item._id}</div>
                     {item.is_default && (
-                      <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-900/50 text-emerald-300">
-                        default
+                      <span className="text-xs px-2 py-0.5 rounded bg-success-soft text-success">
+                        {t('workflowUi.runs.default')}
                       </span>
                     )}
                     {item.tenant_id === '__system__' && (
-                      <span className="text-[10px] px-2 py-0.5 rounded bg-slate-700 text-slate-400">
-                        system
+                      <span className="text-xs px-2 py-0.5 rounded bg-mist text-ash">
+                        {t('workflowUi.runs.inherited')}
+                      </span>
+                    )}
+                    {item.tenant_id && item.tenant_id !== '__system__' && !item._isNew && (
+                      <span className="text-xs px-2 py-0.5 rounded bg-info-soft text-info">
+                        {t('workflowUi.runs.override')}
                       </span>
                     )}
                   </div>
-                  <div className="text-xs text-slate-500 truncate mt-1">{entityShortDescription(item) || item._id}</div>
+                  <div className="text-xs text-ash truncate mt-1">{maskBrand(entityShortDescription(item)) || item._id}</div>
                 </button>
               ))}
             </div>
           </div>
 
           {/* Right: detail */}
-          <div className="bg-slate-800 border border-slate-700 rounded-xl p-6">
+          <div className="bg-paper border border-hairline rounded-xl p-6">
             {!selected ? (
-              <div className="text-slate-400">Select a configuration or create a new one.</div>
+              <div className="text-ash">{t('workflowUi.runs.selectOrCreate')}</div>
             ) : (
               <div className="space-y-6">
-                {readOnly && (
-                  <div className="text-xs text-amber-400 bg-amber-950/40 border border-amber-800/50 rounded-lg px-3 py-2">
-                    System config — read-only for your tenant. Use <strong>+ New</strong> to create an editable copy.
+                {isSystemConfig && !isRoot && (
+                  <div className="text-xs text-graphite bg-canvas border border-hairline rounded-lg px-3 py-2">
+                    {t('workflowUi.runs.inheritedHelp')}
+                  </div>
+                )}
+                {nameLocked && isTenantOverride && (
+                  <div className="text-xs text-graphite bg-canvas border border-hairline rounded-lg px-3 py-2">
+                    {t('workflowUi.runs.lockedHelp')}
                   </div>
                 )}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <Field label="ID">
                     <input
-                      value={selected._id}
-                      disabled={!selected._isNew}
-                      onChange={(e) => {
-                        const nextId = e.target.value
-                        const prevId = selected._id
-                        setItems(prev => prev.map(item =>
-                          item._id !== prevId ? item : { ...item, _id: nextId }
-                        ))
-                        setSelectedId(nextId)
-                      }}
-                      className="w-full px-4 py-2.5 bg-slate-700 border border-slate-600 rounded-lg text-slate-100 disabled:opacity-60"
+                      value={selected._isNew ? '' : selected._id}
+                      disabled
+                      placeholder={selected._isNew ? t('workflowUi.runs.assignedOnSave') : undefined}
+                      className="w-full px-4 py-2.5 bg-paper border border-control-line rounded-lg text-ink disabled:bg-mist-soft disabled:text-ash"
                     />
                   </Field>
 
-                  <Field label="Name">
+                  <Field label={t('workflowUi.runs.name')}>
                     <input
                       value={selected.name}
+                      disabled={nameLocked}
+                      title={
+                        nameLocked
+                          ? t('workflowUi.runs.fixedNameHelp')
+                          : undefined
+                      }
                       onChange={e => updateSelected({ name: e.target.value })}
-                      className="w-full px-4 py-2.5 bg-slate-700 border border-slate-600 rounded-lg text-slate-100"
+                      className="w-full px-4 py-2.5 bg-paper border border-control-line rounded-lg text-ink disabled:bg-mist-soft disabled:text-ash"
                     />
                   </Field>
                 </div>
 
-                <Field label="Short description">
+                <Field label={t('workflowUi.runs.shortDescription')}>
                   <input
                     maxLength={SHORT_DESCRIPTION_MAX_LEN}
                     value={selected.short_description ?? ''}
                     onChange={(e) => updateSelected({ short_description: e.target.value })}
-                    className="w-full px-4 py-2.5 bg-slate-700 border border-slate-600 rounded-lg text-slate-100"
+                    className="w-full px-4 py-2.5 bg-paper border border-control-line rounded-lg text-ink"
                   />
                 </Field>
 
-                <Field label="Long description">
+                <Field label={t('workflowUi.runs.longDescription')}>
                   <textarea
                     value={selected.long_description ?? ''}
                     onChange={(e) => updateSelected({ long_description: e.target.value })}
-                    placeholder="Optional details"
+                    placeholder={t('workflowUi.runs.optionalDetails')}
                     rows={4}
-                    className="w-full px-4 py-2.5 bg-slate-700 border border-slate-600 rounded-lg text-slate-100"
+                    className="w-full px-4 py-2.5 bg-paper border border-control-line rounded-lg text-ink"
                   />
                 </Field>
 
-                <label className="inline-flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
+                <label className="inline-flex items-center gap-2 text-sm text-graphite cursor-pointer">
                   <input
                     type="checkbox"
                     checked={!!selected.is_default}
                     onChange={e => updateSelected({ is_default: e.target.checked })}
                     className="rounded"
                   />
-                  Is default
+                  {t('workflowUi.runs.isDefault')}
                 </label>
 
-                <Field label="Approval mode">
+                <Field label={t('workflowUi.runs.approvalMode')}>
                   <select
                     value={selected.approval_mode || ''}
                     onChange={(e) => updateSelected({ approval_mode: e.target.value })}
-                    className="w-full px-4 py-2.5 bg-slate-700 border border-slate-600 rounded-lg text-slate-100"
+                    className="w-full px-4 py-2.5 bg-paper border border-control-line rounded-lg text-ink"
                   >
-                    <option value="">Inherit — decided at launch (human unless overridden)</option>
-                    <option value="auto">Auto-approve — skip all gates</option>
-                    <option value="human">Require approval at each gate</option>
+                    <option value="">{t('workflowUi.runs.approvalInherit')}</option>
+                    <option value="auto">{t('workflowUi.runs.approvalAuto')}</option>
+                    <option value="human">{t('workflowUi.runs.approvalHuman')}</option>
                   </select>
-                  <p className="text-xs text-slate-500 mt-2">
-                    Applies when a launch picks “Use run configuration’s setting”. An explicit choice on the start screen overrides this.
+                  <p className="text-xs text-ash mt-2">
+                    {t('workflowUi.runs.approvalHelp')}
                   </p>
                 </Field>
 
-                <Field label="Fallback Model">
-                  <p className="text-xs text-slate-500 mb-2">
-                    Applied to all agents that have no per-agent override in this run config.
+                <Field label={t('workflowUi.runs.fallbackModel')}>
+                  <p className="text-xs text-ash mb-2">
+                    {t('workflowUi.runs.fallbackHelp')}
                   </p>
                   <ModelPicker
                     value={selected.models?.agent_default || selected.models?.default || ''}
@@ -872,10 +937,9 @@ export default function RunConfigurations() {
                 </Field>
 
                 <div>
-                  <h3 className="text-lg font-semibold text-slate-100 mb-1">Agent Configs</h3>
-                  <p className="text-xs text-slate-500 mb-3">
-                    Per-agent model and parameter overrides. Keys are agent IDs; values override model,
-                    reasoning effort, temperature, and step limit for that agent in this run configuration.
+                  <h3 className="text-lg font-semibold text-ink mb-1">{t('workflowUi.runs.agentConfigs')}</h3>
+                  <p className="text-xs text-ash mb-3">
+                    {t('workflowUi.runs.agentConfigsHelp')}
                   </p>
                   <AgentConfigsEditor
                     ref={agentConfigsEditorRef}
@@ -899,7 +963,7 @@ export default function RunConfigurations() {
 function Field({ label, children }) {
   return (
     <div>
-      <label className="block text-sm font-medium text-slate-400 mb-1">{label}</label>
+      <label className="block text-sm font-medium text-ash mb-1">{label}</label>
       {children}
     </div>
   )

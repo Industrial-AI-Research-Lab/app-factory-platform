@@ -1,3 +1,4 @@
+import { useTranslation } from '../../localization/useTranslation'
 import { useId, useRef, useState } from 'react'
 import { ExternalLink } from 'lucide-react'
 import RunSourcePanel from './RunSourcePanel'
@@ -17,6 +18,7 @@ function sourceRun(run) {
 }
 
 export default function RunTraceNavigation({ projectId, run }) {
+  const t = useTranslation()
   const [openedSource, setOpenedSource] = useState(null)
   const triggerRef = useRef(null)
   const panelId = useId()
@@ -38,16 +40,16 @@ export default function RunTraceNavigation({ projectId, run }) {
           target="_blank"
           rel="noopener noreferrer"
           onClick={(event) => event.stopPropagation()}
-          className="inline-flex items-center gap-1 text-blue-400 underline underline-offset-2 hover:text-blue-300 focus:outline-none focus:ring-2 focus:ring-blue-400"
+          className="inline-flex items-center gap-1 text-info underline underline-offset-2 hover:decoration-2"
         >
-          Open in Jaeger
+          {t('projects.launch.openInJaeger')}
           <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
         </a>
       )}
       {source && (
         <div className="min-w-0 basis-full space-y-1">
-          <p className="break-all text-slate-300">{source.label}: {source.id}</p>
-          {source.pointId && <p className="break-all text-slate-300">Checkpoint: {source.pointId}</p>}
+          <p className="break-all text-graphite">{source.label}: {source.id}</p>
+          {source.pointId && <p className="break-all text-graphite">{t('projectsUi.runTraceNavigation.checkpoint')}{' '}{source.pointId}</p>}
           <button
             ref={triggerRef}
             type="button"
@@ -58,9 +60,9 @@ export default function RunTraceNavigation({ projectId, run }) {
               if (isOpen) closeSource()
               else setOpenedSource(sourceKey)
             }}
-            className="text-left text-blue-300 underline underline-offset-2 hover:text-blue-200 focus:outline-none focus:ring-2 focus:ring-blue-400"
+            className="text-left text-info underline underline-offset-2 hover:decoration-2"
           >
-            {isOpen ? 'Hide source' : 'View source'}
+            {isOpen ? t('projectsUi.runTraceNavigation.hideSource') : t('projectsUi.runTraceNavigation.viewSource')}
           </button>
           {isOpen && <RunSourcePanel key={sourceKey} projectId={projectId} source={source} id={panelId} onClose={closeSource} />}
         </div>

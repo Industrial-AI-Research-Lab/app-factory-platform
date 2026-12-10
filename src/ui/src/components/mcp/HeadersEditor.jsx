@@ -1,6 +1,8 @@
 import { Plus, X } from 'lucide-react'
+import { useTranslation } from '../../localization/useTranslation'
 
 export default function HeadersEditor({ headers, onChange }) {
+  const t = useTranslation()
   const add = () => onChange([...headers, { name: '', value: '' }])
   const remove = (i) => onChange(headers.filter((_, idx) => idx !== i))
   const update = (i, field, val) => {
@@ -14,18 +16,18 @@ export default function HeadersEditor({ headers, onChange }) {
           <input
             type="text"
             value={h.name}
-            placeholder="Header name"
+            placeholder={t('adminUi.headerNameLabel')}
             onChange={e => update(i, 'name', e.target.value)}
-            className="flex-1 bg-slate-700 border border-slate-600 rounded px-2 py-1 text-xs"
+            className="flex-1 bg-paper border border-control-line rounded px-2 py-1 text-xs"
           />
           <input
             type="text"
             value={h.value}
-            placeholder="Header value"
+            placeholder={t('adminUi.headerValue')}
             onChange={e => update(i, 'value', e.target.value)}
-            className="flex-1 bg-slate-700 border border-slate-600 rounded px-2 py-1 text-xs"
+            className="flex-1 bg-paper border border-control-line rounded px-2 py-1 text-xs"
           />
-          <button type="button" onClick={() => remove(i)} className="text-slate-400 hover:text-red-400">
+          <button type="button" onClick={() => remove(i)} className="text-ash hover:text-danger/80">
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -33,9 +35,9 @@ export default function HeadersEditor({ headers, onChange }) {
       <button
         type="button"
         onClick={add}
-        className="text-xs text-purple-400 hover:text-purple-300 flex items-center gap-1 mt-1"
+        className="text-xs text-violet hover:underline flex items-center gap-1 mt-1"
       >
-        <Plus className="w-3 h-3" /> Add header
+        <Plus className="w-3 h-3" /> {t('adminUi.addHeader')}
       </button>
     </div>
   )

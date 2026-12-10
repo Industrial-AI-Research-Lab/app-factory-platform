@@ -391,7 +391,7 @@ class ContextCompactionPlugin(Plugin):
         # Keep the verbatim tail to a fraction of the window so head + summary +
         # tail can't exceed a small window — otherwise the reactive resend (already
         # overflowed once) rebuilds an over-window context and the runner, out of
-        # its one retry, fails the run. Window unknown (0) → keep the fixed budget;
+        # its one retry, gives up. Window unknown (0) → keep the fixed budget;
         # a huge head can still overflow, which stays the valve's problem.
         if window > 0:
             frac = _DEFAULT_TAIL_WINDOW_FRACTION  # internal safety cap, not a user knob

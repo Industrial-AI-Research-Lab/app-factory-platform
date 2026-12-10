@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from api.auth.tenant_context import TenantContext, get_tenant_context
 from api.deps import get_storage
-from config.agent_loader import dedupe_agent_configs_by_wire_name
+from api.services.workflow_visibility import list_visible_workflows, requested_workflow_scope
 from schemas.configuration_schemas import PhaseDictionaryItem
 
 logger = logging.getLogger(__name__)
@@ -54,22 +54,11 @@ def _filter_phases_by_query(phases: list[str], query: Optional[str]) -> list[str
     ]
 
 
-async def _accessible_workflows(storage, ctx: TenantContext, *, enabled_only: bool) -> list:
-    tid = None if ctx.is_root else ctx.tenant_id
-    workflows = await storage.get_workflow_definitions(tenant_id=tid)
-    if tid and not ctx.is_root and enabled_only:
-        workflows = dedupe_agent_configs_by_wire_name(
-            [w for w in workflows if isinstance(w, dict)],
-            str(tid),
-            enabled_only=True,
-        )
-    return [w for w in workflows if isinstance(w, dict)]
-
-
 @router.get("/", response_model=List[PhaseDictionaryItem])
 async def list_configuration_phases(
     q: Optional[str] = None,
     enabled_only: bool = True,
+    scope: Optional[frozenset[str]] = Depends(requested_workflow_scope),
     ctx: TenantContext = Depends(get_tenant_context),
 ):
     """Return unique phase ids from workflows visible to the caller."""
@@ -77,7 +66,7 @@ async def list_configuration_phases(
     if not storage:
         raise HTTPException(status_code=500, detail="Storage not initialized")
 
-    workflows = await _accessible_workflows(storage, ctx, enabled_only=enabled_only)
+    workflows = await list_visible_workflows(storage, ctx, scope, enabled_only=enabled_only)
     phase_ids = collect_phase_ids_from_workflows(workflows)
     filtered = _filter_phases_by_query(phase_ids, q)
     items = [PhaseDictionaryItem(id=phase_id, label=phase_id) for phase_id in filtered]

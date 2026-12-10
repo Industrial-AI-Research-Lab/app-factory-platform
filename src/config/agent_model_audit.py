@@ -12,6 +12,7 @@ from llm.agent_model_params import (
     materialize_agent_model_params,
     validate_agent_model_params,
 )
+from llm.effective_agent_model_validation import validate_agent_model_params_for_tenant
 
 logger = logging.getLogger(__name__)
 
@@ -20,8 +21,42 @@ async def _validation_issue(document: dict[str, Any], *, storage) -> str | None:
     materialized = materialize_agent_model_params(document)
     params = {field: materialized[field] for field in MODEL_PARAM_FIELDS}
     try:
+        await validate_agent_model_params_for_tenant(
+            **params,
+            tenant_id=document.get("tenant_id"),
+            storage=storage,
+        )
+        return None
+    except AgentModelParamsValidationError:
+        pass
+    except Exception as exc:
+        logger.warning(
+            "[AGENT_MODEL_AUDIT] tenant_id=%s agent=%s — connection catalog check "
+            "failed, using models_cache: %r",
+            document.get("tenant_id"),
+            document.get("_id"),
+            exc,
+        )
+    try:
         await validate_agent_model_params(**params, storage=storage)
-    except (AgentModelParamsValidationError, ModelConfigResolutionError) as exc:
+    except AgentModelParamsValidationError as exc:
+        effort = params["reasoning_effort"]
+        # A catalog can list its own effort levels, and once it changes, a level that
+        # was valid when saved looks like a made-up one.
+        if exc.field == "reasoning_effort" and isinstance(effort, str):
+            logger.warning(
+                "[AGENT_MODEL_AUDIT] tenant_id=%s agent=%s code=%s effort=%s — "
+                "keeping a reasoning effort the model does not support, project "
+                "runs drop it: %s",
+                document.get("tenant_id"),
+                document.get("_id"),
+                exc.code,
+                effort,
+                exc,
+            )
+            return None
+        return str(exc)
+    except ModelConfigResolutionError as exc:
         return str(exc)
     return None
 

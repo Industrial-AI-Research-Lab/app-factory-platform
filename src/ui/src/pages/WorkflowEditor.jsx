@@ -1,6 +1,12 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
-import Editor from '@monaco-editor/react'
-import ReactFlow, {
+import { useFlowLabels } from '../localization/useFlowLabels'
+import { useTranslation } from '../localization/useTranslation'
+import { useLocaleFormat } from '../localization/useLocaleFormat'
+import { useErrorMessage } from '../localization/useErrorMessage'
+import { apiRepairDetail } from '../localization/apiError'
+import { useState, useEffect, useCallback, useRef, useMemo, useReducer } from 'react'
+import { useNavigate, useSearchParams } from 'react-router-dom'
+import Editor from '../localization/LocalizedCodeEditor'
+import { ReactFlow,
   MiniMap,
   Controls,
   Background,
@@ -8,26 +14,23 @@ import ReactFlow, {
   useEdgesState,
   addEdge,
   MarkerType,
-} from 'reactflow'
-import 'reactflow/dist/style.css'
+} from '@xyflow/react'
+import '../theme/reactFlow.css'
+import { paletteCss } from '../theme/palette'
 
-import StartNode from '../components/workflow/StartNode'
-import EndNode from '../components/workflow/EndNode'
-import PhaseNode from '../components/workflow/PhaseNode'
-import ApprovalGateNode from '../components/workflow/ApprovalGateNode'
-import ExecutionNode from '../components/workflow/ExecutionNode'
-import DeployNode from '../components/workflow/DeployNode'
-import A2aNode from '../components/workflow/A2aNode'
-import ValidatorNode from '../components/workflow/ValidatorNode'
-import ToolNode from '../components/workflow/ToolNode'
-import MapNode from '../components/workflow/MapNode'
+import { NODE_PALETTE, reactFlowNodeTypes } from '../components/workflow/nodeTypes'
 import ConditionalEdge from '../components/workflow/ConditionalEdge'
 import NodeConfigPanel from '../components/workflow/NodeConfigPanel'
-import TopNavLinks from '../components/TopNavLinks'
+import WorkflowPicker from '../components/workflow/WorkflowPicker'
+import WorkflowTenantPicker from '../components/workflow/WorkflowTenantPicker'
 import ChipInput from '../components/ChipInput'
+import ConfirmDialog from '../components/ConfirmDialog'
+import { LoadingState } from '../components/ui'
+import useAuth from '../hooks/useAuth'
 
 import {
   apiToReactFlow,
+  dropEmptyMapTextFields,
   applyNodeFormPatch,
   createNewNode,
   createEmptyWorkflow,
@@ -44,13 +47,38 @@ import {
   WORKFLOW_PROMPT_TEXT_MAX_LEN,
 } from '../utils/workflow_serializer'
 import { getWorkflowValidationErrors } from '../utils/workflow_validation'
-import { apiFetch, formatApiDetail } from '../utils_api'
+import { apiFetch, createApiError, readApiError } from '../utils_api'
+import { notify, notifyClear } from '../utils_notify'
+import { workflowProjectsHref } from '../utils/projectListQuery'
+import useWorkflowProjectCounts from '../hooks/useWorkflowProjectCounts'
+import WorkflowProjectsLink from '../components/workflow/WorkflowProjectsLink'
+import {
+  parseWorkflowBuilderMode,
+  workflowBuilderSearchParams,
+} from '../utils/workflowBuilderUrl'
+import { maskBrand } from '../utils/brand'
+import { workflowAuthorshipLine } from '../utils/workflowAuthorship'
+import {
+  findDuplicateDisplayName,
+  scopeIncludesTenant,
+  scopeSpansOtherTenants,
+  scopeWithTenant,
+  tenantPickerOptions,
+  workflowScopeQuery,
+} from '../utils/workflowTenantScope'
 import {
   entityDescriptionsForForm,
   entityDescriptionsForSave,
-  entityShortDescription,
   SHORT_DESCRIPTION_MAX_LEN,
 } from '../utils/entity_descriptions'
+import {
+  readLongDescOpenPreferred,
+  readPanelWidth,
+  readPromptsOpenPreferred,
+  writeLongDescOpenPreferred,
+  writePanelWidth,
+  writePromptsOpenPreferred,
+} from '../utils/workflowBuilderLayout'
 
 import {
   Save,
@@ -60,65 +88,30 @@ import {
   Trash2,
   Copy,
   RefreshCw,
-  ChevronDown,
   GripVertical,
-  Play,
-  Square,
-  Layers,
-  ShieldCheck,
-  Zap,
-  Rocket,
-  Network,
-  ListChecks,
-  Wrench,
-  Layers3,
+  ChevronDown,
 } from 'lucide-react'
 
-// Register custom node types
-const nodeTypes = {
-  startNode: StartNode,
-  endNode: EndNode,
-  phaseNode: PhaseNode,
-  approvalGateNode: ApprovalGateNode,
-  executionNode: ExecutionNode,
-  deployNode: DeployNode,
-  a2aNode: A2aNode,
-  validatorNode: ValidatorNode,
-  toolNode: ToolNode,
-  mapNode: MapNode,
-}
+const nodeTypes = reactFlowNodeTypes()
 
-// Register custom edge types
 const edgeTypes = {
   conditionalEdge: ConditionalEdge,
 }
 
-// Palette items for drag-and-drop
-const PALETTE_ITEMS = [
-  { type: 'start', label: 'Start', color: 'green', icon: Play },
-  { type: 'phase', label: 'Phase', color: 'blue', icon: Layers },
-  { type: 'approval_gate', label: 'Approval Gate', color: 'yellow', icon: ShieldCheck },
-  { type: 'validator', label: 'Validator', color: 'teal', icon: ListChecks },
-  { type: 'tool', label: 'Tool', color: 'indigo', icon: Wrench },
-  { type: 'map', label: 'Map', color: 'pink', icon: Layers3 },
-  { type: 'execution', label: 'Execution', color: 'purple', icon: Zap },
-  { type: 'a2a_agent', label: 'A2A Agent', color: 'cyan', icon: Network },
-  { type: 'deploy', label: 'Deploy', color: 'orange', icon: Rocket },
-  { type: 'end', label: 'End', color: 'red', icon: Square },
-]
-
-const COLOR_MAP = {
-  green: 'bg-green-900/50 border-green-500 text-green-300',
-  blue: 'bg-blue-900/50 border-blue-500 text-blue-300',
-  yellow: 'bg-yellow-900/50 border-yellow-500 text-yellow-300',
-  purple: 'bg-purple-900/50 border-purple-500 text-purple-300',
-  cyan: 'bg-cyan-900/50 border-cyan-500 text-cyan-300',
-  orange: 'bg-orange-900/50 border-orange-500 text-orange-300',
-  red: 'bg-red-900/50 border-red-500 text-red-300',
-  teal: 'bg-teal-900/50 border-teal-500 text-teal-300',
-  indigo: 'bg-indigo-900/50 border-indigo-500 text-indigo-300',
-  pink: 'bg-pink-900/50 border-pink-500 text-pink-300',
+const defaultEdgeOptions = { markerEnd: { type: MarkerType.ArrowClosed } }
+const workflowNodeColors = {
+  start: 'node-start',
+  end: 'node-end',
+  phase: 'node-phase',
+  approval_gate: 'node-approval',
+  execution: 'node-execution',
+  a2a_agent: 'node-a2a',
+  deploy: 'node-deploy',
+  tool: 'node-tool',
+  map: 'node-map',
+  validator: 'node-validator',
 }
+const minimapNodeColor = node => paletteCss[workflowNodeColors[node.data?.nodeType]] || paletteCss.ash
 
 function hasField(obj, field) {
   return Object.prototype.hasOwnProperty.call(obj || {}, field) && obj[field] != null
@@ -225,9 +218,28 @@ function _registerMonacoSchema(monaco, workflowNodeSchema) {
 }
 
 export default function WorkflowEditor() {
+  const t = useTranslation()
+  const { formatDate } = useLocaleFormat()
+  const errorMessage = useErrorMessage()
+  const flowLabels = useFlowLabels()
+  const { user } = useAuth()
+  const isRoot = user?.role === 'root'
+  const ownTenantId = user?.tenant_id || ''
+  const [searchParams, setSearchParams] = useSearchParams()
+  const [tenantScope, setTenantScope] = useState(() => ({
+    all: false,
+    tenants: ownTenantId ? [ownTenantId] : [],
+  }))
+  const [tenantOptions, setTenantOptions] = useState([])
+  const [cloneTarget, setCloneTarget] = useState(null)
+
   // Workflow list + selection
   const [workflows, setWorkflows] = useState([])
   const [selectedWorkflowId, setSelectedWorkflowId] = useState(null)
+  const [selectedWorkflowTenant, setSelectedWorkflowTenant] = useState(null)
+  const navigate = useNavigate()
+  const [projectCountsKey, setProjectCountsKey] = useState(0)
+  const projectCounts = useWorkflowProjectCounts(selectedWorkflowId, projectCountsKey)
   const [workflowMeta, setWorkflowMeta] = useState({
     name: '',
     description: '',
@@ -236,7 +248,6 @@ export default function WorkflowEditor() {
     prompts: [],
   })
   const [workflowDefaultModeOverride, setWorkflowDefaultModeOverride] = useState(null)
-  const [dropdownOpen, setDropdownOpen] = useState(false)
 
   // React Flow state
   const [nodes, setNodes, onNodesChange] = useNodesState([])
@@ -252,7 +263,11 @@ export default function WorkflowEditor() {
   const [saving, setSaving] = useState(false)
   const [validating, setValidating] = useState(false)
   const [validationResult, setValidationResult] = useState(null)
-  const [dirty, setDirty] = useState(false)
+  // Never reset, unlike dirty: the tenant-pick close compares it with its value at the click to spot edits made since.
+  const [{ dirty, edits }, setDirty] = useReducer(
+    (state, edited) => ({ dirty: edited, edits: edited ? state.edits + 1 : state.edits }),
+    { dirty: false, edits: 0 },
+  )
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
 
@@ -261,21 +276,51 @@ export default function WorkflowEditor() {
   const [workflowJson, setWorkflowJson] = useState('')
   const [jsonError, setJsonError] = useState(null)
   const [configJsonError, setConfigJsonError] = useState(null)
+  const [promptsOpenPreferred, setPromptsOpenPreferred] = useState(readPromptsOpenPreferred)
+  const [longDescOpenPreferred, setLongDescOpenPreferred] = useState(readLongDescOpenPreferred)
+  const [panelWidth, setPanelWidth] = useState(readPanelWidth)
 
   const reactFlowWrapper = useRef(null)
   const reactFlowInstance = useRef(null)
   const monacoRef = useRef(null)
+  const tenantScopeRequest = useRef(0)
+  const openWorkflowNow = useRef(null)
+  openWorkflowNow.current = { id: selectedWorkflowId, name: workflowMeta.name, dirty, edits }
   const [nodeSchema, setNodeSchema] = useState(null)
 
-  const isSystemWorkflow = useMemo(() => {
-    const wf = workflows.find(w => w.id === selectedWorkflowId)
-    return wf?.tenant_id === '__system__'
-  }, [workflows, selectedWorkflowId])
+  const promptIssues = useMemo(
+    () => getWorkflowPromptIssues(workflowMeta.prompts, t),
+    [workflowMeta.prompts, t],
+  )
+  const promptsExpanded = promptsOpenPreferred || promptIssues.length > 0
+
   const clientValidationErrors = useMemo(() => {
-    const base = getWorkflowValidationErrors(nodes, workflowMeta.default_reads)
-    const withPrompts = [...base, ...getWorkflowPromptIssues(workflowMeta.prompts)]
+    const base = getWorkflowValidationErrors(nodes, workflowMeta.default_reads, undefined, t)
+    const withPrompts = [...base, ...promptIssues]
     return configJsonError ? [...withPrompts, configJsonError] : withPrompts
-  }, [nodes, workflowMeta.default_reads, workflowMeta.prompts, configJsonError])
+  }, [nodes, workflowMeta.default_reads, promptIssues, configJsonError, t])
+
+  const togglePromptsOpen = useCallback(() => {
+    setPromptsOpenPreferred(prev => {
+      if (promptIssues.length > 0) return prev
+      const next = !prev
+      writePromptsOpenPreferred(next)
+      return next
+    })
+  }, [promptIssues.length])
+
+  const toggleLongDescOpen = useCallback(() => {
+    setLongDescOpenPreferred(prev => {
+      const next = !prev
+      writeLongDescOpenPreferred(next)
+      return next
+    })
+  }, [])
+
+  const handlePanelWidthChange = useCallback((width) => {
+    setPanelWidth(width)
+    writePanelWidth(width)
+  }, [])
 
   // ─── Data Fetching ───────────────────────────────────────
 
@@ -294,17 +339,32 @@ export default function WorkflowEditor() {
     _registerMonacoSchema(monacoRef.current, nodeSchema)
   }, [nodeSchema])
 
-  const fetchWorkflows = useCallback(async () => {
+  const fetchWorkflows = useCallback(async (scope = tenantScope) => {
     try {
-      const res = await apiFetch('/configurations/workflows/')
+      const query = isRoot ? workflowScopeQuery(scope) : ''
+      const res = await apiFetch(`/configurations/workflows/${query}`)
       const data = await res.json()
+      if (!res.ok || !Array.isArray(data)) {
+        throw createApiError(res.status, data)
+      }
       setWorkflows(data)
       return data
     } catch (err) {
-      setError(err.message)
-      return []
+      setError({ error: err, fallbackKey: 'workflowUi.editor.loadFailed' })
+      // Not []: an empty list closes the open workflow when root hides its tenant; a failed load must keep it open.
+      return null
     }
-  }, [])
+  }, [isRoot, tenantScope])
+
+  const fetchTenantOptions = useCallback(async () => {
+    if (!isRoot) return
+    try {
+      const res = await apiFetch('/tenants/')
+      setTenantOptions(tenantPickerOptions(res.ok ? await res.json() : [], ownTenantId))
+    } catch {
+      setTenantOptions(tenantPickerOptions([], ownTenantId))
+    }
+  }, [isRoot, ownTenantId])
 
   const fetchAgents = useCallback(async () => {
     try {
@@ -328,6 +388,7 @@ export default function WorkflowEditor() {
 
   const handleNewWorkflow = () => {
     setSelectedWorkflowId(null)
+    setSelectedWorkflowTenant(ownTenantId || null)
     setWorkflowMeta({
       name: 'New Workflow',
       description: '',
@@ -347,12 +408,12 @@ export default function WorkflowEditor() {
     setEditorMode('visual')
     setDirty(true)
     setValidationResult(null)
-    setDropdownOpen(false)
   }
 
-  const loadWorkflow = useCallback((wf) => {
+  const loadWorkflow = useCallback((wf, { mode = 'visual' } = {}) => {
     const id = wf.id
     setSelectedWorkflowId(id)
+    setSelectedWorkflowTenant(wf.tenant_id ?? null)
     setWorkflowMeta({
       name: wf.display_name || wf.name || '',
       ...entityDescriptionsForForm(wf),
@@ -370,7 +431,16 @@ export default function WorkflowEditor() {
     setSelectedNode(null)
     setShowConfigPanel(false)
     setConfigJsonError(null)
-    setEditorMode('visual')
+    const resolvedMode = mode === 'json' ? 'json' : 'visual'
+    // JSON from the loaded document, not from React canvas state still holding the previous graph.
+    if (resolvedMode === 'json') {
+      setWorkflowJson(JSON.stringify({
+        nodes: wf.nodes || [],
+        edges: Array.isArray(wf.edges) ? wf.edges : [],
+      }, null, 2))
+      setJsonError(null)
+    }
+    setEditorMode(resolvedMode)
     setDirty(false)
     setValidationResult(null)
   }, [setNodes, setEdges])
@@ -378,25 +448,78 @@ export default function WorkflowEditor() {
   useEffect(() => {
     const init = async () => {
       setLoading(true)
-      const wfs = await fetchWorkflows()
+      let wfs = await fetchWorkflows() ?? []
       await fetchAgents()
       await fetchA2aServers()
-      // Auto-select first workflow
-      if (wfs.length > 0) {
-        const first = wfs[0]
-        loadWorkflow(first)
+      await fetchTenantOptions()
+
+      const wantedId = searchParams.get('workflow') || ''
+      const wantedMode = parseWorkflowBuilderMode(searchParams.get('mode'))
+      let target = wantedId ? wfs.find(w => w.id === wantedId) : null
+      let missingId = null
+
+      if (wantedId && !target && isRoot) {
+        try {
+          const res = await apiFetch(`/configurations/workflows/${encodeURIComponent(wantedId)}`)
+          if (res.ok) {
+            const wf = await res.json()
+            const nextScope = scopeWithTenant(tenantScope, wf.tenant_id)
+            setTenantScope(nextScope)
+            wfs = await fetchWorkflows(nextScope) ?? []
+            target = wfs.find(w => w.id === wantedId) || wf
+          } else {
+            missingId = wantedId
+          }
+        } catch {
+          missingId = wantedId
+        }
+      } else if (wantedId && !target) {
+        missingId = wantedId
+      }
+
+      if (missingId) setError({ key: 'workflowUi.editor.notFound', params: { id: missingId } })
+
+      if (target) {
+        loadWorkflow(target, { mode: wantedMode })
+      } else if (wfs.length > 0) {
+        loadWorkflow(wfs[0], { mode: missingId ? 'visual' : wantedMode })
       } else {
         handleNewWorkflow()
       }
       setLoading(false)
     }
     init()
+    // Mount-only: URL is applied once; later address updates are write-only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useEffect(() => {
+    if (loading) return
+    const next = workflowBuilderSearchParams({
+      workflowId: selectedWorkflowId,
+      mode: editorMode,
+    })
+    if (searchParams.toString() === next.toString()) return
+    setSearchParams(next, { replace: true })
+  }, [loading, selectedWorkflowId, editorMode, searchParams, setSearchParams])
+
   // ─── Workflow Actions ────────────────────────────────────
 
-  const handleSelectWorkflow = (wf) => {
-    loadWorkflow(wf)
-    setDropdownOpen(false)
+  const confirmClosingUnsaved = name => window.confirm(t('workflowUi.editor.confirmUnsaved', { name: maskBrand(name) || t('workflowUi.editor.untitled') }))
+
+  const handleTenantScopeChange = async (nextScope) => {
+    const closesOpenWorkflow = Boolean(selectedWorkflowId) && !scopeIncludesTenant(nextScope, selectedWorkflowTenant, ownTenantId)
+    if (closesOpenWorkflow && dirty && !confirmClosingUnsaved(workflowMeta.name)) return
+    const request = ++tenantScopeRequest.current
+    setTenantScope(nextScope)
+    // selectedWorkflowId and edits keep their values from the click while the list loads,
+    // and meanwhile root may pick tenants again, open another workflow or edit this one.
+    const wfs = await fetchWorkflows(nextScope)
+    const now = openWorkflowNow.current
+    if (!wfs || !closesOpenWorkflow || request !== tenantScopeRequest.current || now.id !== selectedWorkflowId) return
+    if (now.dirty && now.edits !== edits && !confirmClosingUnsaved(now.name)) return
+    if (wfs.length > 0) loadWorkflow(wfs[0])
+    else handleNewWorkflow()
   }
 
   const buildWorkflowBody = useCallback((overrides = {}) => {
@@ -422,31 +545,37 @@ export default function WorkflowEditor() {
   const parseJsonRaw = () => {
     try {
       const parsed = JSON.parse(workflowJson)
-      if (!parsed || typeof parsed !== 'object') throw new Error('Must be a JSON object with nodes and edges')
-      if (!Array.isArray(parsed.nodes)) throw new Error('nodes must be a JSON array')
-      if (!Array.isArray(parsed.edges)) throw new Error('edges must be a JSON array')
-      return { nodes: parsed.nodes, edges: parsed.edges }
+      if (!parsed || typeof parsed !== 'object') throw new Error('workflowUi.editor.jsonObject')
+      if (!Array.isArray(parsed.nodes)) throw new Error('workflowUi.editor.jsonNodes')
+      if (!Array.isArray(parsed.edges)) throw new Error('workflowUi.editor.jsonEdges')
+      return { nodes: dropEmptyMapTextFields(parsed.nodes), edges: parsed.edges }
     } catch (e) {
-      setJsonError(e.message)
-      setError('JSON is invalid: ' + e.message)
+      setJsonError(e instanceof SyntaxError ? 'workflowUi.editor.invalidJson' : e.message)
+      setError({ key: 'workflowUi.editor.invalidJson' })
       return null
     }
   }
 
+  const reportWriteFailure = (error, fallbackKey) => {
+    const reason = apiRepairDetail(error, 409, 422)
+    setError({ error, fallbackKey, reason })
+    notify({ title: errorMessage(error, fallbackKey), message: reason, variant: 'error' })
+  }
+
   const handleSave = async () => {
     if (clientValidationErrors.length > 0) {
-      setError(clientValidationErrors.join('; '))
+      setError({ clientValidation: true })
       return
     }
 
     const newDisplayName = workflowMeta.name.trim()
-    const duplicate = workflows.find(wf => {
-      const wfId = wf._id || wf.id
-      if (wfId === selectedWorkflowId) return false
-      return (wf.display_name || wf.name) === newDisplayName
+    const duplicate = findDuplicateDisplayName(workflows, {
+      name: newDisplayName,
+      tenantId: selectedWorkflowTenant,
+      excludeId: selectedWorkflowId,
     })
     if (duplicate) {
-      setError(`A workflow named "${newDisplayName}" already exists`)
+      setError({ key: 'workflowUi.editor.duplicate', params: { name: newDisplayName } })
       return
     }
 
@@ -513,20 +642,21 @@ export default function WorkflowEditor() {
       }
 
       if (!res.ok) {
-        const errData = await res.json().catch(() => ({}))
-        const detail = errData.detail
-        throw new Error(
-          detail != null ? formatApiDetail(detail) : `Save failed (${res.status})`
-        )
+        throw await readApiError(res)
       }
 
       const saved = await res.json()
       const newId = saved.id || selectedWorkflowId
+      const savedName = saved.display_name || saved.name || workflowMeta.name
+      const nextScope = selectedWorkflowId ? tenantScope : scopeWithTenant(tenantScope, saved.tenant_id || ownTenantId)
       setSelectedWorkflowId(newId)
+      setSelectedWorkflowTenant(saved.tenant_id ?? null)
       setDirty(false)
-      await fetchWorkflows()
+      setTenantScope(nextScope)
+      await fetchWorkflows(nextScope)
+      notify({ title: t('workflowUi.editor.saved', { name: maskBrand(savedName) }), variant: 'success' })
     } catch (err) {
-      setError(err.message)
+      reportWriteFailure(err, 'workflowUi.editor.saveFailed')
     } finally {
       setSaving(false)
     }
@@ -534,7 +664,7 @@ export default function WorkflowEditor() {
 
   const handleValidate = async () => {
     if (clientValidationErrors.length > 0) {
-      setValidationResult({ valid: false, errors: clientValidationErrors, warnings: [] })
+      setValidationResult({ valid: false, clientValidation: true })
       return
     }
 
@@ -563,10 +693,11 @@ export default function WorkflowEditor() {
         }),
       })
 
+      if (!res.ok) throw await readApiError(res)
       const data = await res.json()
       setValidationResult(data)
     } catch (err) {
-      setValidationResult({ valid: false, errors: [err.message] })
+      setError({ error: err, fallbackKey: 'workflowUi.editor.validationFailed' })
     } finally {
       setValidating(false)
     }
@@ -581,24 +712,33 @@ export default function WorkflowEditor() {
   const applyJson = () => {
     try {
       const parsed = JSON.parse(workflowJson)
-      if (!parsed || typeof parsed !== 'object') throw new Error('Must be a JSON object with nodes and edges')
-      if (!Array.isArray(parsed.nodes)) throw new Error('nodes must be a JSON array')
-      if (!Array.isArray(parsed.edges)) throw new Error('edges must be a JSON array')
-      const { nodes: rfNodes, edges: rfEdges } = apiToReactFlow({ nodes: parsed.nodes, edges: parsed.edges })
+      if (!parsed || typeof parsed !== 'object') throw new Error('workflowUi.editor.jsonObject')
+      if (!Array.isArray(parsed.nodes)) throw new Error('workflowUi.editor.jsonNodes')
+      if (!Array.isArray(parsed.edges)) throw new Error('workflowUi.editor.jsonEdges')
+      const wireNodes = dropEmptyMapTextFields(parsed.nodes)
+      const { nodes: rfNodes, edges: rfEdges } = apiToReactFlow({ nodes: wireNodes, edges: parsed.edges })
       setNodes(rfNodes)
       setEdges(rfEdges)
-      setWireDocNodes(parsed.nodes)
+      setWireDocNodes(wireNodes)
       setDirty(true)
       setJsonError(null)
       setEditorMode('visual')
     } catch (e) {
-      setJsonError(e.message)
+      setJsonError(e instanceof SyntaxError ? 'workflowUi.editor.invalidJson' : e.message)
     }
   }
 
   const handleClone = async () => {
     if (!selectedWorkflowId) return
+    if (isRoot && scopeSpansOtherTenants(tenantScope, ownTenantId)) {
+      const sourceListed = tenantOptions.some(o => o.id === selectedWorkflowTenant)
+      setCloneTarget(sourceListed ? selectedWorkflowTenant : ownTenantId)
+      return
+    }
+    await cloneInto(null)
+  }
 
+  const cloneInto = async (targetTenantId) => {
     const cloneName = `${workflowMeta.name} (Copy)`
     let slug = cloneName
       .toLowerCase()
@@ -626,6 +766,7 @@ export default function WorkflowEditor() {
       body = buildWorkflowBody({ name: cloneName })
     }
     body.id = slug ? `${slug}_${suffix}` : `workflow_${suffix}`
+    if (targetTenantId) body.tenant_id = targetTenantId
 
     setSaving(true)
     setError(null)
@@ -636,16 +777,18 @@ export default function WorkflowEditor() {
         body: JSON.stringify(body),
       })
       if (!res.ok) {
-        const errData = await res.json().catch(() => ({}))
-        const detail = errData.detail
-        throw new Error(detail != null ? formatApiDetail(detail) : `Clone failed (${res.status})`)
+        throw await readApiError(res)
       }
       const saved = await res.json()
-      const wfs = await fetchWorkflows()
+      const copiedName = saved.display_name || saved.name || cloneName
+      const nextScope = scopeWithTenant(tenantScope, saved.tenant_id || ownTenantId)
+      setTenantScope(nextScope)
+      const wfs = await fetchWorkflows(nextScope) ?? []
       const cloned = wfs.find(w => w.id === saved.id)
       if (cloned) loadWorkflow(cloned)
+      notify({ title: t('workflowUi.editor.copied', { name: maskBrand(copiedName) }), variant: 'success' })
     } catch (err) {
-      setError(err.message)
+      reportWriteFailure(err, 'workflowUi.editor.cloneFailed')
     } finally {
       setSaving(false)
     }
@@ -653,18 +796,41 @@ export default function WorkflowEditor() {
 
 
   const handleDelete = async () => {
-    if (!selectedWorkflowId || isSystemWorkflow) return
-    if (!window.confirm('Delete this workflow?')) return
+    if (!selectedWorkflowId) return
+    if (!window.confirm(t('workflowUi.editor.deleteConfirm'))) return
     try {
-      await apiFetch(`/configurations/workflows/${selectedWorkflowId}`, { method: 'DELETE' })
-      const wfs = await fetchWorkflows()
+      const res = await apiFetch(`/configurations/workflows/${selectedWorkflowId}`, { method: 'DELETE' })
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}))
+        const detail = errData.detail
+        if (detail?.code === 'workflow_in_use') {
+          const projectsHref = workflowProjectsHref(selectedWorkflowId, 'unfinished')
+          setProjectCountsKey((key) => key + 1)
+          notify({
+            title: t('workflowUi.editor.inUse'),
+            message: t('workflowUi.editor.closeProjects'),
+            variant: 'error',
+            ttl: 12000,
+            action: { label: t('workflowUi.editor.showProjects'), onClick: () => { notifyClear(); navigate(projectsHref) } },
+          })
+          return
+        }
+        const message = errorMessage(createApiError(res.status, errData), 'workflowUi.editor.deleteFailed')
+        notify({ title: t('workflowUi.editor.deleteFailed'), message, variant: 'error' })
+        return
+      }
+      const wfs = await fetchWorkflows() ?? []
       if (wfs.length > 0) {
         loadWorkflow(wfs[0])
       } else {
         handleNewWorkflow()
       }
     } catch (err) {
-      setError(err.message)
+      notify({
+        title: t('workflowUi.editor.deleteFailed'),
+        message: errorMessage(err, 'workflowUi.editor.deleteFailed'),
+        variant: 'error',
+      })
     }
   }
 
@@ -818,11 +984,7 @@ export default function WorkflowEditor() {
   }
 
   if (loading) {
-    return (
-      <div className="min-h-screen bg-slate-900 flex items-center justify-center">
-        <RefreshCw className="w-6 h-6 text-blue-400 animate-spin" />
-      </div>
-    )
+    return <LoadingState className="min-h-screen bg-canvas" />
   }
 
   const defaultReadsValues = normalizeContractKeyList(workflowMeta.default_reads)
@@ -837,92 +999,81 @@ export default function WorkflowEditor() {
     ? withoutKeys(READ_KEY_SUGGESTIONS, SYSTEM_BASE_READ_KEYS)
     : READ_KEY_SUGGESTIONS
   const effectiveDefaultReadsText = defaultReadsMode === 'legacy'
-    ? 'legacy full context dump'
+    ? t('workflowUi.editor.legacyDump')
     : defaultReadsMode === 'full'
-      ? 'all available workflow context'
+      ? t('workflowUi.editor.availableContext')
       : defaultReadsValues.length > 0
-        ? defaultReadsValues.join(', ')
-        : 'no default context'
+        ? maskBrand(defaultReadsValues.join(', '))
+        : t('workflowUi.editor.noDefaultContext')
+  const selectedListedWorkflow = workflows.find(w => w.id === selectedWorkflowId)
+  const authorshipLine = selectedWorkflowId
+    ? maskBrand(workflowAuthorshipLine(selectedListedWorkflow, { t, formatDate }))
+    : null
+  const bannerError = !error ? null : error.clientValidation
+    ? maskBrand(clientValidationErrors.join('; '))
+    : error.key ? maskBrand(t(error.key, error.params)) : errorMessage(error.error, error.fallbackKey)
+  const validationErrors = validationResult?.clientValidation ? clientValidationErrors : (validationResult?.errors || [])
 
   return (
-    <div className="h-screen bg-slate-900 flex flex-col">
+    <div className="h-full bg-canvas flex flex-col overflow-y-auto">
       {/* ── Toolbar ──────────────────────────────────────── */}
-      <div className="flex items-center gap-3 px-4 py-2 bg-slate-800 border-b border-slate-700 shrink-0">
-        {/* Workflow selector */}
-        <div className="relative">
-          <button
-            onClick={() => setDropdownOpen(!dropdownOpen)}
-            className="flex items-center gap-2 px-3 py-1.5 bg-slate-700 border border-slate-600 rounded text-sm text-slate-200 hover:border-slate-500 min-w-[200px]"
-          >
-            <span className="truncate">{workflowMeta.name || 'Untitled'}</span>
-            {dirty && <span className="text-yellow-400 text-xs">*</span>}
-            <ChevronDown className="w-4 h-4 ml-auto shrink-0" />
-          </button>
-          {dropdownOpen && (
-            <div className="absolute z-50 mt-1 w-64 bg-slate-700 border border-slate-600 rounded-lg shadow-xl max-h-64 overflow-y-auto">
-              {workflows.map(wf => (
-                <button
-                  key={wf.id}
-                  onClick={() => handleSelectWorkflow(wf)}
-                  className={`w-full text-left px-3 py-2 text-sm hover:bg-slate-600 ${
-                    wf.id === selectedWorkflowId ? 'bg-blue-900/40 text-blue-200' : 'text-slate-200'
-                  }`}
-                >
-                  <div className="font-medium truncate">{wf.display_name || wf.name}</div>
-                  {wf.display_name && wf.display_name !== wf.name && (
-                    <div className="text-[10px] text-slate-400 truncate">{wf.name}</div>
-                  )}
-                  {entityShortDescription(wf) && (
-                    <div className="text-[11px] text-slate-500 truncate">{entityShortDescription(wf)}</div>
-                  )}
-                  {wf.tenant_id === '__system__' && (
-                    <span className="text-[10px] text-yellow-400">system</span>
-                  )}
-                </button>
-              ))}
-              <button
-                onClick={handleNewWorkflow}
-                className="w-full text-left px-3 py-2 text-sm text-green-400 hover:bg-slate-600 border-t border-slate-600"
-              >
-                <Plus className="w-3 h-3 inline mr-1" /> New Workflow
-              </button>
-            </div>
-          )}
-        </div>
+      <div className="flex flex-wrap items-center gap-3 px-4 py-2 bg-paper border-b border-hairline shrink-0">
+        {isRoot && (
+          <WorkflowTenantPicker
+            options={tenantOptions}
+            scope={tenantScope}
+            ownTenantId={ownTenantId}
+            onChange={handleTenantScopeChange}
+          />
+        )}
+
+        <WorkflowPicker
+          workflows={workflows}
+          currentWorkflowId={selectedWorkflowId}
+          currentName={workflowMeta.name}
+          currentTenantId={selectedWorkflowTenant}
+          dirty={dirty}
+          showTenants={isRoot}
+          onSelect={loadWorkflow}
+          onNew={handleNewWorkflow}
+        />
 
         {/* Workflow name input */}
         <input
           type="text"
           value={workflowMeta.name}
           onChange={(e) => { setWorkflowMeta(m => ({ ...m, name: e.target.value })); setDirty(true) }}
-          disabled={isSystemWorkflow}
-          className="px-2 py-1.5 bg-slate-700 border border-slate-600 rounded text-sm text-slate-200 w-48 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-50"
-          placeholder="Workflow name"
+          className="px-2 py-1.5 bg-paper border border-control-line rounded text-sm text-ink w-48 disabled:bg-mist-soft disabled:text-ash"
+          aria-label={t('workflowUi.editor.workflowName')}
+          placeholder={t('workflowUi.editor.workflowName')}
         />
 
-        <input
-          type="text"
-          maxLength={SHORT_DESCRIPTION_MAX_LEN}
-          value={workflowMeta.short_description ?? ''}
-          onChange={(e) => { setWorkflowMeta(m => ({ ...m, short_description: e.target.value })); setDirty(true) }}
-          disabled={isSystemWorkflow}
-          className="px-2 py-1.5 bg-slate-700 border border-slate-600 rounded text-sm text-slate-200 w-56 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-50"
-          placeholder="Short description"
-        />
-
-        {/* Visual / JSON toggle */}
-        <div className="flex rounded overflow-hidden border border-slate-600">
+        <div
+          className="inline-flex rounded border border-hairline overflow-hidden"
+          role="group"
+          aria-label={t('workflowUi.editor.editorMode')}
+        >
           <button
             type="button"
+            aria-pressed={editorMode === 'visual'}
             onClick={() => editorMode === 'json' ? applyJson() : undefined}
-            className={`px-3 py-1.5 text-xs ${editorMode === 'visual' ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-300 hover:bg-slate-600'}`}
+            className={`px-3 py-1.5 text-sm font-medium ${
+              editorMode === 'visual'
+                ? 'bg-mist text-ink'
+                : 'bg-paper text-graphite hover:bg-mist-soft'
+            }`}
           >
-            Visual
+            {t('workflowUi.editor.visual')}
           </button>
           <button
             type="button"
+            aria-pressed={editorMode === 'json'}
             onClick={() => editorMode === 'visual' ? switchToJson() : undefined}
-            className={`px-3 py-1.5 text-xs ${editorMode === 'json' ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-300 hover:bg-slate-600'}`}
+            className={`px-3 py-1.5 text-sm font-medium border-l border-hairline ${
+              editorMode === 'json'
+                ? 'bg-mist text-ink'
+                : 'bg-paper text-graphite hover:bg-mist-soft'
+            }`}
           >
             JSON
           </button>
@@ -934,173 +1085,222 @@ export default function WorkflowEditor() {
         <button
           onClick={handleValidate}
           disabled={validating}
-          className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-700 border border-slate-600 rounded text-sm text-slate-200 hover:bg-slate-600 disabled:opacity-50"
+          className="flex items-center gap-1.5 px-3 py-1.5 bg-paper border border-hairline rounded text-sm text-ink hover:bg-mist-soft disabled:opacity-50"
         >
           {validating ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle className="w-3.5 h-3.5" />}
-          Validate
+          {t('workflowUi.editor.validate')}
         </button>
 
         <button
           onClick={handleSave}
-          disabled={saving || isSystemWorkflow || clientValidationErrors.length > 0}
-          className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 rounded text-sm text-white disabled:opacity-50"
+          disabled={saving || clientValidationErrors.length > 0}
+          className="flex items-center gap-1.5 px-3 py-1.5 bg-action hover:bg-action-hover rounded text-sm text-action-fg disabled:opacity-50"
         >
           {saving ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-          Save
+          {t('workflowUi.editor.save')}
         </button>
 
         {selectedWorkflowId && (
           <button
             onClick={handleClone}
             disabled={saving}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-700 border border-slate-600 rounded text-sm text-slate-200 hover:bg-slate-600 disabled:opacity-50"
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-paper border border-hairline rounded text-sm text-ink hover:bg-mist-soft disabled:opacity-50"
           >
-            <Copy className="w-3.5 h-3.5" /> Clone
+            <Copy className="w-3.5 h-3.5" /> {t('workflowUi.editor.clone')}
           </button>
         )}
 
-        {!isSystemWorkflow && selectedWorkflowId && (
+        {selectedWorkflowId && (
           <button
             onClick={handleDelete}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-red-900/50 border border-red-700 rounded text-sm text-red-300 hover:bg-red-900"
+            aria-label={t('workflowUi.editor.delete')}
+            title={t('workflowUi.editor.delete')}
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-danger-soft border border-danger-line rounded text-sm text-danger hover:bg-danger-soft"
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>
         )}
 
-        <div className="border-l border-slate-600 h-6 mx-1" />
-        <TopNavLinks />
       </div>
 
-      <div className="flex items-start gap-3 px-4 py-2 bg-slate-800/80 border-b border-slate-700 shrink-0">
+      <div className="flex items-start gap-3 px-4 py-2 bg-paper border-b border-hairline shrink-0">
         <div className="flex-1 min-w-0">
-          <div className="text-xs font-medium text-slate-300 mb-1">Long description</div>
+          <div className="text-xs font-medium text-graphite mb-1">{t('workflowUi.editor.shortDescription')}</div>
           <textarea
-            value={workflowMeta.long_description ?? ''}
-            onChange={(e) => { setWorkflowMeta(m => ({ ...m, long_description: e.target.value })); setDirty(true) }}
-            disabled={isSystemWorkflow}
-            placeholder="Optional workflow details"
+            maxLength={SHORT_DESCRIPTION_MAX_LEN}
+            value={workflowMeta.short_description ?? ''}
+            onChange={(e) => { setWorkflowMeta(m => ({ ...m, short_description: e.target.value })); setDirty(true) }}
+            placeholder={t('workflowUi.editor.shortDescription')}
             rows={2}
-            className="w-full max-w-3xl px-2 py-1.5 bg-slate-700 border border-slate-600 rounded text-sm text-slate-200 disabled:opacity-50 resize-y"
+            className="w-full max-w-3xl px-2 py-1.5 bg-paper border border-control-line rounded text-sm text-ink disabled:bg-mist-soft disabled:text-ash resize-y"
           />
         </div>
       </div>
 
-      <div className="flex items-start gap-3 px-4 py-2 bg-slate-800/80 border-b border-slate-700 shrink-0">
-        <div className="w-36 pt-1">
-          <div className="text-xs font-medium text-slate-300">Example prompts</div>
-          <div className="text-[11px] text-slate-500">Offered on the launch screen</div>
-        </div>
-        <div className="flex flex-col gap-2 min-w-[340px] max-w-3xl flex-1">
-          {(workflowMeta.prompts || []).map((p, i) => (
-            <div key={i} className="flex items-start gap-2">
-              <input
-                type="text"
-                value={p.name ?? ''}
-                onChange={(e) => { const v = e.target.value; setWorkflowMeta(m => ({ ...m, prompts: (m.prompts || []).map((row, idx) => idx === i ? { ...row, name: v } : row) })); setDirty(true) }}
-                disabled={isSystemWorkflow}
-                maxLength={WORKFLOW_PROMPT_NAME_MAX_LEN}
-                placeholder="Name"
-                className="w-40 px-2 py-1.5 bg-slate-700 border border-slate-600 rounded text-sm text-slate-200 disabled:opacity-50"
-              />
-              <textarea
-                value={p.text ?? ''}
-                onChange={(e) => { const v = e.target.value; setWorkflowMeta(m => ({ ...m, prompts: (m.prompts || []).map((row, idx) => idx === i ? { ...row, text: v } : row) })); setDirty(true) }}
-                disabled={isSystemWorkflow}
-                maxLength={WORKFLOW_PROMPT_TEXT_MAX_LEN}
-                placeholder="Prompt text — pre-fills the request field on launch"
-                rows={2}
-                className="flex-1 px-2 py-1.5 bg-slate-700 border border-slate-600 rounded text-sm text-slate-200 disabled:opacity-50 resize-y"
-              />
-              <button
-                type="button"
-                onClick={() => { setWorkflowMeta(m => ({ ...m, prompts: (m.prompts || []).filter((_, idx) => idx !== i) })); setDirty(true) }}
-                disabled={isSystemWorkflow}
-                title="Remove prompt"
-                className="p-1.5 text-slate-400 hover:text-red-300 disabled:opacity-50"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ))}
-          {!isSystemWorkflow && (
-            <button
-              type="button"
-              onClick={() => { setWorkflowMeta(m => ({ ...m, prompts: [...(m.prompts || []), { name: '', text: '' }] })); setDirty(true) }}
-              className="self-start flex items-center gap-1.5 px-2 py-1 text-xs text-green-400 hover:text-green-300"
-            >
-              <Plus className="w-3 h-3" /> Add prompt
-            </button>
+      <div className="bg-paper border-b border-hairline shrink-0">
+        <div className="flex items-center gap-2 px-4 py-2">
+          <button
+            type="button"
+            onClick={toggleLongDescOpen}
+            aria-expanded={longDescOpenPreferred}
+            className="min-w-0 flex-1 flex items-center gap-2 text-left hover:bg-mist-soft focus:outline-none focus-visible:ring-1 focus-visible:ring-ink focus-visible:ring-inset rounded-sm -mx-1 px-1 py-0.5"
+          >
+            <ChevronDown
+              className={`w-3.5 h-3.5 text-ash shrink-0 transition-transform ${longDescOpenPreferred ? '' : '-rotate-90'}`}
+              aria-hidden
+            />
+            <span className="text-sm font-medium text-graphite">{t('workflowUi.editor.longDescription')}</span>
+            {authorshipLine && !longDescOpenPreferred && (
+              <span className="text-xs text-ash truncate min-w-0" title={authorshipLine}>{authorshipLine}</span>
+            )}
+          </button>
+          {!longDescOpenPreferred && (
+            <span className="text-xs text-ash shrink-0">
+              <WorkflowProjectsLink workflowId={selectedWorkflowId} counts={projectCounts} />
+            </span>
           )}
         </div>
+        {longDescOpenPreferred && (
+          <div className="px-4 pb-2">
+            <textarea
+              value={workflowMeta.long_description ?? ''}
+              onChange={(e) => { setWorkflowMeta(m => ({ ...m, long_description: e.target.value })); setDirty(true) }}
+              placeholder={t('workflowUi.editor.optionalDetails')}
+              rows={2}
+              className="w-full max-w-3xl px-2 py-1.5 bg-paper border border-control-line rounded text-sm text-ink disabled:bg-mist-soft disabled:text-ash resize-y"
+            />
+            {authorshipLine && (
+              <div className="mt-1.5 text-xs text-ash" title={authorshipLine}>
+                {authorshipLine}
+                <WorkflowProjectsLink workflowId={selectedWorkflowId} counts={projectCounts} />
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
-      <div className="flex items-start gap-3 px-4 py-2 bg-slate-800/80 border-b border-slate-700 shrink-0">
+      <div className="bg-paper border-b border-hairline shrink-0">
+        <button
+          type="button"
+          onClick={togglePromptsOpen}
+          aria-expanded={promptsExpanded}
+          className="w-full flex items-center gap-2 px-4 py-2 text-left hover:bg-mist-soft focus:outline-none focus-visible:ring-1 focus-visible:ring-ink focus-visible:ring-inset"
+        >
+          <ChevronDown
+            className={`w-3.5 h-3.5 text-ash shrink-0 transition-transform ${promptsExpanded ? '' : '-rotate-90'}`}
+            aria-hidden
+          />
+          <span className="text-sm font-medium text-graphite">
+            {t('workflowUi.editor.promptsCount', { count: (workflowMeta.prompts || []).length })}
+          </span>
+          <span className="text-xs text-ash">{t('workflowUi.editor.promptsHelp')}</span>
+        </button>
+        {promptsExpanded && (
+          <div className="flex items-start gap-3 px-4 pb-2">
+            <div className="w-36 shrink-0" aria-hidden />
+            <div className="flex flex-col gap-2 min-w-[340px] max-w-3xl flex-1">
+              {(workflowMeta.prompts || []).map((p, i) => (
+                <div key={i} className="flex items-start gap-2">
+                  <input
+                    type="text"
+                    value={p.name ?? ''}
+                    onChange={(e) => { const v = e.target.value; setWorkflowMeta(m => ({ ...m, prompts: (m.prompts || []).map((row, idx) => idx === i ? { ...row, name: v } : row) })); setDirty(true) }}
+                    maxLength={WORKFLOW_PROMPT_NAME_MAX_LEN}
+                    placeholder={t('workflowUi.editor.name')}
+                    className="w-40 px-2 py-1.5 bg-paper border border-control-line rounded text-sm text-ink disabled:bg-mist-soft disabled:text-ash"
+                  />
+                  <textarea
+                    value={p.text ?? ''}
+                    onChange={(e) => { const v = e.target.value; setWorkflowMeta(m => ({ ...m, prompts: (m.prompts || []).map((row, idx) => idx === i ? { ...row, text: v } : row) })); setDirty(true) }}
+                    maxLength={WORKFLOW_PROMPT_TEXT_MAX_LEN}
+                    placeholder={t('workflowUi.editor.promptPlaceholder')}
+                    rows={2}
+                    className="flex-1 px-2 py-1.5 bg-paper border border-control-line rounded text-sm text-ink disabled:bg-mist-soft disabled:text-ash resize-y"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => { setWorkflowMeta(m => ({ ...m, prompts: (m.prompts || []).filter((_, idx) => idx !== i) })); setDirty(true) }}
+                    aria-label={t('workflowUi.editor.removePrompt')}
+                    title={t('workflowUi.editor.removePrompt')}
+                    className="p-1.5 text-ash hover:text-danger/80 disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+              <button
+                type="button"
+                onClick={() => { setWorkflowMeta(m => ({ ...m, prompts: [...(m.prompts || []), { name: '', text: '' }] })); setDirty(true) }}
+                className="self-start flex items-center gap-1.5 px-2 py-1 text-xs text-success hover:underline"
+              >
+                <Plus className="w-3 h-3" /> {t('workflowUi.editor.addPrompt')}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="flex items-start gap-3 px-4 py-2 bg-paper border-b border-hairline shrink-0">
         <div className="w-36 pt-1">
-          <div className="text-xs font-medium text-slate-300">Workflow Default Reads</div>
-          <div className="text-[11px] text-slate-500">Inherited by phase nodes</div>
+          <div className="text-xs font-medium text-graphite">{t('workflowUi.editor.defaultReads')}</div>
+          <div className="text-xs text-ash">{t('workflowUi.editor.readsInherited')}</div>
         </div>
         <div className="flex flex-col gap-1.5 min-w-[340px] max-w-[560px] flex-1">
           <div className="flex flex-wrap gap-1.5">
             <button
               type="button"
               onClick={() => updateWorkflowDefaultMode('legacy')}
-              disabled={isSystemWorkflow}
-              className={`px-2 py-1 rounded border text-[11px] disabled:opacity-50 ${
+              className={`px-2 py-1 rounded border text-xs disabled:opacity-50 ${
                 defaultReadsMode === 'legacy'
-                  ? 'bg-blue-600/30 border-blue-500 text-blue-200'
-                  : 'bg-slate-700/60 border-slate-600 text-slate-400 hover:text-slate-200'
+                  ? 'bg-mist border-ink text-ink'
+                  : 'bg-mist-soft border-hairline text-ash hover:text-ink'
               }`}
             >
-              Legacy full context
+              {t('workflowUi.editor.legacyReads')}
             </button>
             <button
               type="button"
               onClick={() => updateWorkflowDefaultMode('system_base')}
-              disabled={isSystemWorkflow}
-              className={`px-2 py-1 rounded border text-[11px] disabled:opacity-50 ${
+              className={`px-2 py-1 rounded border text-xs disabled:opacity-50 ${
                 defaultReadsMode === 'system_base'
-                  ? 'bg-blue-600/30 border-blue-500 text-blue-200'
-                  : 'bg-slate-700/60 border-slate-600 text-slate-400 hover:text-slate-200'
+                  ? 'bg-mist border-ink text-ink'
+                  : 'bg-mist-soft border-hairline text-ash hover:text-ink'
               }`}
             >
-              System base + extra
+              {t('workflowUi.editor.systemReads')}
             </button>
             <button
               type="button"
               onClick={() => updateWorkflowDefaultMode('custom')}
-              disabled={isSystemWorkflow}
-              className={`px-2 py-1 rounded border text-[11px] disabled:opacity-50 ${
+              className={`px-2 py-1 rounded border text-xs disabled:opacity-50 ${
                 defaultReadsMode === 'custom'
-                  ? 'bg-blue-600/30 border-blue-500 text-blue-200'
-                  : 'bg-slate-700/60 border-slate-600 text-slate-400 hover:text-slate-200'
+                  ? 'bg-mist border-ink text-ink'
+                  : 'bg-mist-soft border-hairline text-ash hover:text-ink'
               }`}
             >
-              Custom defaults
+              {t('workflowUi.editor.customReads')}
             </button>
             <button
               type="button"
               onClick={() => updateWorkflowDefaultMode('none')}
-              disabled={isSystemWorkflow}
-              className={`px-2 py-1 rounded border text-[11px] disabled:opacity-50 ${
+              className={`px-2 py-1 rounded border text-xs disabled:opacity-50 ${
                 defaultReadsMode === 'none'
-                  ? 'bg-blue-600/30 border-blue-500 text-blue-200'
-                  : 'bg-slate-700/60 border-slate-600 text-slate-400 hover:text-slate-200'
+                  ? 'bg-mist border-ink text-ink'
+                  : 'bg-mist-soft border-hairline text-ash hover:text-ink'
               }`}
             >
-              No context
+              {t('workflowUi.editor.noContext')}
             </button>
             <button
               type="button"
               onClick={() => updateWorkflowDefaultMode('full')}
-              disabled={isSystemWorkflow}
-              className={`px-2 py-1 rounded border text-[11px] disabled:opacity-50 ${
+              className={`px-2 py-1 rounded border text-xs disabled:opacity-50 ${
                 defaultReadsMode === 'full'
-                  ? 'bg-blue-600/30 border-blue-500 text-blue-200'
-                  : 'bg-slate-700/60 border-slate-600 text-slate-400 hover:text-slate-200'
+                  ? 'bg-mist border-ink text-ink'
+                  : 'bg-mist-soft border-hairline text-ash hover:text-ink'
               }`}
             >
-              Full context
+              {t('workflowUi.editor.fullContext')}
             </button>
           </div>
           {defaultReadsMode === 'system_base' && (
@@ -1108,9 +1308,9 @@ export default function WorkflowEditor() {
               {SYSTEM_BASE_READ_KEYS.map(key => (
                 <span
                   key={key}
-                  className="px-1.5 py-0.5 text-[10px] bg-slate-700/80 border border-slate-600 rounded text-slate-300"
+                  className="px-1.5 py-0.5 text-xs bg-mist border border-hairline rounded text-graphite"
                 >
-                  locked: {key}
+                  {t('workflowUi.editor.lockedKey', { key })}
                 </span>
               ))}
             </div>
@@ -1120,13 +1320,12 @@ export default function WorkflowEditor() {
               values={defaultReadsExtraValues}
               onChange={updateWorkflowDefaultKeys}
               suggestions={defaultReadSuggestions}
-              placeholder="Add workflow read keys"
-              disabled={isSystemWorkflow}
+              placeholder={t('workflowUi.editor.addReadKeys')}
             />
           )}
-          <div className="inline-flex w-fit max-w-full items-center gap-1.5 rounded-md border border-blue-500/30 bg-blue-950/30 px-2 py-1 text-[11px]">
-            <span className="font-medium uppercase tracking-wide text-blue-300">Effective defaults</span>
-            <span className="truncate text-slate-200">{effectiveDefaultReadsText}</span>
+          <div className="inline-flex w-fit max-w-full items-center gap-1.5 rounded-md border border-info-line bg-info-soft px-2 py-1 text-xs">
+            <span className="font-medium uppercase tracking-wide text-info">{t('workflowUi.editor.effectiveDefaults')}</span>
+            <span className="truncate text-ink">{effectiveDefaultReadsText}</span>
           </div>
         </div>
       </div>
@@ -1134,45 +1333,77 @@ export default function WorkflowEditor() {
       {/* Validation / Error bar */}
       {(error || validationResult || clientValidationErrors.length > 0) && (
         <div className={`px-4 py-2 text-sm shrink-0 ${
-          error ? 'bg-red-900/40 text-red-300' :
-          validationResult?.valid ? 'bg-green-900/40 text-green-300' :
-          'bg-red-900/40 text-red-300'
+          error ? 'bg-danger-soft text-danger' :
+          validationResult?.valid ? 'bg-success-soft text-success' :
+          'bg-danger-soft text-danger'
         }`}>
-          {error && <><AlertTriangle className="w-3.5 h-3.5 inline mr-1" />{error}</>}
+          {bannerError && <><AlertTriangle className="w-3.5 h-3.5 inline mr-1" />{bannerError}</>}
+          {error?.reason && <p className="break-words">{error.reason}</p>}
           {!error && !validationResult && clientValidationErrors.length > 0 && (
             <><AlertTriangle className="w-3.5 h-3.5 inline mr-1" />
-              {clientValidationErrors.join('; ')}
+              {maskBrand(clientValidationErrors.join('; '))}
             </>
           )}
-          {!error && validationResult?.valid && <><CheckCircle className="w-3.5 h-3.5 inline mr-1" />Workflow is valid</>}
+          {!error && validationResult?.valid && <><CheckCircle className="w-3.5 h-3.5 inline mr-1" />{t('workflowUi.editor.valid')}</>}
           {!error && validationResult && !validationResult.valid && (
             <><AlertTriangle className="w-3.5 h-3.5 inline mr-1" />
-              {(validationResult.errors || []).join('; ') || 'Validation failed'}
+              {validationResult.clientValidation ? maskBrand(validationErrors.join('; ')) : t('workflowUi.editor.validationFailed')}
+              {!validationResult.clientValidation && validationErrors.length > 0 && (
+                <details className="mt-1">
+                  <summary className="cursor-pointer">{t('common.technicalDetails')}</summary>
+                  <ul className="list-disc pl-5">{validationErrors.map((detail, index) => <li key={index}>{maskBrand(detail)}</li>)}</ul>
+                </details>
+              )}
             </>
           )}
           <button
             onClick={() => { setError(null); setValidationResult(null) }}
             className="ml-3 text-xs underline opacity-70 hover:opacity-100"
-          >dismiss</button>
+          >{t('workflowUi.editor.dismiss')}</button>
         </div>
       )}
 
+      <ConfirmDialog
+        open={cloneTarget !== null}
+        title={t('workflowUi.editor.cloneTenant')}
+        message={t('workflowUi.editor.cloneTenantHelp')}
+        confirmLabel={t('workflowUi.editor.clone')}
+        variant="primary"
+        onConfirm={() => {
+          const target = cloneTarget
+          setCloneTarget(null)
+          cloneInto(target)
+        }}
+        onClose={() => setCloneTarget(null)}
+      >
+        <select
+          value={cloneTarget || ''}
+          onChange={(e) => setCloneTarget(e.target.value)}
+          aria-label={t('workflowUi.editor.cloneTenant')}
+          className="w-full px-3 py-2 bg-paper border border-control-line rounded text-sm text-ink"
+        >
+          {tenantOptions.map(option => (
+            <option key={option.id} value={option.id}>{maskBrand(option.label)}</option>
+          ))}
+        </select>
+      </ConfirmDialog>
+
       {/* ── Main Content ──────────────────────────────────── */}
-      <div className="flex flex-1 overflow-hidden">
+      {/* Without a floor, tall panels above (open Example prompts) squeeze the canvas to nothing; the page scrolls instead. */}
+      <div className={`flex min-h-[480px] flex-col overflow-hidden lg:flex-row ${editorMode === 'json' ? 'flex-1' : 'flex-none lg:flex-1'}`}>
         {editorMode === 'json' ? (
           <div className="flex-1 flex flex-col p-4 gap-3 overflow-auto">
             {jsonError && (
-              <div className="text-sm text-red-400 bg-red-900/30 border border-red-700 rounded px-3 py-2">
-                {jsonError}
+              <div className="text-sm text-danger bg-danger-soft border border-danger-line rounded px-3 py-2">
+                {t(jsonError)}
               </div>
             )}
             <div className="flex flex-col flex-1 min-h-0">
-              <span className="text-xs text-slate-400 mb-1">Workflow JSON</span>
-              <div className="flex-1 min-h-0 border border-slate-600 rounded overflow-hidden">
+              <span className="text-xs text-ash mb-1">{t('workflowUi.editor.jsonHeading')}</span>
+              <div className="flex-1 min-h-0 border border-hairline rounded overflow-hidden">
                 <Editor
                   height="100%"
                   language="json"
-                  theme="vs-dark"
                   value={workflowJson}
                   path="internal://workflow-editor/main"
                   onChange={v => { setWorkflowJson(v ?? ''); setJsonError(null); setDirty(true) }}
@@ -1195,35 +1426,35 @@ export default function WorkflowEditor() {
                 />
               </div>
             </div>
-            <p className="text-xs text-slate-500">Save applies JSON directly; or switch to Visual to preview changes on the canvas.</p>
+            <p className="text-xs text-ash">{t('workflowUi.editor.saveJsonHelp')}</p>
           </div>
         ) : (
           <>
             {/* Palette sidebar */}
-            <div className="w-[180px] bg-slate-800/80 border-r border-slate-700 p-3 flex flex-col gap-2 shrink-0">
-              <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-1">
-                Node Palette
+            <div className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-hairline bg-paper p-3 lg:w-[180px] lg:flex-col lg:items-stretch lg:border-b-0 lg:border-r">
+              <h3 className="shrink-0 text-xs font-semibold uppercase tracking-wider text-ash lg:mb-1">
+                {t('workflowUi.editor.palette')}
               </h3>
-              {PALETTE_ITEMS.map(item => {
+              {NODE_PALETTE.map(item => {
                 const Icon = item.icon
                 return (
                   <div
                     key={item.type}
                     draggable
                     onDragStart={(e) => onDragStart(e, item.type)}
-                    className={`flex items-center gap-2 px-3 py-2 border rounded cursor-grab active:cursor-grabbing text-xs font-medium select-none ${COLOR_MAP[item.color]}`}
+                    className={`flex shrink-0 items-center gap-2 whitespace-nowrap rounded border px-3 py-2 text-xs font-medium select-none cursor-grab active:cursor-grabbing lg:whitespace-normal ${item.classes}`}
                   >
                     <GripVertical className="w-3 h-3 opacity-40 shrink-0" />
                     <Icon className="w-3.5 h-3.5 shrink-0" />
-                    {item.label}
+                    {t(`workflowUi.node.type.${item.type}`, { defaultValue: item.label })}
                   </div>
                 )
               })}
             </div>
 
         {/* React Flow canvas */}
-        <div className="flex-1" ref={reactFlowWrapper}>
-          <ReactFlow
+        <div className="relative min-h-[360px] min-w-0 flex-1" ref={reactFlowWrapper}>
+          <ReactFlow ariaLabelConfig={flowLabels}
             nodes={nodes}
             edges={edges}
             onNodesChange={handleNodesChange}
@@ -1236,25 +1467,15 @@ export default function WorkflowEditor() {
             onDragOver={onDragOver}
             nodeTypes={nodeTypes}
             edgeTypes={edgeTypes}
-            defaultEdgeOptions={{
-              markerEnd: { type: MarkerType.ArrowClosed },
-            }}
+            defaultMarkerColor={paletteCss.ash}
+            defaultEdgeOptions={defaultEdgeOptions}
             fitView
             fitViewOptions={{ padding: 0.2 }}
-            deleteKeyCode={isSystemWorkflow ? null : ['Backspace', 'Delete']}
-            className="bg-slate-900"
+            deleteKeyCode={['Backspace', 'Delete']}
           >
-            <Controls className="!bg-slate-800 !border-slate-600 !shadow-lg [&>button]:!bg-slate-700 [&>button]:!border-slate-600 [&>button]:!text-slate-300 [&>button:hover]:!bg-slate-600" />
-            <MiniMap
-              nodeColor={(n) => {
-                const type = n.data?.nodeType || n.type
-                const map = { start: '#22c55e', end: '#ef4444', phase: '#3b82f6', approval_gate: '#eab308', execution: '#a855f7', a2a_agent: '#06b6d4', deploy: '#f97316', validator: '#14b8a6', tool: '#6366f1', map: '#ec4899' }
-                return map[type] || '#64748b'
-              }}
-              className="!bg-slate-800 !border-slate-600"
-              maskColor="rgba(15, 23, 42, 0.7)"
-            />
-            <Background color="#334155" gap={20} size={1} />
+            <Controls />
+            <MiniMap nodeColor={minimapNodeColor} />
+            <Background gap={20} size={1} />
           </ReactFlow>
         </div>
 
@@ -1268,6 +1489,8 @@ export default function WorkflowEditor() {
             workflowDefaultReads={workflowMeta.default_reads}
             workflowDefaultMode={defaultReadsMode}
             workflowExecutionMode={workflowMeta.execution_mode}
+            panelWidth={panelWidth}
+            onPanelWidthChange={handlePanelWidthChange}
             onUpdate={handleNodeUpdate}
             onClose={() => {
               setConfigJsonError(null)

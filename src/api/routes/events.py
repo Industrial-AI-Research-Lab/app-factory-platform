@@ -8,11 +8,14 @@ from fastapi.responses import StreamingResponse
 from typing import Optional
 from datetime import datetime
 import asyncio
+import inspect
 import json
+import logging
 
 from api.deps import get_event_emitter, get_storage
 from events.emitter import _sse_json_default
 router = APIRouter(tags=["events"], dependencies=[Depends(require_auth)])
+logger = logging.getLogger(__name__)
 
 # Ends the history replay: every frame after it happened live, which is how the
 # UI tells a revert finishing now from one replayed on refresh. It has no `id:`
@@ -119,6 +122,20 @@ async def stream_events(
                         yield f"id: {event_id}\n\n"
                 except Exception as e:
                     print(f"⚠️  Failed to replay events: {e}")
+
+            terminal_lookup = getattr(storage, "get_current_terminal_event", None)
+            if inspect.iscoroutinefunction(terminal_lookup):
+                try:
+                    terminal = await terminal_lookup(project_id, run_id=run_id)
+                    if terminal:
+                        yield "event: terminal_sync\n"
+                        yield f"data: {json.dumps({'event': terminal}, default=_sse_json_default)}\n\n"
+                except Exception as exc:
+                    logger.warning(
+                        "[SSE] project_id=%s terminal catch-up failed: %s",
+                        project_id,
+                        exc,
+                    )
 
             yield REPLAY_COMPLETE_FRAME
 

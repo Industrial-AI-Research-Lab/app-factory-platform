@@ -1,3 +1,4 @@
+import { useTranslation } from '../../../localization/useTranslation'
 import { FileCode2 } from 'lucide-react'
 import OutputDisplay from '../../OutputDisplay'
 import { toArray } from './messageCardUtils'
@@ -39,6 +40,7 @@ function normalizeArtifacts(data) {
 }
 
 export default function CodeOutputCard({ data }) {
+  const t = useTranslation()
   const artifacts = normalizeArtifacts(data).map((artifact) => {
     const preview = truncatePreviewText(artifact?.content)
     return {
@@ -51,21 +53,21 @@ export default function CodeOutputCard({ data }) {
   const hasTruncatedArtifacts = artifacts.some((artifact) => artifact.preview_truncated)
 
   return (
-    <div className="rounded-xl border border-slate-700 bg-slate-800/70 p-4">
+    <div className="rounded-xl border border-hairline bg-paper p-4">
       <div className="mb-4 flex items-start justify-between gap-3">
         <div>
-          <div className="text-sm font-semibold text-slate-100">Code Output</div>
-          <div className="text-xs text-slate-400">
-            Generated files and code artifacts
+          <div className="text-sm font-semibold text-ink">{t('projectsUi.codeOutputCard.codeOutput')}</div>
+          <div className="text-xs text-ash">
+            {t('projectsUi.codeOutputCard.generatedFilesAndCodeArtifacts')}
           </div>
         </div>
-        <FileCode2 className="h-4 w-4 flex-shrink-0 text-emerald-400" />
+        <FileCode2 className="h-4 w-4 flex-shrink-0 text-success" />
       </div>
 
       <OutputDisplay data={{ ...data, artifacts }} />
       {hasTruncatedArtifacts && (
-        <p className="mt-2 text-[11px] text-slate-400">
-          Preview truncated to 20,000 characters per artifact.
+        <p className="mt-2 text-xs text-ash">
+          {t('projectsUi.codeOutputCard.previewTruncatedTo20000CharactersPerArtifact')}
         </p>
       )}
     </div>

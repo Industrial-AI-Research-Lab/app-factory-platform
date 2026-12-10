@@ -211,7 +211,7 @@ class PluginHost:
         turn: int,
     ) -> Optional[List[Dict[str, Any]]]:
         """Returns transformed items when some plugin proposed a recovery,
-        else None (caller re-raises the overflow)."""
+        else None."""
         out, changed = await self._dispatch(
             HOOK_OVERFLOW,
             {"error": error, "input_items": input_items, "turn": turn},

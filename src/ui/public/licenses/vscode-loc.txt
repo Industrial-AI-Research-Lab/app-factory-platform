@@ -1,0 +1,30 @@
+Selected JSON diagnostics messages for vscode-json-languageservice 5.3.11.
+Sources at microsoft/vscode-loc commit 62d5443b567022539ba6e8565b0f43f5f6b3682b:
+https://github.com/microsoft/vscode-loc/blob/62d5443b567022539ba6e8565b0f43f5f6b3682b/i18n/vscode-language-pack-ru/translations/extensions/vscode.json-language-features.i18n.json
+https://github.com/microsoft/vscode-loc/blob/62d5443b567022539ba6e8565b0f43f5f6b3682b/i18n/vscode-language-pack-zh-hans/translations/extensions/vscode.json-language-features.i18n.json
+
+Visual Studio Code Localization Packs
+
+Copyright (c) Microsoft Corporation
+
+All rights reserved.
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE

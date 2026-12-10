@@ -1,67 +1,76 @@
+import { useTranslation } from '../../localization/useTranslation'
+import { useErrorMessage } from '../../localization/useErrorMessage'
+import { useLocaleFormat } from '../../localization/useLocaleFormat'
 import { useState } from 'react'
 import { Activity, Loader } from 'lucide-react'
-import { apiFetch } from '../../utils_api'
+import { apiJson } from '../../utils_api'
+import { maskBrand } from '../../utils/brand'
 
 export default function SnapshotsTab({ projectId, onRevertToSnapshot, onStopAndRevertPreviousUserAction }) {
+  const t = useTranslation()
+  const errorMessage = useErrorMessage()
+  const { formatDate } = useLocaleFormat()
   const [snapshots, setSnapshots] = useState([])
   const [snapshotsLoading, setSnapshotsLoading] = useState(false)
+  const [error, setError] = useState(null)
 
   const loadSnapshots = async () => {
     try {
       setSnapshotsLoading(true)
-      const res = await apiFetch(`/projects/${projectId}/snapshots?tags=user_action`)
-      const data = await res.json()
+      setError(null)
+      const data = await apiJson(`/projects/${projectId}/snapshots?tags=user_action`)
       setSnapshots(Array.isArray(data.snapshots) ? data.snapshots : [])
     } catch (e) {
-      console.error('Failed to load snapshots', e)
+      setError(e)
     } finally {
       setSnapshotsLoading(false)
     }
   }
 
   return (
-    <div className="bg-slate-800 rounded-lg p-6">
+    <div className="bg-paper border border-hairline rounded-lg p-6">
       <div className="flex items-center justify-between mb-4">
-        <h3 className="text-lg font-semibold text-slate-100">Snapshots</h3>
+        <h3 className="text-lg font-semibold text-ink">{t('projects.tabs.snapshots')}</h3>
         <div className="flex gap-2">
           <button
             onClick={loadSnapshots}
-            className="inline-flex items-center gap-2 bg-slate-600 hover:bg-slate-500 text-white text-sm px-3 py-1.5 rounded"
+            className="inline-flex items-center gap-2 bg-paper border border-hairline hover:bg-mist text-ink text-sm px-3 py-1.5 rounded"
           >
-            {snapshotsLoading ? <Loader className="w-4 h-4 animate-spin" /> : <Activity className="w-4 h-4" />} Reload
+            {snapshotsLoading ? <Loader className="w-4 h-4 animate-spin" /> : <Activity className="w-4 h-4" />}{' '}{t('projectsUi.snapshotsTab.reload')}
           </button>
           <button
             onClick={() => onStopAndRevertPreviousUserAction()}
-            className="inline-flex items-center gap-2 bg-yellow-700 hover:bg-yellow-600 text-white text-sm px-3 py-1.5 rounded"
+            className="inline-flex items-center gap-2 bg-action hover:bg-action-hover text-action-fg text-sm px-3 py-1.5 rounded"
           >
-            Stop + Revert to Previous User Action
+            {t('projectsUi.snapshotsTab.stopRevertToPreviousUserAction')}
           </button>
         </div>
       </div>
-      {snapshots.length === 0 ? (
-        <div className="p-6 bg-slate-900 rounded text-slate-400">No snapshots yet. Click Reload to fetch.</div>
+      {error && <p role="alert" className="mb-4 text-sm text-danger">{errorMessage(error, 'projectsUi.snapshotsTab.loadFailed')}</p>}
+      {snapshots.length === 0 ? (error ? null :
+        <div className="p-6 bg-mist-soft rounded text-ash">{t('projectsUi.snapshotsTab.noSnapshotsYetClickReloadToFetch')}</div>
       ) : (
         <div className="space-y-2">
           {snapshots.map((s) => (
-            <div key={s.id} className="flex items-center justify-between p-3 bg-slate-700 rounded">
+            <div key={s.id} className="flex items-center justify-between p-3 bg-mist rounded">
               <div className="space-y-0.5">
-                <div className="text-slate-200 text-sm font-medium">{s.label || s.type}</div>
-                <div className="text-slate-400 text-xs font-mono">
-                  {s.type} • {s.phase || 'n/a'} • {s.git_commit ? s.git_commit.slice(0,7) : 'no-commit'} • {s.created_at}
+                <div className="text-ink text-sm font-medium">{maskBrand(s.label) || s.type}</div>
+                <div className="text-ash text-xs font-mono">
+                  {s.type} • {maskBrand(s.phase) || '—'} • {s.git_commit ? s.git_commit.slice(0,7) : t('projectsUi.snapshotsTab.noCommit')} • {formatDate(s.created_at)}
                 </div>
               </div>
               <div className="flex items-center gap-2">
                 <button 
                   onClick={() => onRevertToSnapshot(s.id, false)} 
-                  className="bg-blue-600 hover:bg-blue-700 text-white text-xs px-3 py-1.5 rounded"
+                  className="bg-action hover:bg-action-hover text-action-fg text-xs px-3 py-1.5 rounded"
                 >
-                  Revert
+                  {t('chat.revert')}
                 </button>
                 <button 
                   onClick={() => onRevertToSnapshot(s.id, true)} 
-                  className="bg-green-600 hover:bg-green-700 text-white text-xs px-3 py-1.5 rounded"
+                  className="bg-action hover:bg-action-hover text-action-fg text-xs px-3 py-1.5 rounded"
                 >
-                  Revert & Resume
+                  {t('projectsUi.snapshotsTab.revertResume')}
                 </button>
               </div>
             </div>

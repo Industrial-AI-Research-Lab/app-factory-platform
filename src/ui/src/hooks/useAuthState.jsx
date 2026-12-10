@@ -36,10 +36,10 @@ export function AuthProvider({ children }) {
   const [loading, setLoading] = useState(true)
   const refreshInFlight = useRef(false)
 
-  const saveTokens = useCallback((access, refresh) => {
+  const saveTokens = useCallback(async (access, refresh) => {
+    await setStoredTokens(access, refresh)
     setToken(access || null)
     setRefreshToken(refresh || null)
-    setStoredTokens(access, refresh)
   }, [])
 
   const fetchMe = useCallback(async (accessToken) => {
@@ -81,15 +81,15 @@ export function AuthProvider({ children }) {
     }
 
     const data = await res.json()
-    saveTokens(data.access_token, data.refresh_token)
+    await saveTokens(data.access_token, data.refresh_token)
 
     const me = await fetchMe(data.access_token)
     setUser(me)
     return me
   }, [fetchMe, saveTokens])
 
-  const logout = useCallback(() => {
-    clearStoredTokens()
+  const logout = useCallback(async () => {
+    await clearStoredTokens()
     setToken(null)
     setRefreshToken(null)
     setUser(null)
@@ -152,7 +152,7 @@ export function AuthProvider({ children }) {
       if (me) {
         setUser(me)
       } else {
-        clearStoredTokens('invalid-access-token')
+        await clearStoredTokens('invalid-access-token')
       }
       setLoading(false)
     }

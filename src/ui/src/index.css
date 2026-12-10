@@ -1,20 +1,49 @@
+@import '@fontsource-variable/manrope';
+@import '@fontsource-variable/jetbrains-mono';
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 :root {
-  font-family: Inter, system-ui, Avenir, Helvetica, Arial, sans-serif;
   line-height: 1.5;
   font-weight: 400;
 
-  color-scheme: light dark;
-  color: rgba(255, 255, 255, 0.87);
-  background-color: #0f172a;
+  color-scheme: light;
+  color: rgb(var(--color-ink));
+  background-color: rgb(var(--color-canvas));
+  scrollbar-color: rgb(var(--color-control-line)) rgb(var(--color-canvas));
+  accent-color: rgb(var(--color-ink));
 
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+@layer base {
+  :focus-visible {
+    outline: 2px solid rgb(var(--color-focus));
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background-color: rgb(var(--color-selection));
+    color: rgb(var(--color-selection-fg));
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: rgb(var(--color-ash));
+  }
+
+  table {
+    font-variant-numeric: tabular-nums;
+  }
 }
 
 body {
@@ -27,38 +56,27 @@ body {
 
 #root {
   width: 100%;
-  height: 100vh;
+  height: 100dvh;
 }
 
-/* React Flow custom styles */
-.react-flow__node {
-  border-radius: 8px;
-  border: 2px solid #3b82f6;
-  background: #1e293b;
-  color: #f1f5f9;
-  padding: 10px;
-  font-size: 12px;
+.code-input {
+  color-scheme: dark;
+  background-color: rgb(var(--color-code-ground));
+  border-color: rgb(var(--color-code-line));
+  color: rgb(var(--color-code-fg));
+  scrollbar-color: rgb(var(--color-code-line)) rgb(var(--color-code-ground));
 }
 
-.react-flow__node.selected {
-  border-color: #60a5fa;
-  box-shadow: 0 0 0 2px #60a5fa40;
+.code-input::placeholder {
+  color: rgb(var(--color-code-muted));
 }
 
-.react-flow__edge-path {
-  stroke: #64748b;
-  stroke-width: 2;
+.code-input::selection {
+  background-color: rgb(var(--color-code-selection));
+  color: rgb(var(--color-code-fg));
 }
 
-.react-flow__edge.selected .react-flow__edge-path {
-  stroke: #3b82f6;
+.code-input:focus-visible {
+  outline: 2px solid rgb(var(--color-code-info));
+  outline-offset: -3px;
 }
-
-/* Monaco CSS variables */
-.monaco-editor {
-  --vscode-editorSuggestWidget-foreground: #d4d4d4;
-  --vscode-editorSuggestWidget-selectedForeground: #ffffff;
-  --vscode-editorSuggestWidget-background: #252526;
-  --vscode-editorSuggestWidget-selectedBackground: #04395e;
-}
-

@@ -14,6 +14,9 @@ logger = logging.getLogger(__name__)
 def with_trace_link(run: dict, base_url: str | None) -> dict:
     result = {**run, "trace_id": None, "trace_url": None}
     telemetry = result.pop("telemetry", None)
+    # The run's last commit and current step are internal bookkeeping, not part of the runs API.
+    result.pop("last_commit", None)
+    result.pop("current_step", None)
     if base_url is None:
         return result
     try:

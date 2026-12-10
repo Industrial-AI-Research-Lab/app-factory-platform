@@ -1,26 +1,5 @@
-const PALETTES = {
-  gray: { node: 'border-gray-500 bg-gray-800 text-gray-100', accent: 'bg-gray-400', edge: '#9ca3af' },
-  slate: { node: 'border-slate-500 bg-slate-800 text-slate-100', accent: 'bg-slate-400', edge: '#94a3b8' },
-  blue: { node: 'border-blue-500 bg-blue-950 text-blue-100', accent: 'bg-blue-400', edge: '#60a5fa' },
-  emerald: { node: 'border-emerald-500 bg-emerald-950 text-emerald-100', accent: 'bg-emerald-400', edge: '#34d399' },
-  violet: { node: 'border-violet-500 bg-violet-950 text-violet-100', accent: 'bg-violet-400', edge: '#a78bfa' },
-  amber: { node: 'border-amber-500 bg-amber-950 text-amber-100', accent: 'bg-amber-400', edge: '#fbbf24' },
-  sky: { node: 'border-sky-500 bg-sky-950 text-sky-100', accent: 'bg-sky-400', edge: '#38bdf8' },
-  orange: { node: 'border-orange-500 bg-orange-950 text-orange-100', accent: 'bg-orange-400', edge: '#fb923c' },
-  rose: { node: 'border-rose-500 bg-rose-950 text-rose-100', accent: 'bg-rose-400', edge: '#fb7185' },
-  cyan: { node: 'border-cyan-500 bg-cyan-950 text-cyan-100', accent: 'bg-cyan-400', edge: '#22d3ee' },
-  fuchsia: { node: 'border-fuchsia-500 bg-fuchsia-950 text-fuchsia-100', accent: 'bg-fuchsia-400', edge: '#e879f9' },
-  purple: { node: 'border-purple-500 bg-purple-950 text-purple-100', accent: 'bg-purple-400', edge: '#c084fc' },
-  teal: { node: 'border-teal-500 bg-teal-950 text-teal-100', accent: 'bg-teal-400', edge: '#2dd4bf' },
-  pink: { node: 'border-pink-500 bg-pink-950 text-pink-100', accent: 'bg-pink-400', edge: '#f472b6' },
-  indigo: { node: 'border-indigo-500 bg-indigo-950 text-indigo-100', accent: 'bg-indigo-400', edge: '#818cf8' },
-  yellow: { node: 'border-yellow-500 bg-yellow-950 text-yellow-100', accent: 'bg-yellow-400', edge: '#facc15' },
-  lime: { node: 'border-lime-500 bg-lime-950 text-lime-100', accent: 'bg-lime-400', edge: '#a3e635' },
-  stone: { node: 'border-stone-500 bg-stone-800 text-stone-100', accent: 'bg-stone-400', edge: '#a8a29e' },
-  red: { node: 'border-red-500 bg-red-950 text-red-100', accent: 'bg-red-400', edge: '#f87171' },
-  green: { node: 'border-green-500 bg-green-950 text-green-100', accent: 'bg-green-400', edge: '#4ade80' },
-  zinc: { node: 'border-zinc-500 bg-zinc-800 text-zinc-100', accent: 'bg-zinc-400', edge: '#a1a1aa' },
-}
+import { paletteCss } from '../../theme/palette.js'
+import { maskBrand } from '../../utils/brand.js'
 
 const EDGE_SEMANTICS = {
   contains: { label: 'contains', palette: 'slate' },
@@ -248,12 +227,18 @@ export function normalizeTraceSearch(value) {
   return String(value ?? '').normalize('NFKC').toLowerCase()
 }
 
+// Every id field here can reach the screen masked: invocationParts()/
+// TraceDetailsPanel mask the label fields directly, and the raw-JSON
+// fallback (`maskBrandJson(selected.details)` in TraceTab) masks every
+// string in `details`, IDs included. But the same id also reaches an
+// engineer's clipboard raw — copied straight out of a Loki log line — so
+// both forms go in the haystack: masked, to match what's on screen, and
+// raw, so pasting the id as logged still finds the node. title/summary are
+// free text, never something pasted from a log line, so they stay masked-only.
 export function traceSearchText(node) {
   const details = node?.details || {}
-  return normalizeTraceSearch([
+  const ids = [
     node?.id,
-    node?.title,
-    node?.summary,
     node?.run_id,
     node?.task_id,
     node?.agent_id,
@@ -270,6 +255,12 @@ export function traceSearchText(node) {
     details.tool_name,
     details.artifact_id,
     details.deployment_id,
+  ]
+  return normalizeTraceSearch([
+    maskBrand(node?.title),
+    maskBrand(node?.summary),
+    ...ids.map((value) => maskBrand(value)),
+    ...ids,
   ].filter(value => value !== undefined && value !== null && value !== '').join(' '))
 }
 
@@ -285,30 +276,38 @@ export function visibleStatus(node) {
   return status === 'unknown' ? null : status
 }
 
-function invocationParts(node) {
+function invocationPartsRaw(node, t) {
   const details = node.details || {}
   const status = visibleStatus(node)
-  if (node.type === 'agent_attempt') return [details.agent_name || node.title || 'Agent', node.summary || null, status]
-  if (node.type === 'delegation') return [node.title || 'Delegation', 'delegated', status]
-  if (node.type === 'tool') return [details.agent_name || null, details.tool_name || node.title || 'Tool', status]
-  if (node.type === 'input') return ['Input', node.summary || 'Task', null]
-  if (node.type === 'approval') return ['HITL', node.summary || 'approval', status]
-  if (node.type === 'error') return ['Error', node.summary || 'Execution failed', 'failed']
-  if (node.type === 'result') return ['Result', node.summary || null, status]
-  if (node.type === 'output') return ['Output', node.summary || null, status]
+  const label = (key, fallback) => t?.(key) ?? fallback
+  if (node.type === 'agent_attempt') return [details.agent_name || node.title || label('projectsUi.traceNode.agent', 'Agent'), node.summary || null, status]
+  if (node.type === 'delegation') return [node.title || label('projectsUi.traceTab.legend.pink', 'Delegation'), label('projectsUi.traceNode.delegated', 'delegated'), status]
+  if (node.type === 'tool') return [details.agent_name || null, details.tool_name || node.title || label('projectsUi.traceTab.legend.amber', 'Tool'), status]
+  if (node.type === 'input') return [label('projectsUi.traceTab.legend.slate', 'Input'), node.summary || label('projectsUi.traceTab.legend.blue', 'Task'), null]
+  if (node.type === 'approval') return [label('projectsUi.traceTab.legend.orange', 'HITL'), node.summary || label('projectsUi.diagnosticDrawer.approval', 'approval'), status]
+  if (node.type === 'error') return [label('projectsUi.traceTab.legend.red', 'Error'), node.summary || label('projectsUi.traceNode.failed', 'Execution failed'), 'failed']
+  if (node.type === 'result') return [label('projectsUi.traceTab.legend.green', 'Result'), node.summary || null, status]
+  if (node.type === 'output') return [label('projectsUi.traceTab.legend.zinc', 'Output'), node.summary || null, status]
   return [node.title || node.type, node.summary || null, status]
 }
 
-export function formatInvocation(node) {
-  return invocationParts(node).filter(Boolean).join(' · ')
+// Single choke point for both formatInvocation() and traceNodeView() below —
+// masks whichever branch of invocationPartsRaw() fired, regardless of node type.
+export function invocationParts(node, t) {
+  return invocationPartsRaw(node, t).map((part) => (typeof part === 'string' ? maskBrand(part) : part))
 }
 
-export function invocationCountBadges(counts = {}) {
+export function formatInvocation(node, t) {
+  const [primary, action, status] = invocationParts(node, t)
+  return [primary, action, status && (t?.(`projects.status.${status}`, { defaultValue: status }) ?? status)].filter(Boolean).join(' · ')
+}
+
+export function invocationCountBadges(counts = {}, t) {
   return [
     ['llm', 'LLM', counts.llm_calls],
     ['tools', 'Tools', counts.tool_calls],
   ].filter(([, , count]) => Number.isFinite(count) && count > 0)
-    .map(([kind, label, count]) => ({ kind, label: `${label} ${count}` }))
+    .map(([kind, label, count]) => ({ kind, label: t?.(`projectsUi.traceNode.count.${kind}`, { count }) ?? `${label} ${count}` }))
 }
 
 export function traceNodeView(traceNode, position) {
@@ -320,26 +319,26 @@ export function traceNodeView(traceNode, position) {
     position,
     data: {
       trace: traceNode, primary, action, status, palette,
-      paletteClass: PALETTES[palette].node, accentClass: PALETTES[palette].accent,
       label: formatInvocation(traceNode), counts: traceNode.counts || {}, active: Boolean(traceNode.details?.active),
     },
   }
 }
 
-export function traceEdgeView(traceEdge) {
-  const semantic = EDGE_SEMANTICS[traceEdge.type] || EDGE_SEMANTICS.starts
-  const palette = PALETTES[semantic.palette]
+export function traceEdgeView(traceEdge, t) {
+  const semantic = Object.hasOwn(EDGE_SEMANTICS, traceEdge.type) ? EDGE_SEMANTICS[traceEdge.type] : EDGE_SEMANTICS.starts
+  const color = paletteCss[`trace-${semantic.palette}`]
   const inferred = traceEdge.correlation === 'inferred'
   const isReturn = ['returns', 'returned', 'reverted_to'].includes(traceEdge.type)
   return {
-    id: traceEdge.id, source: traceEdge.source, target: traceEdge.target, type: 'smoothstep', label: semantic.label,
+    id: traceEdge.id, source: traceEdge.source, target: traceEdge.target, type: 'smoothstep',
+    label: t?.(`projectsUi.traceEdge.${traceEdge.type}`, { defaultValue: semantic.label }) ?? semantic.label,
     sourceHandle: isReturn ? 'return-source' : 'tree-source',
     targetHandle: isReturn ? 'return-target' : 'tree-target',
     pathOptions: { offset: isReturn ? 180 : 24 },
-    markerEnd: { type: 'arrowclosed', color: palette.edge },
-    style: { stroke: palette.edge, strokeWidth: 2, ...(inferred ? { strokeDasharray: '5 4' } : {}) },
-    labelStyle: { fill: palette.edge, fontSize: 10, fontWeight: 600 },
-    labelBgStyle: { fill: '#0f172a', fillOpacity: 0.92 },
+    markerEnd: { type: 'arrowclosed', color },
+    style: { stroke: color, strokeWidth: 2, ...(inferred ? { strokeDasharray: '5 4' } : {}) },
+    labelStyle: { fill: color, fontSize: 12, fontWeight: 600 },
+    labelBgStyle: { fill: paletteCss.paper },
     data: { traceType: traceEdge.type, palette: semantic.palette },
   }
 }
@@ -398,12 +397,17 @@ export function layoutTraceNodes(traceNodes) {
   const chronology = node => {
     const rawTimestamp = node.started_at || node.created_at || node.details?.started_at
     const timestamp = rawTimestamp ? Date.parse(rawTimestamp) : Number.MAX_SAFE_INTEGER
-    return [node.sequence ?? Number.MAX_SAFE_INTEGER, Number.isFinite(timestamp) ? timestamp : Number.MAX_SAFE_INTEGER, node.id]
+    return [
+      node.type === 'input' ? 0 : 1,
+      Number.isFinite(timestamp) ? timestamp : Number.MAX_SAFE_INTEGER,
+      node.sequence ?? Number.MAX_SAFE_INTEGER,
+      node.id,
+    ]
   }
   const compare = (left, right) => {
-    const [ls, lt, li] = chronology(left)
-    const [rs, rt, ri] = chronology(right)
-    return ls - rs || lt - rt || String(li).localeCompare(String(ri))
+    const [liInput, lt, ls, li] = chronology(left)
+    const [riInput, rt, rs, ri] = chronology(right)
+    return liInput - riInput || lt - rt || ls - rs || String(li).localeCompare(String(ri))
   }
   const children = new Map()
   traceNodes.forEach(node => {

@@ -6,16 +6,16 @@ from api.auth.tenant_context import TenantContext, get_tenant_context
 from api.auth.tenant_guard import verify_project_tenant
 from pydantic import BaseModel
 from typing import Any, Optional
-import hashlib
-import json
 import logging
 from datetime import datetime
 
 from api.deps import get_orchestrator, get_storage, get_message_store
-from api.services.ontology_review import preserve_ontology_history, validate_review_feedback
-from orchestration.workflow_approval import publish_workflow_approval
+from llm.connection_profile import (
+    bind_project_bifrost_key,
+    reset_connection_routing_context,
+    set_connection_routing_context,
+)
 from orchestration.workflow_task_lifecycle import ResumeBlockedLookupError
-
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["approvals"], dependencies=[Depends(require_auth)])
@@ -65,125 +65,8 @@ class ApprovalRequest(BaseModel):
     approved: bool
     feedback: Optional[str] = None
     expected_version: Optional[int] = None
-    interaction_response: Optional[dict[str, Any]] = None
     expected_data: Optional[dict[str, Any]] = None
-
-
-def _approval_data_revision(approval: dict) -> str:
-    payload = json.dumps(
-        (approval or {}).get("data") or {},
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
-
-async def _load_pending_approval(
-    message_store,
-    pending_approvals: dict,
-    *,
-    approval_id: str,
-    project_id: str,
-    run_id: Optional[str] = None,
-) -> dict:
-    if message_store is not None:
-        record = await message_store.get_approval_by_id(approval_id)
-    else:
-        record = pending_approvals.get(approval_id)
-    if not isinstance(record, dict):
-        raise HTTPException(status_code=404, detail="Approval not found")
-    if record.get("project_id") != project_id:
-        raise HTTPException(
-            status_code=403,
-            detail="Approval does not belong to this project",
-        )
-    if run_id is not None and record.get("run_id") != run_id:
-        raise HTTPException(
-            status_code=403,
-            detail="Approval does not belong to this run",
-        )
-    if record.get("status") != "pending":
-        raise HTTPException(status_code=409, detail="Approval is no longer pending")
-    data = record.get("data") or {}
-    if not isinstance(data, dict):
-        raise HTTPException(status_code=409, detail="Approval context is malformed")
-    stored_id = data.get("approval_id") or record.get("approval_id")
-    if stored_id != approval_id:
-        raise HTTPException(status_code=409, detail="Approval context is malformed")
-    pending_approvals[approval_id] = record
-    return record
-
-
-async def _resolve_pending_approval(
-    *,
-    orchestrator,
-    message_store,
-    approval: ApprovalRequest,
-    project_id: str,
-    run_id: Optional[str],
-    approval_id: str,
-    approval_type: str,
-) -> bool:
-    if message_store is None:
-        raise HTTPException(status_code=503, detail="Message store not initialized")
-    await _ensure_runtime_for_approval(orchestrator, project_id)
-    async with orchestrator.projects.get_lock(project_id):
-        current = await _load_pending_approval(
-            message_store,
-            orchestrator.pending_approvals,
-            approval_id=approval_id,
-            project_id=project_id,
-            run_id=run_id,
-        )
-        current_data = current.get("data") or {}
-        if current_data.get("gate_node_id") and approval.expected_data is None:
-            raise HTTPException(
-                status_code=409,
-                detail="Approval version required; refresh and review the latest version",
-            )
-        if (
-            approval.expected_data is not None
-            and _approval_data_revision({"data": approval.expected_data})
-            != _approval_data_revision(current)
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="Approval changed; review the latest version",
-            )
-        if approval.approved:
-            await _maybe_respawn_deploy_executor(
-                orchestrator,
-                project_id,
-                approval_id,
-                current,
-            )
-            resolved = await orchestrator.approve(
-                approval_id,
-                approval.feedback,
-                approval.interaction_response,
-                expected_data=current.get("data") or {},
-            )
-        else:
-            resolved = await orchestrator.reject(
-                approval_id,
-                approval.feedback or "Rejected by user",
-                approval.interaction_response,
-                expected_data=current.get("data") or {},
-            )
-        if resolved is False:
-            raise HTTPException(
-                status_code=409,
-                detail="Approval was resolved by another request",
-            )
-        await _persist_resolution_interaction_response(
-            orchestrator=orchestrator,
-            project_id=project_id,
-            approval_id=approval_id,
-            approval_type=approval_type,
-            approval=approval,
-        )
-        return True
+    interaction_response: Optional[dict[str, Any]] = None
 
 
 @router.post("/api/projects/{project_id}/approve/{approval_type}")
@@ -192,6 +75,7 @@ async def approve_gate(
     approval_type: str,
     approval: ApprovalRequest,
     tenant_ctx: TenantContext = Depends(get_tenant_context),
+    req: Request = None,
 ):
     """Approve or reject an approval gate (legacy type-based endpoint)."""
     orchestrator = get_orchestrator()
@@ -202,50 +86,62 @@ async def approve_gate(
         raise HTTPException(status_code=500, detail="Orchestrator not initialized")
     if not storage:
         raise HTTPException(status_code=500, detail="Storage not initialized")
-    if not message_store:
-        raise HTTPException(status_code=503, detail="Message store not initialized")
 
     db_project = await storage.load_project(project_id)
     await verify_project_tenant(db_project, tenant_ctx)
 
     approval_id = f"{project_id}_{approval_type}"
 
-    approval_obj = await _load_pending_approval(
-        message_store,
-        orchestrator.pending_approvals,
-        approval_id=approval_id,
-        project_id=project_id,
+    # Restart-safe: reconstruct from messages (single source of truth)
+    if approval_id not in orchestrator.pending_approvals:
+        if not message_store:
+            raise HTTPException(status_code=404, detail="Approval not found")
+        db_approval = await message_store.get_approval_by_id(approval_id)
+        if not db_approval or (db_approval.get("status") != "pending"):
+            raise HTTPException(status_code=404, detail="Approval not found")
+        orchestrator.pending_approvals.setdefault(approval_id, db_approval)
+
+    if project_id not in orchestrator.active_projects:
+        async with orchestrator.projects.get_lock(project_id):
+            if project_id not in orchestrator.active_projects:
+                await _reconstruct_project(project_id, orchestrator, storage, tenant_ctx=tenant_ctx)
+
+    project = orchestrator.active_projects.get(project_id) or {}
+    identity = project.get("llm_connection_identity") or db_project.get("llm_connection_identity") or {}
+    routing_token = set_connection_routing_context(
+        storage,
+        str(db_project.get("tenant_id") or tenant_ctx.tenant_id),
+        bind_project_bifrost_key(
+            project, req.headers.get("x-bf-vk") if req else None
+        ),
+        pinned_connection_slug=identity.get("slug"),
+        pinned_model_id=identity.get("model_id"),
+        pinned_native_model_id=identity.get("native_model_id"),
     )
-    # Serialize the (check, reconstruct) pair against ensure_workflow_running.
-    # That path stamps `_rehydration_approval_id` on the active_projects dict
-    # before spawning the FSM; an unprotected _reconstruct_project here would
-    # finish its DB awaits and then unconditionally rewrite active_projects,
-    # clobbering the marker dict. The next gate entry would pop None, fall
-    # through to request_approval, and (because REJECTED isn't in
-    # approval_manager.py's active_statuses) mint a duplicate PENDING after
-    # reject flipped status — user sees a fresh "Review …" card after a
-    # successful reject. Same lock object as ensure_workflow_running, so the
-    # two paths interleave deterministically rather than racing.
-    async with orchestrator.projects.get_lock(project_id):
-        if project_id not in orchestrator.active_projects:
-            await _reconstruct_project(project_id, orchestrator, storage, tenant_ctx=tenant_ctx)
-
     try:
-        await _resolve_pending_approval(
-            orchestrator=orchestrator,
-            message_store=message_store,
-            approval=approval,
-            project_id=project_id,
-            run_id=approval_obj.get("run_id"),
-            approval_id=approval_id,
+        from orchestration.approval_decisions import resolve_pending
+        from orchestration.approval_records import ApprovalError
+        try:
+            result = await resolve_pending(orchestrator=orchestrator,
+                message_store=message_store, project_id=project_id, approval_id=approval_id,
+                approved=approval.approved, feedback=approval.feedback,
+                interaction_response=approval.interaction_response,
+                expected_data=approval.expected_data,
+                ensure_runtime=_ensure_runtime_for_approval,
+                ensure_deploy=_maybe_respawn_deploy_executor)
+        except ApprovalError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        await _persist_resolution_interaction_response(orchestrator=orchestrator,
+            project_id=project_id, approval_id=approval_id,
             approval_type=approval_type,
-        )
-
-        return {"status": "success"}
+            approval_data=result["updated_data"], approval=approval)
+        return result
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        reset_connection_routing_context(routing_token)
 
 
 @router.post("/api/projects/{project_id}/approvals/{approval_id}/resolve")
@@ -254,6 +150,7 @@ async def resolve_approval_simple(
     approval_id: str,
     approval: ApprovalRequest,
     tenant_ctx: TenantContext = Depends(get_tenant_context),
+    req: Request = None,
 ):
     """Resolve an approval by UUID without requiring run_id (for approvals without run context)."""
     orchestrator = get_orchestrator()
@@ -268,39 +165,68 @@ async def resolve_approval_simple(
     db_project = await storage.load_project(project_id)
     await verify_project_tenant(db_project, tenant_ctx)
 
-    approval_obj = await _load_pending_approval(
-        message_store,
-        orchestrator.pending_approvals,
-        approval_id=approval_id,
-        project_id=project_id,
+    approval_obj = orchestrator.pending_approvals.get(approval_id)
+    if not approval_obj:
+        if not message_store:
+            raise HTTPException(status_code=404, detail="Approval not found")
+        db_approval = await message_store.get_approval_by_id(approval_id)
+        if not db_approval or (db_approval.get("status") != "pending"):
+            raise HTTPException(status_code=404, detail="Approval not found")
+        approval_obj = db_approval
+    
+    if approval_obj.get("project_id") != project_id:
+        raise HTTPException(status_code=403, detail="Approval does not belong to this project")
+
+    if approval_id not in orchestrator.pending_approvals:
+        orchestrator.pending_approvals[approval_id] = approval_obj
+
+    if project_id not in orchestrator.active_projects:
+        async with orchestrator.projects.get_lock(project_id):
+            if project_id not in orchestrator.active_projects:
+                await _reconstruct_project(
+                    project_id,
+                    orchestrator,
+                    storage,
+                    run_id=approval_obj.get("run_id"),
+                    tenant_ctx=tenant_ctx,
+                )
+
+    project = orchestrator.active_projects.get(project_id) or {}
+    identity = project.get("llm_connection_identity") or db_project.get("llm_connection_identity") or {}
+    routing_token = set_connection_routing_context(
+        storage,
+        str(db_project.get("tenant_id") or tenant_ctx.tenant_id),
+        bind_project_bifrost_key(
+            project, req.headers.get("x-bf-vk") if req else None
+        ),
+        pinned_connection_slug=identity.get("slug"),
+        pinned_model_id=identity.get("model_id"),
+        pinned_native_model_id=identity.get("native_model_id"),
     )
-    # See approve_gate for the marker-race rationale.
-    async with orchestrator.projects.get_lock(project_id):
-        if project_id not in orchestrator.active_projects:
-            await _reconstruct_project(
-                project_id,
-                orchestrator,
-                storage,
-                run_id=approval_obj.get("run_id"),
-                tenant_ctx=tenant_ctx,
-            )
-
     try:
-        await _resolve_pending_approval(
-            orchestrator=orchestrator,
-            message_store=message_store,
-            approval=approval,
-            project_id=project_id,
-            run_id=approval_obj.get("run_id"),
-            approval_id=approval_id,
-            approval_type=_approval_type_for_record(approval_obj, "approval"),
-        )
-
-        return {"status": "success"}
+        from orchestration.approval_decisions import resolve_pending
+        from orchestration.approval_records import ApprovalError
+        try:
+            result = await resolve_pending(orchestrator=orchestrator,
+                message_store=message_store, project_id=project_id, approval_id=approval_id,
+                approved=approval.approved, feedback=approval.feedback,
+                interaction_response=approval.interaction_response,
+                expected_data=approval.expected_data,
+                ensure_runtime=_ensure_runtime_for_approval,
+                ensure_deploy=_maybe_respawn_deploy_executor)
+        except ApprovalError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        await _persist_resolution_interaction_response(orchestrator=orchestrator,
+            project_id=project_id, approval_id=approval_id,
+            approval_type=_approval_type_for_record(approval_obj, 'approval'),
+            approval_data=result["updated_data"], approval=approval)
+        return result
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        reset_connection_routing_context(routing_token)
 
 
 @router.post("/api/projects/{project_id}/runs/{run_id}/approvals/{approval_id}/resolve")
@@ -310,6 +236,7 @@ async def resolve_approval(
     approval_id: str,
     approval: ApprovalRequest,
     tenant_ctx: TenantContext = Depends(get_tenant_context),
+    req: Request = None,
 ):
     """Resolve an approval by its UUID id (Milestone 4: per-instance approvals)."""
     orchestrator = get_orchestrator()
@@ -324,36 +251,65 @@ async def resolve_approval(
     db_project = await storage.load_project(project_id)
     await verify_project_tenant(db_project, tenant_ctx)
 
-    approval_obj = await _load_pending_approval(
-        message_store,
-        orchestrator.pending_approvals,
-        approval_id=approval_id,
-        project_id=project_id,
-        run_id=run_id,
+    approval_obj = orchestrator.pending_approvals.get(approval_id)
+    if not approval_obj:
+        if not message_store:
+            raise HTTPException(status_code=404, detail="Approval not found")
+        db_approval = await message_store.get_approval_by_id(approval_id)
+        if not db_approval or (db_approval.get("status") != "pending"):
+            raise HTTPException(status_code=404, detail="Approval not found")
+        approval_obj = db_approval
+    
+    if approval_obj.get("run_id") != run_id or approval_obj.get("project_id") != project_id:
+        raise HTTPException(status_code=403, detail="Approval does not belong to this run")
+
+    if approval_id not in orchestrator.pending_approvals:
+        orchestrator.pending_approvals[approval_id] = approval_obj
+
+    if project_id not in orchestrator.active_projects:
+        async with orchestrator.projects.get_lock(project_id):
+            if project_id not in orchestrator.active_projects:
+                await _reconstruct_project(project_id, orchestrator, storage, run_id=run_id, tenant_ctx=tenant_ctx)
+
+    project = orchestrator.active_projects.get(project_id) or {}
+    identity = project.get("llm_connection_identity") or db_project.get("llm_connection_identity") or {}
+    routing_token = set_connection_routing_context(
+        storage,
+        str(db_project.get("tenant_id") or tenant_ctx.tenant_id),
+        bind_project_bifrost_key(
+            project, req.headers.get("x-bf-vk") if req else None
+        ),
+        pinned_connection_slug=identity.get("slug"),
+        pinned_model_id=identity.get("model_id"),
+        pinned_native_model_id=identity.get("native_model_id"),
     )
-    # See approve_gate for the marker-race rationale.
-    async with orchestrator.projects.get_lock(project_id):
-        if project_id not in orchestrator.active_projects:
-            await _reconstruct_project(project_id, orchestrator, storage, run_id=run_id, tenant_ctx=tenant_ctx)
-
     try:
-        await _resolve_pending_approval(
-            orchestrator=orchestrator,
-            message_store=message_store,
-            approval=approval,
-            project_id=project_id,
-            run_id=run_id,
-            approval_id=approval_id,
-            approval_type=_approval_type_for_record(approval_obj, "approval"),
-        )
-
-        return {"status": "success"}
+        from orchestration.approval_decisions import resolve_pending
+        from orchestration.approval_records import ApprovalError
+        try:
+            result = await resolve_pending(orchestrator=orchestrator,
+                message_store=message_store, project_id=project_id, approval_id=approval_id,
+                approved=approval.approved, feedback=approval.feedback,
+                interaction_response=approval.interaction_response,
+                expected_data=approval.expected_data, run_id=run_id,
+                ensure_runtime=_ensure_runtime_for_approval,
+                ensure_deploy=_maybe_respawn_deploy_executor)
+        except ApprovalError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        await _persist_resolution_interaction_response(orchestrator=orchestrator,
+            project_id=project_id, approval_id=approval_id,
+            approval_type=_approval_type_for_record(approval_obj, 'approval'),
+            approval_data=result["updated_data"], approval=approval)
+        return result
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        reset_connection_routing_context(routing_token)
 
 
+@router.post("/api/projects/{project_id}/refine")
 @router.post("/api/projects/{project_id}/refine/{approval_type}")
 async def refine_approval(
     project_id: str,
@@ -375,363 +331,45 @@ async def refine_approval(
     db_project = await storage.load_project(project_id)
     await verify_project_tenant(db_project, tenant_ctx)
 
-    return await _refine_approval_core(
-        project_id=project_id,
-        approval_type=approval_type,
-        feedback=request.get("feedback", "") or "",
-        approval_id_hint=request.get("approval_id"),
-        interaction_response=request.get("interaction_response"),
-        expected_data=request.get("expected_data"),
+    identity = db_project.get("llm_connection_identity") or {}
+    routing_token = set_connection_routing_context(
+        storage,
+        str(db_project.get("tenant_id") or tenant_ctx.tenant_id),
+        bind_project_bifrost_key(
+            get_orchestrator().active_projects.get(project_id) if get_orchestrator() else None,
+            req.headers.get("x-bf-vk") if req else None,
+        ),
+        pinned_connection_slug=identity.get("slug"),
+        pinned_model_id=identity.get("model_id"),
+        pinned_native_model_id=identity.get("native_model_id"),
     )
-
-
-async def _refine_approval_core(
-    *,
-    project_id: str,
-    approval_type: str,
-    feedback: str = "",
-    approval_id_hint: Optional[str] = None,
-    feedback_already_persisted: bool = False,
-    interaction_response: Optional[dict[str, Any]] = None,
-    expected_data: Optional[dict[str, Any]] = None,
-) -> dict:
-    """Re-run a pending gate's upstream phase without replacing its approval id.
-
-    The HTTP entry performs tenant checks. The message-intent path calls this
-    core after persisting its user message, so it sets
-    ``feedback_already_persisted`` to avoid a duplicate conversation entry.
-    """
-    orchestrator = get_orchestrator()
-    storage = get_storage()
-    message_store = get_message_store()
-
-    if not orchestrator:
-        raise HTTPException(status_code=500, detail="Orchestrator not initialized")
-    if not storage:
-        raise HTTPException(status_code=500, detail="Storage not initialized")
-    if not message_store:
-        raise HTTPException(status_code=503, detail="Message store not initialized")
-
     try:
-        approval_id = approval_id_hint
+        return await _refine_approval_core(
+            project_id=project_id,
+            approval_type=approval_type,
+            feedback=request.get("feedback", "") or "",
+            approval_id_hint=request.get("approval_id"),
+            interaction_response=request.get("interaction_response"),
+            expected_data=request.get("expected_data"),
+        )
+    finally:
+        reset_connection_routing_context(routing_token)
 
-        # Resolve approval_id: prefer caller-supplied hint, else look up the
-        # latest pending approval whose subtype/type matches approval_type.
-        # No fallback to the legacy `f"{project_id}_{approval_type}"` ID
-        # convention — current approvals are UUID-based (docs/adr/contexts/orchestration/CONTEXT.md §Approval Id) and
-        # legacy IDs would never match a real pending row.
-        if not approval_id and message_store:
-            try:
-                pending = await message_store.get_pending_approvals_for_project(project_id, limit=10)
-                for pa in pending or []:
-                    pa_type = pa.get("subtype") or pa.get("type")
-                    if pa_type == approval_type:
-                        pa_id = (pa.get("data") or {}).get("approval_id") or pa.get("approval_id")
-                        if pa_id:
-                            approval_id = pa_id
-                            break
-            except Exception:
-                pass
 
-        if not approval_id:
-            raise HTTPException(
-                status_code=404,
-                detail=f"No pending approval found for type {approval_type!r}",
-            )
-
-        # See approve_gate for the marker-race rationale on the locked block:
-        # ensure_workflow_running stamps `_rehydration_approval_id` on the
-        # active_projects dict before spawning the FSM; an unprotected
-        # _reconstruct_project would clobber that marker. Same lock object,
-        # held until refine finishes so concurrent rehydrate / revert /
-        # approve / reject / refine paths serialize against each other.
-        async with orchestrator.projects.get_lock(project_id):
-            project = orchestrator.active_projects.get(project_id)
-            if not project:
-                await _reconstruct_project(project_id, orchestrator, storage, tenant_ctx=None)
-                project = orchestrator.active_projects.get(project_id)
-            if not project:
-                raise HTTPException(status_code=404, detail="Project not found")
-
-            shared_context = project["shared_context"]
-            run_id = project.get("run_id")
-            approval_record = await _load_pending_approval(
-                message_store,
-                orchestrator.pending_approvals,
-                approval_id=approval_id,
-                project_id=project_id,
-                run_id=run_id,
-            )
-            approval_data_existing = approval_record.get("data") or {}
-            if expected_data is not None and (
-                not isinstance(expected_data, dict)
-                or _approval_data_revision({"data": expected_data})
-                != _approval_data_revision(approval_record)
-            ):
-                logger.warning("[APPROVAL] project_id=%s approval_id=%s — stale refine rejected", project_id, approval_id)
-                raise HTTPException(status_code=409, detail="Approval changed; review the current version")
-            gate_node_id = approval_data_existing.get("gate_node_id")
-            if not isinstance(gate_node_id, str) or not gate_node_id.strip():
-                raise HTTPException(
-                    status_code=409,
-                    detail="Approval context is missing gate_node_id",
-                )
-            target_node_id = approval_data_existing.get("refine_target_node_id")
-            feedback = await validate_review_feedback(
-                storage, project_id, approval_data_existing,
-                interaction_response, expected_data, feedback,
-            )
-            orchestrator.update_approval_activity(approval_id)
-
-            # Persist feedback to conversation_history when the caller didn't
-            # already do it. The chat path (intent_router via POST /messages)
-            # appends via `append_user_message` before invocation; the answer
-            # form (POST /refine/{type}) skips that step and arrives here with
-            # the feedback only in the request body.
-            if feedback and not feedback_already_persisted:
-                try:
-                    await shared_context.add_conversation_message(
-                        role="user",
-                        content=feedback,
-                        phase=approval_type or "general",
-                        metadata={"refine_feedback": True},
-                    )
-                except Exception:
-                    pass
-
-            # User-message snapshot so the user can revert to "before my
-            # feedback landed". Mirrors the previous behavior at this point.
-            if feedback:
-                try:
-                    idx = await message_store.get_latest_sequence(project_id) if message_store else 0
-                    await orchestrator.snapshot_manager.create_snapshot(
-                        project_id, shared_context, snap_type="user_message",
-                        label="User message", phase=approval_type,
-                        meta={
-                            "tags": ["user_action", "user_message"],
-                            "conversation_index": idx,
-                            "input_prefill": feedback,
-                        },
-                    )
-                except Exception:
-                    pass
-
-            await _persist_interaction_response(
-                shared_context=shared_context,
-                approval_id=approval_id,
-                approval_type=approval_type,
-                approval_data=approval_data_existing,
-                feedback=feedback,
-                interaction_response=interaction_response,
-            )
-
-            workflow_def = await orchestrator._load_workflow_definition(project)
-            nodes_map = {n["id"]: n for n in workflow_def.get("nodes", [])}
-
-            # Generic refine only applies to approvals minted by an
-            # `approval_gate` node via `WorkflowEngine.build_approval_data`,
-            # which is the only path that stashes `refine_target_node_id`
-            # and produces the {gate_node_id, gate_label, context_snapshot}
-            # payload shape that build_approval_data emits on re-run.
-            #
-            # Deploy approvals are created directly in
-            # `WorkflowEngine._run_deploy_node` with a different payload
-            # (deploy_slug, target_namespace, deploy_mode). Walking back
-            # from gate_node_id="deploy" lands on the upstream `execution`
-            # node, re-runs it, and then overwrites the deploy approval
-            # data with a build_approval_data snapshot that has none of
-            # the deploy_* fields — `Orchestrator._execute_deploy` reads
-            # them as None and ships a broken deploy task.
-            gate_node = nodes_map.get(gate_node_id) if gate_node_id else None
-            is_workflow_approval_gate = bool(
-                gate_node and gate_node.get("type") == "approval_gate"
-            )
-            if not is_workflow_approval_gate:
-                logger.warning(
-                    "[REFINE] approval %s gate=%r type=%r is not a workflow approval_gate; "
-                    "feedback recorded but generic refine skipped",
-                    approval_id, gate_node_id, approval_type,
-                )
-                return {
-                    "response": "Feedback recorded. This approval type cannot be refined generically.",
-                    "updated_data": approval_data_existing,
-                    "approval_id": approval_id,
-                }
-
-            # Backward-compat: approvals created before refine_target_node_id
-            # was stashed don't carry the field. Resolve on demand from the
-            # workflow definition; new gates always populate it.
-            if not target_node_id and gate_node_id:
-                target_node_id = orchestrator.workflow_engine._find_refine_target(
-                    workflow_def, gate_node_id
-                )
-                if target_node_id:
-                    logger.info(
-                        "[REFINE] approval %s: refine_target_node_id resolved on demand to %r",
-                        approval_id, target_node_id,
-                    )
-
-            if not target_node_id:
-                logger.warning(
-                    "[REFINE] approval %s gate=%r has no refine target — feedback recorded but no re-run",
-                    approval_id, gate_node_id,
-                )
-                return {"response": "Feedback recorded", "updated_data": {}}
-
-            target_node = nodes_map.get(target_node_id)
-            if not target_node:
-                logger.warning(
-                    "[REFINE] target_node_id %r not in workflow_def — feedback recorded but no re-run",
-                    target_node_id,
-                )
-                return {"response": "Feedback recorded", "updated_data": {}}
-
-            logger.info(
-                "[REFINE] re-executing node %r for project %s (approval=%s, gate=%s)",
-                target_node_id, project_id, approval_id, gate_node_id,
-            )
-            refine_from_approval = approval_data_existing.get("refine_from_approval")
-            if refine_from_approval is not None:
-                if not isinstance(refine_from_approval, dict):
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Refine approval context is malformed",
-                    )
-                upstream_approval_id = refine_from_approval.get("approval_id")
-                upstream_gate_node_id = refine_from_approval.get("gate_node_id")
-                if not upstream_approval_id or not upstream_gate_node_id:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Refine approval context is incomplete",
-                    )
-                restored = await publish_workflow_approval(
-                    shared_context,
-                    message_store,
-                    {},
-                    approval_id=upstream_approval_id,
-                    project_id=project_id,
-                    run_id=run_id,
-                    gate_node_id=upstream_gate_node_id,
-                )
-                if restored.get("status") != "approved":
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Approved upstream context is unavailable for refine",
-                    )
-            refine_result = await orchestrator.workflow_engine.rerun_refine_path(
-                target_node=target_node,
-                gate_node_id=gate_node_id,
-                project_id=project_id,
-                workflow_def=workflow_def,
-                feedback=feedback,
-            )
-            if refine_result.get("status") != "approved":
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "message": "Refined output failed workflow validation",
-                        "reason": refine_result.get("reason"),
-                        "errors": refine_result.get("errors") or [],
-                    },
-                )
-
-            # Rebuild approval payload via the same helper the engine uses on
-            # initial gate creation — same field shape (including
-            # refine_target_node_id stash), same artifacts source-of-truth.
-            new_approval_data = await orchestrator.workflow_engine.build_approval_data(
-                workflow_def=workflow_def,
-                gate_node_id=gate_node_id,
-                shared_context=shared_context,
-                project_id=project_id,
-                run_id=run_id,
-            )
-            preserve_ontology_history(approval_data_existing, new_approval_data)
-            new_approval_data["refined"] = True
-            new_approval_data["approval_id"] = approval_id
-            if refine_from_approval is not None:
-                new_approval_data["refine_from_approval"] = dict(refine_from_approval)
-
-            persisted = await message_store.update_approval_data_by_approval_id(
-                approval_id,
-                new_approval_data,
-                project_id=project_id,
-                run_id=run_id,
-                gate_node_id=gate_node_id,
-                expected_data=approval_data_existing,
-            )
-            if not persisted:
-                previous_state = refine_result.get("previous_state") or {}
-                authoritative_state = previous_state
-                try:
-                    authoritative = await message_store.get_approval_by_id(approval_id)
-                    current_data = (authoritative or {}).get("data") or {}
-                    current_state = (
-                        orchestrator.workflow_engine._refine_state_from_approval(
-                            target_node,
-                            current_data,
-                            previous_state,
-                        )
-                    )
-                    if current_state:
-                        authoritative_state = current_state
-                except Exception as exc:
-                    logger.warning(
-                        "[REFINE] approval_id=%s - failed to reload CAS winner: %s",
-                        approval_id,
-                        exc,
-                    )
-                await orchestrator.workflow_engine._restore_refine_state(
-                    target_node,
-                    project_id,
-                    authoritative_state,
-                )
-                raise HTTPException(
-                    status_code=409,
-                    detail="Approval was resolved while refinement was running",
-                )
-
-            # Emit `type` derived from the gate's `label` (the same value
-            # `approval_manager.request_approval` uses on initial gate
-            # creation), so refined events look identical to fresh ones in
-            # the FE regardless of which caller path triggered the refine.
-            # The HTTP route passes `approval_type` from the URL ("requirements"),
-            # intent_router passes the stored gate_label ("Review requirements");
-            # taking it from gate_label here makes the emit deterministic.
-            emit_type = new_approval_data.get("gate_label") or approval_type
-
-            orchestrator.pending_approvals[approval_id] = {
-                **approval_record,
-                "data": persisted.get("data") or new_approval_data,
-                "status": "pending",
-            }
-            try:
-                await orchestrator.event_emitter.emit(
-                    "approval_updated",
-                    run_id,
-                    {
-                        "approval_id": approval_id,
-                        "project_id": project_id,
-                        "type": emit_type,
-                        "data": new_approval_data,
-                    },
-                )
-            except Exception as e:
-                logger.warning("[REFINE] approval_updated emit failed: %s", e)
-
-            return {
-                "response": "Refined",
-                "updated_data": new_approval_data,
-                "approval_id": approval_id,
-            }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        import traceback
-        error_details = traceback.format_exc()
-        print(f"❌ ERROR in _refine_approval_core: {error_details}", flush=True)
-        raise HTTPException(status_code=500, detail=f"{str(e)}\n\n{error_details}")
-
+async def _refine_approval_core(*, project_id, approval_type, feedback='',
+                                approval_id_hint=None, feedback_already_persisted=False,
+                                interaction_response=None, expected_data=None):
+    from orchestration.approval_refinement import refine_approval as refine
+    from orchestration.approval_records import ApprovalError
+    try:
+        return await refine(orchestrator=get_orchestrator(), storage=get_storage(),
+            message_store=get_message_store(), project_id=project_id,
+            approval_type=approval_type, feedback=feedback, approval_id_hint=approval_id_hint,
+            feedback_already_persisted=feedback_already_persisted,
+            interaction_response=interaction_response, expected_data=expected_data,
+            persist_interaction=_persist_interaction_response)
+    except ApprovalError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 def _approval_type_for_record(approval_obj: Optional[dict], fallback: str) -> str:
     if not isinstance(approval_obj, dict):
@@ -751,6 +389,7 @@ async def _persist_resolution_interaction_response(
     project_id: str,
     approval_id: str,
     approval_type: str,
+    approval_data: dict,
     approval: ApprovalRequest,
 ) -> None:
     if not isinstance(approval.interaction_response, dict) or not approval.interaction_response:
@@ -763,8 +402,6 @@ async def _persist_resolution_interaction_response(
             approval_id,
         )
         return
-    approval_record = orchestrator.pending_approvals.get(approval_id) or {}
-    approval_data = approval_record.get("data") or {}
     await _persist_interaction_response(
         shared_context=shared_context,
         approval_id=approval_id,
@@ -1002,6 +639,11 @@ async def _reconstruct_project(
         await verify_project_tenant(db_project, tenant_ctx)
     if not db_project:
         raise HTTPException(status_code=404, detail="Project not found")
+
+    if run_id:
+        active = await storage.get_active_run(project_id)
+        if active and active["run_id"] != run_id:
+            raise HTTPException(status_code=409, detail="Approval belongs to an inactive run")
 
     try:
         project = await orchestrator.projects.load_project_to_active(

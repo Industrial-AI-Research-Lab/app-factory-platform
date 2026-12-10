@@ -1,8 +1,10 @@
+import { useTranslation } from '../localization/useTranslation'
 import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import { Settings } from 'lucide-react'
 import { apiFetch } from '../utils_api'
 import { computePopoverPosition } from '../utils/popoverPosition'
+import { maskBrand } from '../utils/brand'
 
 // Position math must run before paint on the client, but useLayoutEffect warns
 // under SSR; fall back to useEffect where there is no DOM.
@@ -20,6 +22,7 @@ const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : use
  * rows clip overflow (for rounded corners), which would otherwise cut it off.
  */
 export default function EventModelCog({ event }) {
+  const t = useTranslation()
   const model = event?._model || ''
   const server = event?._server || ''
   const callId = event?._modelCallId || ''
@@ -77,9 +80,9 @@ export default function EventModelCog({ event }) {
         ref={btnRef}
         type="button"
         onClick={(e) => { e.stopPropagation(); setPos(null); setOpen((o) => !o) }}
-        className="text-slate-500 hover:text-slate-300 p-0.5 rounded"
-        title="Model & config"
-        aria-label="Model and config"
+        className="text-ash hover:text-ink p-0.5 rounded"
+        title={t('projectsUi.eventModelCog.modelConfig')}
+        aria-label={t('projectsUi.eventModelCog.modelAndConfig')}
       >
         <Settings className="w-3.5 h-3.5" />
       </button>
@@ -88,34 +91,34 @@ export default function EventModelCog({ event }) {
           <div className="fixed inset-0 z-40" onClick={(e) => { e.stopPropagation(); setOpen(false) }} />
           <div
             ref={panelRef}
-            className="fixed z-50 w-72 rounded-lg border border-slate-700 bg-slate-900 shadow-xl p-3 text-xs text-slate-300 space-y-2"
+            className="fixed z-50 w-72 rounded-lg border border-hairline bg-paper shadow-xl p-3 text-xs text-graphite space-y-2"
             style={pos ? { top: pos.top, left: pos.left } : { top: 0, left: 0, visibility: 'hidden' }}
             onClick={(e) => e.stopPropagation()}
           >
             {model ? (
               <div>
-                <div className="text-slate-500">model</div>
-                <div className="font-mono text-slate-200 break-all">{model}</div>
+                <div className="text-ash">{t('projectsUi.eventModelCog.model')}</div>
+                <div className="font-mono text-ink break-all">{model}</div>
                 {reasoning && (
-                  <div className="text-slate-400 mt-0.5">reasoning: <span className="font-mono">{reasoning}</span></div>
+                  <div className="text-ash mt-0.5">{t('projectsUi.eventModelCog.reasoning')}{' '}<span className="font-mono">{reasoning}</span></div>
                 )}
               </div>
             ) : (
-              <div className="text-slate-500">no model recorded for this row</div>
+              <div className="text-ash">{t('projectsUi.eventModelCog.noModelRecordedForThisRow')}</div>
             )}
             {agentId && (
               <div className="flex items-center justify-between gap-2">
-                <span className="font-mono text-slate-300 truncate">{event._agentLabel || agentId}</span>
-                <a href={editAgent} target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:underline whitespace-nowrap">Edit agent</a>
+                <span className="font-mono text-graphite truncate">{maskBrand(event._agentLabel) || agentId}</span>
+                <a href={editAgent} target="_blank" rel="noopener noreferrer" className="text-info hover:underline whitespace-nowrap">{t('projectsUi.eventModelCog.editAgent')}</a>
               </div>
             )}
             {server && (
-              <div className="border-t border-slate-700 pt-2">
+              <div className="border-t border-hairline pt-2">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-slate-300 truncate">{server}</span>
-                  <a href={editServer} target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:underline whitespace-nowrap">{isA2A ? 'Edit A2A' : 'Edit MCP'}</a>
+                  <span className="font-mono text-graphite truncate">{maskBrand(server)}</span>
+                  <a href={editServer} target="_blank" rel="noopener noreferrer" className="text-info hover:underline whitespace-nowrap">{isA2A ? t('projectsUi.eventModelCog.editA2a') : t('projectsUi.eventModelCog.editMcp')}</a>
                 </div>
-                {event._address && <div className="font-mono text-slate-500 break-all mt-0.5">{event._address}</div>}
+                {event._address && <div className="font-mono text-ash break-all mt-0.5">{maskBrand(event._address)}</div>}
               </div>
             )}
           </div>

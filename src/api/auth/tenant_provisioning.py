@@ -117,7 +117,7 @@ async def _get_tenant_clones(storage, kind: str, tenant_id: str) -> list[dict[st
         ]
 
     if kind == "workflows":
-        docs = await storage.get_workflow_definitions(tenant_id=None)
+        docs = await storage.get_workflow_definitions()
         normalized = [_normalize_doc(doc) for doc in docs]
         return [
             doc

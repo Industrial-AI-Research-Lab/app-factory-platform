@@ -3,6 +3,9 @@ import { apiFetch, formatApiDetail } from '../utils_api'
 import { dockerfileSelectionFromAnalyze } from '../utils/mcpZipDockerfileSelection'
 import { suggestServerIdFromZipFilename } from '../utils/mcpZipServerId'
 import { notify } from '../utils_notify'
+import { maskBrand } from '../utils/brand.js'
+import { useActionTranslation } from '../localization/useActionTranslation'
+import { useTranslation } from '../localization/useTranslation'
 
 const TERMINAL_BUILD_STATUSES = new Set(['ready', 'build_failed', 'smoke_failed'])
 
@@ -60,6 +63,8 @@ function buildPayloadValid({ serverId, selectedDockerfile, mode, containerPort, 
 export { suggestServerIdFromZipFilename } from '../utils/mcpZipServerId'
 
 export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } = {}) {
+  const t = useActionTranslation()
+  const renderT = useTranslation()
   const [zipFile, setZipFile] = useState(null)
   const [serverId, setServerId] = useState('')
   const [containerPort, setContainerPort] = useState('')
@@ -90,7 +95,7 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
 
   const zipDiscoverPayload = useCallback(
     (overrides = {}) => {
-      const resolvedMode = overrides.mode || mode || 'streamable-http'
+      const resolvedMode = (overrides.mode ?? mode) || 'streamable-http'
       const imageTag = overrides.image || buildStatus?.image_tag || previewImageTag || ''
       return {
         server_id: String(overrides.server_id ?? serverId).trim(),
@@ -155,11 +160,11 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
       const data = await res.json()
       setBuiltImages(Array.isArray(data.images) ? data.images : [])
     } catch (err) {
-      notify({ title: 'Built images', message: err.message, variant: 'error', ttl: 6000 })
+      notify({ title: t('adminUi.hooks.builtImages'), message: err.message, variant: 'error', ttl: 6000 })
     } finally {
       setImagesLoading(false)
     }
-  }, [])
+  }, [t])
 
   const pollBuildStatus = useCallback(async (uid, jid, sid) => {
     const q = new URLSearchParams({ job_id: jid })
@@ -210,17 +215,17 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
             )
             const tools = st.discover_tool_count ?? 0
             notify({
-              title: 'MCP image ready',
+              title: t('adminUi.hooks.mcpImageReady'),
               message: st.image_tag
-                ? `${st.image_tag} (${tools} tools)`
-                : 'Build and smoke discover completed',
+                ? t('adminUi.hooks.tools', { image_tag: st.image_tag, tools })
+                : t('adminUi.hooks.buildAndSmokeDiscoverCompleted'),
               variant: 'success',
               ttl: 6000,
             })
             fetchBuiltImages()
           } else {
             notify({
-              title: 'MCP build failed',
+              title: t('adminUi.hooks.mcpBuildFailed'),
               message: st.error || st.status,
               variant: 'error',
               ttl: 8000,
@@ -239,12 +244,12 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
       }
     }
     tick()
-  }, [clearPoll, fetchBuiltImages, pollBuildStatus, zipDiscoverPayload])
+  }, [clearPoll, fetchBuiltImages, pollBuildStatus, zipDiscoverPayload, t])
 
   const analyzeZip = useCallback(async (uid) => {
     const uidUse = uid || uploadId
     if (!uidUse) {
-      setError('Upload the ZIP first, then scan for Dockerfiles')
+      setError(t('adminUi.hooks.uploadTheZipFirstThenScanFor'))
       return false
     }
     const gen = uploadGenRef.current
@@ -283,10 +288,10 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
       setPhase('analyzed')
       const count = list.length
       notify({
-        title: 'Dockerfile scan complete',
+        title: t('adminUi.hooks.dockerfileScanComplete'),
         message: selection.autoSelected
-          ? `Auto-selected ${selection.selectedPath} (only Dockerfile in archive). Set mode and build.`
-          : `${count} candidate(s) — pick one and set mode/port manually`,
+          ? t('adminUi.hooks.autoSelectedOnlyDockerfileInArchiveSet', { selectedPath: selection.selectedPath })
+          : t('adminUi.hooks.candidateSPickOneAndSetMode', { count }),
         variant: 'success',
         ttl: 5000,
       })
@@ -295,7 +300,7 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
       if (gen === uploadGenRef.current) {
         setError(err.message)
         setPhase('uploaded')
-        notify({ title: 'Analyze failed', message: err.message, variant: 'error', ttl: 7000 })
+        notify({ title: t('adminUi.hooks.analyzeFailed'), message: err.message, variant: 'error', ttl: 7000 })
       }
       return false
     } finally {
@@ -303,17 +308,17 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
         setBusy(false)
       }
     }
-  }, [uploadId, mode, previewImageTag])
+  }, [uploadId, mode, previewImageTag, t])
 
   const uploadZip = useCallback(async (fileOverride, { autoScan = false, serverIdOverride = '' } = {}) => {
     const file = fileOverride || zipFile
     const sid = String(serverIdOverride || serverId).trim()
     if (!sid) {
-      setError('Server ID is required before upload')
+      setError(t('adminUi.hooks.serverIdIsRequiredBeforeUpload'))
       return false
     }
     if (!file) {
-      setError('Choose a .zip file first')
+      setError(t('adminUi.hooks.chooseAZipFileFirst'))
       return false
     }
     const gen = ++uploadGenRef.current
@@ -354,8 +359,8 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
       onSyncDiscoverRef.current?.({ server_id: resolvedSid, mode: mode || '', image: previewImageTag || '' })
       setPhase('uploaded')
       notify({
-        title: 'ZIP uploaded',
-        message: autoScan ? 'Scanning for Dockerfiles…' : 'Click Scan Dockerfiles or wait for auto-scan',
+        title: t('adminUi.hooks.zipUploaded'),
+        message: autoScan ? t('adminUi.hooks.scanningForDockerfiles') : t('adminUi.hooks.clickScanDockerfilesOrWaitForAuto'),
         variant: 'success',
         ttl: 3500,
       })
@@ -367,7 +372,7 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
       if (gen === uploadGenRef.current) {
         setError(err.message)
         setPhase('idle')
-        notify({ title: 'Upload failed', message: err.message, variant: 'error', ttl: 7000 })
+        notify({ title: t('adminUi.hooks.uploadFailed'), message: err.message, variant: 'error', ttl: 7000 })
       }
       return false
     } finally {
@@ -376,16 +381,16 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
         setBusy(false)
       }
     }
-  }, [zipFile, serverId, clearPoll])
+  }, [zipFile, serverId, clearPoll, t])
 
   const handleFileSelected = useCallback(async (file) => {
     if (!file) return
     if (isZipBuildInFlight(buildStatus)) {
-      setError('Cannot replace ZIP while build or smoke is in progress')
+      setError(t('adminUi.hooks.cannotReplaceZipWhileBuildOrSmoke'))
       return
     }
     if (!String(file.name || '').toLowerCase().endsWith('.zip')) {
-      setError('Only .zip archives are supported')
+      setError(t('adminUi.hooks.onlyZipArchivesAreSupported'))
       return
     }
     setZipFile(file)
@@ -394,23 +399,23 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
     setServerId(sid)
     onSyncDiscoverRef.current?.({ server_id: sid, mode: '', image: '' })
     await uploadZip(file, { autoScan: true, serverIdOverride: sid })
-  }, [uploadZip, buildStatus])
+  }, [uploadZip, buildStatus, t])
 
   const discoverDockerfile = useCallback(() => {
     if (!uploadId) {
-      setError('Upload the ZIP first (set Server ID, then choose the .zip file)')
+      setError(t('adminUi.hooks.uploadTheZipFirstSetServerId'))
       return Promise.resolve(false)
     }
     return analyzeZip()
-  }, [analyzeZip, uploadId])
+  }, [analyzeZip, uploadId, t])
 
   const startBuild = useCallback(async () => {
     if (busy || pollRef.current) {
-      setError('A build is already in progress for this package')
+      setError(t('adminUi.hooks.aBuildIsAlreadyInProgressFor'))
       return
     }
     if (isZipBuildInFlight(buildStatus)) {
-      setError('A build or smoke test is still running for this package')
+      setError(t('adminUi.hooks.aBuildOrSmokeTestIsStill'))
       return
     }
     if (!buildPayloadValid({
@@ -420,11 +425,11 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
       containerPort,
       endpointPath,
     })) {
-      setError('Fill Server ID, pick a Dockerfile, mode, and (for HTTP) port + path')
+      setError(t('adminUi.hooks.fillServerIdPickADockerfileMode'))
       return
     }
     if (isCandidateBuildBlocked(candidates, selectedDockerfile)) {
-      setError('Selected Dockerfile is blocked by preflight')
+      setError(t('adminUi.hooks.selectedDockerfileIsBlockedByPreflight'))
       return
     }
     const gen = uploadGenRef.current
@@ -460,7 +465,7 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
         const detail = formatApiDetail(e.detail) || `Build failed (${res.status})`
         if (res.status === 409) {
           setError(detail)
-          notify({ title: 'Build already running', message: detail, variant: 'warning', ttl: 6000 })
+          notify({ title: t('adminUi.hooks.buildAlreadyRunning'), message: detail, variant: 'warning', ttl: 6000 })
           return
         }
         throw new Error(detail)
@@ -471,7 +476,7 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
       setPhase('building')
       startPolling(uploadId, data.job_id, serverId.trim())
       notify({
-        title: 'Build started',
+        title: t('adminUi.hooks.buildStarted'),
         message: data.image_tag || '',
         variant: 'info',
         ttl: 4000,
@@ -482,7 +487,7 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
         setBusy(false)
       }
       setError(err.message)
-      notify({ title: 'Build failed', message: err.message, variant: 'error', ttl: 7000 })
+      notify({ title: t('adminUi.hooks.buildFailed'), message: err.message, variant: 'error', ttl: 7000 })
     }
   }, [
     busy,
@@ -496,7 +501,7 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
     candidates,
     startPolling,
     zipDiscoverPayload,
-  ])
+  t])
 
   const deleteBuiltImage = useCallback(async (docId) => {
     if (!docId) return
@@ -511,25 +516,25 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
         throw new Error(formatApiDetail(e.detail) || `Delete failed (${res.status})`)
       }
       await fetchBuiltImages()
-      notify({ title: 'Image deleted', variant: 'success', ttl: 3000 })
+      notify({ title: t('adminUi.hooks.imageDeleted'), variant: 'success', ttl: 3000 })
     } catch (err) {
-      notify({ title: 'Delete failed', message: err.message, variant: 'error', ttl: 7000 })
+      notify({ title: t('adminUi.hooks.deleteFailed'), message: err.message, variant: 'error', ttl: 7000 })
       throw err
     } finally {
       setBusy(false)
     }
-  }, [fetchBuiltImages])
+  }, [fetchBuiltImages, t])
 
   const copyBuildLog = useCallback(async () => {
     const text = buildLog || ''
     if (!text) return
     try {
-      await navigator.clipboard.writeText(text)
-      notify({ title: 'Log copied', variant: 'success', ttl: 2000 })
+      await navigator.clipboard.writeText(maskBrand(text))
+      notify({ title: t('adminUi.hooks.logCopied'), variant: 'success', ttl: 2000 })
     } catch {
-      notify({ title: 'Copy failed', message: 'Clipboard not available', variant: 'warning', ttl: 4000 })
+      notify({ title: t('adminUi.hooks.copyFailed'), message: t('adminUi.hooks.clipboardNotAvailable'), variant: 'warning', ttl: 4000 })
     }
-  }, [buildLog])
+  }, [buildLog, t])
 
   const resetWizard = useCallback(() => {
     uploadGenRef.current += 1
@@ -555,11 +560,6 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
     setBuildLog('')
   }, [clearPoll])
 
-  const getConnectPayload = useCallback(
-    () => zipDiscoverPayload(),
-    [zipDiscoverPayload],
-  )
-
   return {
     zipFile,
     serverId,
@@ -573,11 +573,11 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
     uploadId,
     phase,
     statusHint: (() => {
-      if (busy && phase === 'analyzing') return 'Scanning archive for Dockerfiles…'
-      if (uploading) return 'Uploading and extracting ZIP on API host…'
-      if (zipFile && !uploadId) return 'ZIP selected — uploading…'
+      if (busy && phase === 'analyzing') return renderT('adminUi.mcpZipScanHint')
+      if (uploading) return renderT('adminUi.mcpZipUploadHint')
+      if (zipFile && !uploadId) return renderT('adminUi.mcpZipSelectedHint')
       if (uploadId && !candidates.length && phase === 'uploaded') {
-        return 'Uploaded. Click Scan Dockerfiles if the list is still empty.'
+        return renderT('adminUi.mcpZipUploadedHint')
       }
       return ''
     })(),
@@ -609,6 +609,6 @@ export default function useMcpZipBuild({ onWizardReset, onSyncDiscoverFromZip } 
     deleteBuiltImage,
     copyBuildLog,
     resetWizard,
-    getConnectPayload,
+    getConnectPayload: zipDiscoverPayload,
   }
 }

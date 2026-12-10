@@ -1,10 +1,12 @@
+import { useTranslation } from '../../localization/useTranslation'
 import { memo } from 'react'
-import { getBezierPath, EdgeLabelRenderer } from 'reactflow'
+import { BaseEdge, getBezierPath, EdgeLabelRenderer } from '@xyflow/react'
+import { paletteCss as palette } from '../../theme/palette'
 
 const EDGE_STYLES = {
-  approved: { stroke: '#22c55e', strokeDasharray: 'none', label: 'approved', labelBg: '#166534' },
-  rejected: { stroke: '#ef4444', strokeDasharray: '6 3', label: 'rejected', labelBg: '#991b1b' },
-  default:  { stroke: '#64748b', strokeDasharray: 'none', label: '', labelBg: '#334155' },
+  approved: { stroke: palette.success, strokeDasharray: 'none', label: 'workflowUi.flow.approved', labelBg: palette['success-soft'] },
+  rejected: { stroke: palette.danger, strokeDasharray: '6 3', label: 'workflowUi.flow.rejected', labelBg: palette['danger-soft'] },
+  default:  { stroke: palette.ash, strokeDasharray: 'none', label: '', labelBg: palette.mist },
 }
 
 function ConditionalEdge({
@@ -18,7 +20,9 @@ function ConditionalEdge({
   data,
   markerEnd,
   selected,
+  interactionWidth,
 }) {
+  const t = useTranslation()
   const condition = data?.condition || 'default'
   const style = EDGE_STYLES[condition] || EDGE_STYLES.default
 
@@ -33,13 +37,13 @@ function ConditionalEdge({
 
   return (
     <>
-      <path
+      <BaseEdge
         id={id}
-        className="react-flow__edge-path"
-        d={edgePath}
+        path={edgePath}
         markerEnd={markerEnd}
+        interactionWidth={interactionWidth}
         style={{
-          stroke: selected ? '#fff' : style.stroke,
+          stroke: selected ? palette.ink : style.stroke,
           strokeWidth: selected ? 2.5 : 2,
           strokeDasharray: style.strokeDasharray,
           transition: 'stroke 0.2s',
@@ -56,10 +60,10 @@ function ConditionalEdge({
             className="nodrag nopan"
           >
             <span
-              className="text-[10px] font-medium px-1.5 py-0.5 rounded"
+              className="text-xs font-medium px-1.5 py-0.5 rounded"
               style={{ backgroundColor: style.labelBg, color: style.stroke }}
             >
-              {style.label}
+              {t(style.label)}
             </span>
           </div>
         </EdgeLabelRenderer>

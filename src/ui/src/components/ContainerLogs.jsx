@@ -1,8 +1,13 @@
+import { useTranslation } from '../localization/useTranslation'
+import { useErrorMessage } from '../localization/useErrorMessage'
 import { useState, useEffect, useRef } from 'react'
-import { apiFetch, apiUrl } from '../utils_api'
+import { apiFetch, apiUrl, createApiError } from '../utils_api'
 import { Terminal, RefreshCw, ChevronDown, ChevronUp } from 'lucide-react'
+import { maskBrand } from '../utils/brand'
 
 export default function ContainerLogs({ projectId, environmentId }) {
+  const t = useTranslation()
+  const errorMessage = useErrorMessage()
   const [logs, setLogs] = useState('')
   const [error, setError] = useState(null)
   const [loading, setLoading] = useState(false)
@@ -39,17 +44,17 @@ export default function ContainerLogs({ projectId, environmentId }) {
       if (response.ok) {
         setLogs(data.logs || '')
         if (data.error) {
-          setError(data.error)
+          setError({ message: data.error, code: data.code, params: data.params })
         }
         console.log(`✅ ContainerLogs: Logs updated, length=${data.logs?.length || 0}`)
       } else {
         const errorMsg = data.error || 'Failed to fetch logs'
-        setError(errorMsg)
+        setError(createApiError(response.status, { ...data, detail: data.detail ?? data.error }, errorMsg))
         console.error(`❌ ContainerLogs: Error - ${errorMsg}`)
       }
     } catch (err) {
       const errorMsg = err.message || 'Network error'
-      setError(errorMsg)
+      setError(err)
       console.error(`❌ ContainerLogs: Exception - ${errorMsg}`, err)
     } finally {
       setLoading(false)
@@ -111,13 +116,13 @@ export default function ContainerLogs({ projectId, environmentId }) {
   }
 
   return (
-    <div className="bg-slate-800 rounded-lg overflow-hidden">
+    <div className="bg-paper border border-hairline rounded-lg overflow-hidden">
       {/* Header */}
-      <div className="flex items-center justify-between p-4 border-b border-slate-700">
+      <div className="flex items-center justify-between p-4 border-b border-hairline">
         <div className="flex items-center gap-2">
-          <Terminal className="w-5 h-5 text-blue-400" />
-          <h3 className="text-lg font-semibold text-slate-100">Container Logs</h3>
-          <span className="text-xs text-slate-400 font-mono bg-slate-700 px-2 py-1 rounded">
+          <Terminal className="w-5 h-5 text-info" />
+          <h3 className="text-lg font-semibold text-ink">{t('projectsUi.containerLogs.containerLogs')}</h3>
+          <span className="text-xs text-ash font-mono bg-mist px-2 py-1 rounded">
             {environmentId}
           </span>
         </div>
@@ -127,26 +132,28 @@ export default function ContainerLogs({ projectId, environmentId }) {
             onClick={toggleAutoRefresh}
             className={`flex items-center gap-1 px-3 py-1 rounded text-sm ${
               autoRefresh 
-                ? 'bg-green-600 hover:bg-green-700 text-white' 
-                : 'bg-slate-700 hover:bg-slate-600 text-slate-300'
+                ? 'bg-ink hover:bg-ink-hover text-ink-fg'
+                : 'bg-paper border border-control-line hover:bg-mist-soft text-graphite'
             }`}
           >
             <RefreshCw className={`w-4 h-4 ${autoRefresh ? 'animate-spin' : ''}`} />
-            Auto-refresh {autoRefresh ? 'ON' : 'OFF'}
+            {t('projectsUi.containerLogs.autoRefresh')}{' '}{autoRefresh ? t('projectsUi.containerLogs.on') : t('projectsUi.containerLogs.off')}
           </button>
           
           <button
             onClick={fetchLogs}
             disabled={loading}
-            className="flex items-center gap-1 bg-slate-700 hover:bg-slate-600 text-slate-300 px-3 py-1 rounded text-sm"
+            className="flex items-center gap-1 bg-paper border border-hairline hover:bg-mist-soft text-graphite px-3 py-1 rounded text-sm"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
+            {t('projectsUi.projects.refresh')}
           </button>
 
           <button
             onClick={() => setIsCollapsed(!isCollapsed)}
-            className="flex items-center gap-1 bg-slate-700 hover:bg-slate-600 text-slate-300 px-3 py-1 rounded text-sm"
+            aria-label={t(isCollapsed ? 'projectMisc.logs.expand' : 'projectMisc.logs.collapse')}
+            aria-expanded={!isCollapsed}
+            className="flex items-center gap-1 bg-paper border border-hairline hover:bg-mist-soft text-graphite px-3 py-1 rounded text-sm"
           >
             {isCollapsed ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
           </button>
@@ -157,24 +164,21 @@ export default function ContainerLogs({ projectId, environmentId }) {
       {!isCollapsed && (
         <div className="p-4">
           {error && (
-            <div className="bg-red-900/20 border border-red-700 rounded p-3 mb-3">
-              <p className="text-sm text-red-300">{error}</p>
+            <div role="alert" className="bg-danger-soft border border-danger-line rounded p-3 mb-3 text-danger">
+              <p className="text-sm">{errorMessage(error, 'projectMisc.logs.failed')}</p>
+              {error.message && <details><summary>{t('common.technicalDetails')}</summary>{maskBrand(error.message)}</details>}
             </div>
           )}
 
-          <div className="bg-slate-900 rounded-lg p-4 max-h-96 overflow-y-auto font-mono text-xs">
+          <div className="bg-mist-soft rounded-lg p-4 max-h-96 overflow-y-auto font-mono text-xs">
             {logs ? (
-              <pre className="text-slate-300 whitespace-pre-wrap">{logs}</pre>
+              <pre className="text-graphite whitespace-pre-wrap">{maskBrand(logs)}</pre>
             ) : (
-              <p className="text-slate-500 text-center py-4">
-                {loading ? 'Loading logs...' : 'No logs available'}
+              <p className="text-ash text-center py-4">
+                {loading ? t('projectsUi.containerLogs.loadingLogs') : t('projectsUi.containerLogs.noLogsAvailable')}
               </p>
             )}
             <div ref={logsEndRef} />
-          </div>
-
-          <div className="mt-2 text-xs text-slate-500 text-right">
-            Tip: Run <code className="bg-slate-700 px-1 rounded">cu log {environmentId}</code> on host to view logs directly
           </div>
         </div>
       )}

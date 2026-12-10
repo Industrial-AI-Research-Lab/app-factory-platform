@@ -21,6 +21,7 @@ from api.auth.middleware import require_role
 from api.auth.tenant_context import TenantContext, get_tenant_context
 from api.deps import get_storage
 from api.runtime_sync import sync_runtime_after_config_change
+from api.secret_config_route import SecretConfigRoute
 from config.bundle_service import (
     BundleError,
     apply_import,
@@ -35,6 +36,7 @@ router = APIRouter(
     prefix="/api/admin/config-bundle",
     tags=["admin", "config-bundle"],
     dependencies=[Depends(require_role("tenant_admin"))],
+    route_class=SecretConfigRoute,
 )
 
 
@@ -79,7 +81,9 @@ async def dry_run_config_bundle(
     _ensure_scope_allowed(ctx, body.target_tenant_id, action="dry-run")
     storage = _storage_or_fail()
     try:
-        return await dry_run_import(storage, body.bundle, body.target_tenant_id)
+        return await dry_run_import(
+            storage, body.bundle, body.target_tenant_id, writer_is_root=ctx.is_root,
+        )
     except BundleError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -98,6 +102,7 @@ async def apply_config_bundle(
             body.bundle,
             body.target_tenant_id,
             actor_id=ctx.user_id,
+            writer_is_root=ctx.is_root,
         )
     except BundleError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

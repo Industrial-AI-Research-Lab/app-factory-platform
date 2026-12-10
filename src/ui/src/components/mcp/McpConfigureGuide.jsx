@@ -1,34 +1,31 @@
 import { FileJson, Search } from 'lucide-react'
+import { PRODUCT_NAME } from '../../utils/brand'
+import { useTranslation } from '../../localization/useTranslation'
 
 export default function McpConfigureGuide() {
+  const t = useTranslation()
   return (
     <div className="grid gap-3 md:grid-cols-2 mb-5">
-      <div className="rounded-lg border border-slate-600 bg-slate-800/80 p-4">
+      <div className="rounded-lg border border-hairline bg-paper p-4">
         <div className="flex items-center gap-2 mb-2">
-          <Search className="w-4 h-4 text-blue-400 shrink-0" />
-          <h3 className="text-sm font-semibold text-slate-100">Server discovery (step by step)</h3>
+          <Search className="w-4 h-4 text-info shrink-0" />
+          <h3 className="text-sm font-semibold text-ink">{t('adminUi.serverDiscoveryStepByStep')}</h3>
         </div>
-        <p className="text-xs text-slate-400 leading-relaxed">
-          For <strong className="text-slate-300">one new MCP server</strong>: enter connection settings, run
-          {' '}<strong className="text-slate-300">Discover Tools</strong>, select tools, then{' '}
-          <strong className="text-slate-300">Import Selected</strong>. AppFactory saves tools in the database and
-          updates tenant mcp.json. Use the small JSON box here only to <strong className="text-slate-300">fill the form</strong>
-          {' '}(paste from your local Cursor file) — it does not save to the tenant by itself.
+        <p className="text-xs text-ash leading-relaxed">
+          {t('adminUi.for')} <strong className="text-graphite">{t('adminUi.oneNewMcpServer')}</strong>{t('adminUi.enterConnectionSettingsRun')}
+          {' '}<strong className="text-graphite">{t('adminUi.discoverTools')}</strong>{t('adminUi.selectToolsThen')}{' '}
+          <strong className="text-graphite">{t('adminUi.importSelected')}</strong>. {PRODUCT_NAME} {t('adminUi.savesToolsInTheDatabaseAndUpdates')} <strong className="text-graphite">{t('adminUi.fillTheForm')}</strong>
+          {' '}{t('adminUi.pasteFromYourLocalCursorFileIt')}
         </p>
       </div>
-      <div className="rounded-lg border border-slate-600 bg-slate-800/80 p-4">
+      <div className="rounded-lg border border-hairline bg-paper p-4">
         <div className="flex items-center gap-2 mb-2">
-          <FileJson className="w-4 h-4 text-amber-300 shrink-0" />
-          <h3 className="text-sm font-semibold text-slate-100">Tenant mcp.json (bulk sync)</h3>
+          <FileJson className="w-4 h-4 text-warning shrink-0" />
+          <h3 className="text-sm font-semibold text-ink">{t('adminUi.tenantMcpJsonBulkSync')}</h3>
         </div>
-        <p className="text-xs text-slate-400 leading-relaxed">
-          The editor below is the <strong className="text-slate-300">saved tenant configuration</strong> (like Cursor&apos;s
-          mcp.json). <strong className="text-slate-300">Save tenant JSON</strong> syncs Mongo: new servers are discovered and
-          imported; existing servers are left as-is (no rediscovery). Only edit{' '}
-          <code className="text-slate-300">tools</code> / <code className="text-slate-300">disabledTools</code> when you
-          mean to enable or disable tools, or to remove a tool from the list. Renaming a tool (swap one name for
-          another in the same save) is not supported — remove the old name and Save, then add via Discover.
-          Invalid tool names are normalized automatically.
+        <p className="text-xs text-ash leading-relaxed">
+          {t('adminUi.theEditorBelowIsThe')} <strong className="text-graphite">{t('adminUi.savedTenantConfiguration')}</strong> {t('adminUi.likeCursorSMcpJson')} <strong className="text-graphite">{t('adminUi.saveTenantJson')}</strong> {t('adminUi.syncsMongoNewServersAreDiscoveredAnd')}{' '}
+          <code className="text-graphite">tools</code> / <code className="text-graphite">disabledTools</code> {t('adminUi.whenYouMeanToEnableOrDisable')}
         </p>
       </div>
     </div>

@@ -1,11 +1,15 @@
+import { useTranslation } from '../../localization/useTranslation'
 import { useState, useEffect, useRef } from 'react'
 import { Link } from 'react-router-dom'
 import { X, ExternalLink, ChevronDown, ChevronRight } from 'lucide-react'
+import { maskBrand } from '../../utils/brand'
 import ChipInput from '../ChipInput'
 import A2aNodeFields from './A2aNodeFields'
 import ToolNodeFields from './ToolNodeFields'
 import MapNodeFields from './MapNodeFields'
-import Editor from '@monaco-editor/react'
+import { FieldErrors, FieldLabel } from './panelFields'
+import { inputClass } from './inputClass'
+import Editor from '../../localization/LocalizedCodeEditor'
 import {
   FULL_CONTEXT_READS_TOKEN,
   READ_KEY_SUGGESTIONS,
@@ -16,7 +20,14 @@ import {
   normalizeContractKeyList,
   withoutKeys,
 } from '../../utils/workflow_serializer'
-import { getNodeValidationIssues } from '../../utils/workflow_validation'
+import { getNodeValidationIssues, issuesForField } from '../../utils/workflow_validation'
+import {
+  DESCRIPTION_ROWS_DEFAULT,
+  PANEL_WIDTH_DEFAULT,
+  PANEL_WIDTH_MAX,
+  PANEL_WIDTH_MIN,
+  clampPanelWidth,
+} from '../../utils/workflowBuilderLayout'
 
 const NODE_TYPE_FIELDS = {
   start: [],
@@ -30,90 +41,19 @@ const NODE_TYPE_FIELDS = {
   // handled by the dedicated A2aNodeFields block (those are dicts, not phase string keys).
   a2a_agent: ['label', 'description'],
   validator: ['label', 'checks'],
-  // phase_label, operation, server, binding, reads and writes live in ToolNodeFields:
-  // here the label is the display name, not a copy of the phase label.
+  // Unlike phase, tool and map nodes keep label as the display name; their phase_label is edited in ToolNodeFields / MapNodeFields.
   tool: ['label', 'description'],
-  // A map node always picks its agent directly; phase_label and the map
-  // settings live in MapNodeFields so the label stays the display name.
-  map: ['label', 'description', 'agent_type', 'reads', 'writes', 'task_type'],
+  // No agent_selection: a map node always selects its agent directly.
+  map: ['label', 'description', 'agent_type', 'reads'],
 }
 
 const TOOL_NODE_FORM_FIELDS = ['phase_label', 'operation', 'server', 'binding', 'reads', 'writes']
 const MAP_NODE_FORM_FIELDS = [
-  'phase_label', 'agent_selection', 'items_from', 'item_key', 'batch_size', 'concurrency',
-  'max_item_attempts', 'item_checks',
+  'phase_label', 'agent_selection', 'items_from', 'item_key', 'task_type', 'binding', 'batch_size',
+  'concurrency', 'max_item_attempts', 'writes', 'item_checks',
 ]
 
 const AGENT_SELECTION_OPTIONS = ['auction', 'direct']
-
-// ⓘ popover copy. Plain-words explanations of what the runtime really does
-// with each field — keep them jargon-free ("hire", "save key", not
-// "delegate_to_agent tool exposure").
-const FIELD_HINTS = {
-  phase_label:
-    "The phase's name. It shows on the canvas and in run progress, and each agent lists which phases it may join — that list is matched against this name. Required when you pick the agent yourself.",
-  description:
-    "Tell the agent what to do here, in plain words — this becomes its task. In auction mode bidding agents also read it to judge fit. With a hand-picked agent you may leave it empty: the agent then works from its own system prompt plus the previous phase's output.",
-  agent_selection:
-    'How the worker is chosen. Auction: every eligible agent looks at the task and the best fit wins. Direct: you pick the agent yourself, no contest.',
-  agent_type:
-    'The agent that runs this phase.',
-  task_type:
-    'A short machine name for this kind of work (e.g. gather_requirements). Bookkeeping: stamped on the task, shown in logs, and read by auction bidders. Empty = the node id is used.',
-  writes:
-    "Where this phase's result is stored so later phases can read it.",
-  can_delegate:
-    'Let this phase\'s agent hire other agents as helpers mid-task. Who it may hire is configured on the agent itself, not here.',
-  max_retries:
-    'Total attempts this phase gets before the workflow gives up — the first run counts. Empty = 3.',
-  node_id:
-    'Internal name of this node — how logs, error messages and saved workflow files refer to it. Fixed at creation.',
-  output_schema:
-    'JSON Schema describing the expected output of this phase. The agent must return an object matching this shape.',
-  checks:
-    'Deterministic format checks run against the shared project context. Array of {key, kind: "structural"|"json_schema", …} objects — all must pass to take the approved/default edge; any failure takes the rejected edge with feedback for the retrying phase.',
-  item_checks:
-    'Checks on each item answer, like a validator\'s. Array of {key, kind: "json_schema"|"value_relation", …}; key is "item" (the answer) or "item.<path>", and "map_item" names the input item. A failing item is retried with the failure as feedback.',
-  max_reject_retries:
-    'How many times this validator may reject and send the work back before the run gives up and fails. Bounds wasted retries below the workflow-wide iteration limit. Empty = no per-validator limit (only the workflow limit applies). 0 = fail on the first rejection.',
-  reviewers:
-    'Delegation reviewer config: per-target human or critic review wrapped around delegate_to_agent. Shape: {"targets": {"agent_id": {"human": "post"}}}.',
-  interaction_schema:
-    'Custom form definition for this approval gate. Lets reviewers take structured actions (remove tasks, add feedback) instead of a free-form approve/reject.',
-}
-
-function FieldLabel({ text, hint }) {
-  return (
-    <div className="relative mb-1 flex items-center gap-1.5">
-      <label className="block text-xs font-medium text-slate-400">{text}</label>
-      {hint && (
-        <span className="group inline-flex">
-          <span
-            tabIndex={0}
-            className="flex h-3.5 w-3.5 cursor-help items-center justify-center rounded-full border border-slate-500 text-[9px] leading-none text-slate-400 hover:border-blue-400 hover:text-blue-300 focus:outline-none"
-          >
-            i
-          </span>
-          <span className="pointer-events-none absolute left-0 right-0 top-full z-50 mt-1 hidden rounded-md border border-slate-600 bg-slate-900 p-2 text-[11px] font-normal text-slate-200 shadow-xl group-hover:block group-focus-within:block">
-            {hint}
-          </span>
-        </span>
-      )}
-    </div>
-  )
-}
-
-function FieldErrors({ issues }) {
-  if (!issues.length) return null
-  return issues.map(issue => (
-    <div
-      key={issue.message}
-      className="mt-1.5 rounded border border-red-700/50 bg-red-900/30 p-2 text-xs text-red-300"
-    >
-      {issue.short || issue.message}
-    </div>
-  ))
-}
 
 function normalizePhaseValue(value) {
   return String(value || '').trim().toLowerCase()
@@ -132,49 +72,22 @@ function getReadsMode(form) {
   return 'custom'
 }
 
-function describeEffectiveReads(mode, reads, workflowDefaultReads) {
-  if (mode === 'inherit') {
-    if (workflowDefaultReads == null) return 'legacy full context dump'
-    const defaults = normalizeContractKeyList(workflowDefaultReads)
-    if (defaults.length === 0) return 'no context'
-    if (defaults.includes(FULL_CONTEXT_READS_TOKEN)) return 'all available workflow context'
-    return defaults.join(', ')
+function getEffectiveReadsDetails(mode, reads, workflowDefaultReads, t) {
+  if (mode === 'inherit' && workflowDefaultReads == null) {
+    return { badge: t('workflowUi.node.legacyFull'), text: t('workflowUi.editor.legacyDump'), keys: [] }
   }
-  if (mode === 'full') return 'all available workflow context'
-  if (mode === 'none') return 'no context'
-
-  const keys = mode === 'default_extra'
-    ? mergeContractKeys(workflowDefaultReads || [], reads.filter(key => key !== WORKFLOW_DEFAULT_READS_TOKEN))
-    : reads
-  if (keys.includes(FULL_CONTEXT_READS_TOKEN)) return 'all available workflow context'
-  return keys.length > 0 ? keys.join(', ') : 'no context'
-}
-
-function getEffectiveReadsDetails(mode, reads, workflowDefaultReads) {
-  const text = describeEffectiveReads(mode, reads, workflowDefaultReads)
-  if (
-    text === 'legacy full context dump' ||
-    text === 'all available workflow context' ||
-    text === 'no context'
-  ) {
-    const badgeByText = {
-      'legacy full context dump': 'Legacy full',
-      'all available workflow context': 'Full context',
-      'no context': 'No context',
-    }
-    return {
-      badge: badgeByText[text],
-      keys: [],
-      text,
-    }
+  const defaults = normalizeContractKeyList(workflowDefaultReads)
+  const keys = mode === 'inherit' ? defaults
+    : mode === 'default_extra' ? mergeContractKeys(defaults, reads.filter(key => key !== WORKFLOW_DEFAULT_READS_TOKEN))
+      : reads
+  if (mode === 'full' || (mode !== 'none' && keys.includes(FULL_CONTEXT_READS_TOKEN))) {
+    return { badge: t('workflowUi.node.fullContext'), text: t('workflowUi.editor.availableContext'), keys: [] }
   }
-
-  const keys = text.split(',').map(key => key.trim()).filter(Boolean)
-  return {
-    badge: `${keys.length} key${keys.length === 1 ? '' : 's'}`,
-    keys,
-    text,
+  if (mode === 'none' || !keys.length) {
+    const text = t('workflowUi.node.noContext')
+    return { badge: text, text, keys: [] }
   }
+  return { badge: t('workflowUi.node.keyCount', { count: keys.length }), keys }
 }
 
 function getWorkflowDefaultReadState(workflowDefaultReads, workflowDefaultMode) {
@@ -203,10 +116,10 @@ function ModeButton({ active, disabled, onClick, children }) {
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className={`px-2 py-1 rounded border text-[11px] transition-colors disabled:opacity-50 ${
+      className={`px-2 py-1 rounded border text-xs transition-colors disabled:opacity-50 ${
         active
-          ? 'bg-blue-600/30 border-blue-500 text-blue-200'
-          : 'bg-slate-700/60 border-slate-600 text-slate-400 hover:text-slate-200 hover:border-slate-500'
+          ? 'bg-mist border-ink text-ink'
+          : 'bg-mist-soft border-hairline text-ash hover:text-ink hover:border-ink/20'
       }`}
     >
       {children}
@@ -222,13 +135,14 @@ export const FIELD_SCHEMAS = {
       type: 'object',
       required: ['key'],
       properties: {
-        key: { type: 'string', description: 'Context key path (e.g. "plan.tasks")' },
-        kind: { type: 'string', enum: ['structural', 'json_schema'] },
+        key: { type: 'string' },
+        kind: { type: 'string', enum: ['structural', 'json_schema', 'phase_output_schema'] },
         type: { type: 'string', enum: ['dict', 'array', 'string', 'number', 'bool'] },
         min_length: { type: 'integer', minimum: 0 },
         max_length: { type: 'integer', minimum: 0 },
         required_keys: { type: 'array', items: { type: 'string' } },
         json_schema: { type: 'object' },
+        source_phase_id: { type: 'string' },
       },
       additionalProperties: true,
     },
@@ -258,7 +172,7 @@ export const FIELD_SCHEMAS = {
   interaction_schema: {
     type: 'object',
     properties: {
-      type: { type: 'string', description: 'Schema type identifier' },
+      type: { type: 'string' },
     },
     additionalProperties: true,
   },
@@ -267,26 +181,52 @@ export const FIELD_SCHEMAS = {
 const MONACO_MARKER_ERROR = 8
 const MONACO_JSON_FIELD_HEIGHT = { collapsed: '120px', expanded: '360px' }
 
-function registerFieldSchemas(monaco) {
-  const fields = ['output_schema', 'checks', 'reviewers', 'interaction_schema']
-  const schemas = fields.map(field => {
+export function buildNodeFieldSchemas(t) {
+  const checks = FIELD_SCHEMAS.checks
+  const checkProperties = checks.items.properties
+  const interaction = FIELD_SCHEMAS.interaction_schema
+  const schemas = {
+    ...FIELD_SCHEMAS,
+    checks: {
+      ...checks,
+      items: {
+        ...checks.items,
+        properties: {
+          ...checkProperties,
+          key: { ...checkProperties.key, description: t('workflowUi.json.contextKey', { example: 'plan.tasks' }) },
+          source_phase_id: { ...checkProperties.source_phase_id, description: t('workflowUi.json.sourcePhase') },
+        },
+      },
+    },
+    interaction_schema: {
+      ...interaction,
+      properties: {
+        ...interaction.properties,
+        type: { ...interaction.properties.type, description: t('workflowUi.json.schemaType') },
+      },
+    },
+  }
+  return Object.entries(schemas).map(([field, schema]) => {
     const uri = `internal://node-field/${field}`
-    return { uri, fileMatch: [uri], schema: FIELD_SCHEMAS[field] }
+    return { uri, fileMatch: [uri], schema }
   })
+}
+
+function registerFieldSchemas(monaco, t) {
   monaco.languages.json.jsonDefaults.setDiagnosticsOptions({
     validate: true,
     allowComments: false,
-    schemas,
+    schemas: buildNodeFieldSchemas(t),
     schemaValidation: 'error',
   })
 }
 
 export function jsonFieldTypeError(parsed, validateArray) {
   if (validateArray && !Array.isArray(parsed)) {
-    return 'Expected a JSON array (e.g. [{ "key": "plan.tasks", "type": "array" }])'
+    return { key: 'workflowUi.json.arrayExample', params: { example: '[{ "key": "plan.tasks", "type": "array" }]' } }
   }
   if (!validateArray && (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))) {
-    return 'Expected a JSON object (e.g. { "type": "object", "properties": {} })'
+    return { key: 'workflowUi.json.objectExample', params: { example: '{ "type": "object", "properties": {} }' } }
   }
   return null
 }
@@ -297,47 +237,51 @@ export function jsonFieldHasSchemaError(markers) {
 
 export function jsonFieldSchemaErrorMessage(markers) {
   const marker = (markers || []).find(item => item.severity === MONACO_MARKER_ERROR)
-  return marker?.message || 'JSON does not match the field schema'
+  return marker?.message ? { message: marker.message } : { key: 'workflowUi.json.schemaMismatch' }
+}
+
+export function translateJsonFieldError(t, error) {
+  if (!error) return null
+  return error.key ? t(error.key, error.params) : maskBrand(error.message)
 }
 
 function schemaEnumError(value, schema) {
   if (!schema?.enum) return null
   // JSON null is an explicit value; Monaco rejects it for enum — sync must too
   if (value === null || !schema.enum.includes(value)) {
-    return `Value is not accepted. Valid values: ${schema.enum.join(', ')}`
+    return { key: 'workflowUi.json.enum', params: { values: schema.enum.join(', ') } }
   }
   return null
 }
 
 function schemaPrimitiveError(value, schema) {
   if (!schema?.type) return null
-  if (value === null) return `Expected ${schema.type}`
 
   if (schema.type === 'integer') {
     if (typeof value !== 'number' || !Number.isInteger(value)) {
-      return 'Expected integer'
+      return { key: 'workflowUi.json.integer' }
     }
     if (schema.minimum != null && value < schema.minimum) {
-      return `Value must be >= ${schema.minimum}`
+      return { key: 'workflowUi.json.minimum', params: { value: schema.minimum } }
     }
     if (schema.maximum != null && value > schema.maximum) {
-      return `Value must be <= ${schema.maximum}`
+      return { key: 'workflowUi.json.maximum', params: { value: schema.maximum } }
     }
     return null
   }
 
   if (schema.type === 'number') {
-    if (typeof value !== 'number') return 'Expected number'
+    if (typeof value !== 'number') return { key: 'workflowUi.json.number' }
     return null
   }
 
   if (schema.type === 'string') {
-    if (typeof value !== 'string') return 'Expected string'
+    if (typeof value !== 'string') return { key: 'workflowUi.json.string' }
     return null
   }
 
   if (schema.type === 'boolean') {
-    if (typeof value !== 'boolean') return 'Expected boolean'
+    if (typeof value !== 'boolean') return { key: 'workflowUi.json.boolean' }
     return null
   }
 
@@ -351,7 +295,7 @@ function validateAgainstSchema(value, schema) {
   if (enumErr) return enumErr
 
   if (schema.type === 'array') {
-    if (!Array.isArray(value)) return 'Expected array'
+    if (!Array.isArray(value)) return { key: 'workflowUi.json.array' }
     for (const item of value) {
       const err = validateAgainstSchema(item, schema.items)
       if (err) return err
@@ -361,12 +305,12 @@ function validateAgainstSchema(value, schema) {
 
   if (schema.type === 'object') {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      return 'Expected object'
+      return { key: 'workflowUi.json.object' }
     }
     if (schema.required) {
       for (const key of schema.required) {
         if (value[key] === undefined || value[key] === null || value[key] === '') {
-          return `Missing required property '${key}'`
+          return { key: 'workflowUi.json.requiredProperty', params: { key } }
         }
       }
     }
@@ -405,7 +349,7 @@ export function evaluateJsonFieldDraft(text, validateArray, schemaMarkers) {
   try {
     parsed = JSON.parse(text)
   } catch {
-    return { error: 'Invalid JSON syntax', parsed: null }
+    return { error: { key: 'workflowUi.editor.invalidJson' }, parsed: null }
   }
   const typeError = jsonFieldTypeError(parsed, validateArray)
   if (typeError) return { error: typeError, parsed: null }
@@ -423,18 +367,14 @@ export function evaluateJsonFieldCommit(text, validateArray, schemaMarkers, fiel
   return result
 }
 
-function syncDraftError(text, validateArray, fieldKey) {
-  const result = evaluateJsonFieldDraft(text, validateArray, [])
-  if (result.error) return result.error
-  return jsonFieldSyncSchemaError(result.parsed, fieldKey)
-}
-
 function MonacoJsonField({
   value, onChange, disabled, path, validateArray, onBeforeMount, onErrorChange,
 }) {
+  const t = useTranslation()
   const fieldKey = jsonFieldKeyFromPath(path)
   const serialized = value == null ? '' : JSON.stringify(value, null, 2)
   const [fieldError, setFieldError] = useState(null)
+  const fieldErrorText = translateJsonFieldError(t, fieldError)
   const [expanded, setExpanded] = useState(false)
   const draftRef = useRef(serialized)
 
@@ -445,8 +385,8 @@ function MonacoJsonField({
     onErrorChangeRef.current = onErrorChange
   })
   useEffect(() => {
-    onErrorChangeRef.current?.(fieldError)
-  }, [fieldError])
+    onErrorChangeRef.current?.(fieldErrorText)
+  }, [fieldErrorText])
   // Clear sticky Save gate when this editor unmounts (e.g. Advanced collapse)
   useEffect(() => () => onErrorChangeRef.current?.(null), [])
 
@@ -458,11 +398,9 @@ function MonacoJsonField({
       onChange(null)
       return
     }
-    const syncErr = syncDraftError(next, validateArray, fieldKey)
-    setFieldError(syncErr)
-    if (syncErr) return
-    const { parsed } = evaluateJsonFieldDraft(next, validateArray, [])
-    onChange(parsed)
+    const { error, parsed } = evaluateJsonFieldCommit(next, validateArray, [], fieldKey)
+    setFieldError(error)
+    if (!error) onChange(parsed)
   }
 
   const handleValidate = (markers) => {
@@ -486,19 +424,18 @@ function MonacoJsonField({
           type="button"
           onClick={() => setExpanded(prev => !prev)}
           disabled={disabled}
-          className="text-[11px] text-slate-400 hover:text-slate-200 disabled:opacity-50"
+          className="text-xs text-ash hover:text-ink disabled:opacity-50"
         >
-          {expanded ? 'Collapse editor' : 'Expand editor'}
+          {expanded ? t('workflowUi.node.collapseEditor') : t('workflowUi.node.expandEditor')}
         </button>
       </div>
       <div
-        className={`rounded border ${fieldError ? 'border-red-600' : 'border-slate-600'}`}
+        className={`rounded border ${fieldError ? 'border-danger' : 'border-control-line'}`}
         onKeyDown={(e) => e.stopPropagation()}
       >
         <Editor
           height={editorHeight}
           language="json"
-          theme="AppFactory-dark"
           defaultValue={serialized}
           path={path}
           onMount={(_editor, monaco) => onBeforeMount?.(monaco)}
@@ -524,8 +461,8 @@ function MonacoJsonField({
         />
       </div>
       {fieldError && (
-        <div className="mt-1.5 rounded border border-red-700/50 bg-red-900/30 p-2 text-xs text-red-300">
-          {fieldError}
+        <div className="mt-1.5 rounded border border-danger-line bg-danger-soft p-2 text-xs text-danger">
+          {fieldErrorText}
         </div>
       )}
     </div>
@@ -540,6 +477,8 @@ export default function NodeConfigPanel({
   workflowDefaultReads,
   workflowDefaultMode,
   workflowExecutionMode = 'dynamic',
+  panelWidth = PANEL_WIDTH_DEFAULT,
+  onPanelWidthChange,
   onUpdate,
   onClose,
   onSwitchToJson,
@@ -547,11 +486,46 @@ export default function NodeConfigPanel({
 }) {
 
 
+  const t = useTranslation()
   const [form, setForm] = useState({})
   const [readsModeOverride, setReadsModeOverride] = useState(null)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [formNodeId, setFormNodeId] = useState(null)
   const [jsonFieldErrors, setJsonFieldErrors] = useState({})
+  const resizeRef = useRef(null)
+
+  const onPanelWidthChangeRef = useRef(onPanelWidthChange)
+  useEffect(() => {
+    onPanelWidthChangeRef.current = onPanelWidthChange
+  }, [onPanelWidthChange])
+
+  const startPanelResize = (e) => {
+    if (!onPanelWidthChangeRef.current) return
+    e.preventDefault()
+    e.stopPropagation()
+    const handle = resizeRef.current
+    if (!handle) return
+    const startX = e.clientX
+    const startW = panelWidth
+    handle.setPointerCapture(e.pointerId)
+    const prevUserSelect = document.body.style.userSelect
+    document.body.style.userSelect = 'none'
+
+    const onMove = (ev) => {
+      // Handle sits on the left edge: clientX down widens (startW + (startX - clientX)).
+      onPanelWidthChangeRef.current(clampPanelWidth(startW + (startX - ev.clientX)))
+    }
+    const onUp = (ev) => {
+      try { handle.releasePointerCapture(ev.pointerId) } catch { /* already released */ }
+      handle.removeEventListener('pointermove', onMove)
+      handle.removeEventListener('pointerup', onUp)
+      handle.removeEventListener('pointercancel', onUp)
+      document.body.style.userSelect = prevUserSelect
+    }
+    handle.addEventListener('pointermove', onMove)
+    handle.addEventListener('pointerup', onUp)
+    handle.addEventListener('pointercancel', onUp)
+  }
 
   const reportJsonFieldError = (field) => (error) => {
     setJsonFieldErrors(prev => (prev[field] === error ? prev : { ...prev, [field]: error }))
@@ -569,21 +543,7 @@ export default function NodeConfigPanel({
 
 
   const handleMonacoBeforeMount = (monaco) => {
-    monaco.editor.defineTheme('AppFactory-dark', {
-      base: 'vs-dark',
-      inherit: true,
-      rules: [],
-      colors: {
-        'editorSuggestWidget.background': '#252526',
-        'editorSuggestWidget.border': '#454545',
-        'editorSuggestWidget.foreground': '#d4d4d4',
-        'editorSuggestWidget.selectedBackground': '#04395e',
-        'editorSuggestWidget.selectedForeground': '#ffffff',
-        'editorSuggestWidget.highlightForeground': '#18a3ff',
-        'editorSuggestWidget.focusHighlightForeground': '#18a3ff',
-      },
-    })
-    registerFieldSchemas(monaco)
+    registerFieldSchemas(monaco, t)
   }
 
 
@@ -629,7 +589,6 @@ export default function NodeConfigPanel({
 
   const nodeType = node.data?.nodeType || node.type
   const fields = NODE_TYPE_FIELDS[nodeType] || []
-  const isSystemWorkflow = node.data?._isSystem
 
   const handleChange = (field, value) => {
     const updated = { ...form, [field]: value }
@@ -721,7 +680,7 @@ export default function NodeConfigPanel({
       seenDirectAgentIds.add(agentId)
       directAgentOptions.push({
         value: agentId,
-        label: agent.name ? `${agentId} (${agent.name})` : agentId,
+        label: agent.name ? `${agentId} (${maskBrand(agent.name)})` : agentId,
       })
     }
   }
@@ -735,18 +694,17 @@ export default function NodeConfigPanel({
   })
   const selectedAgentPhases = Array.isArray(selectedAgent?.allowed_phases) ? selectedAgent.allowed_phases : []
   const effectivePhaseLabel = normalizePhaseValue(form.phase_label)
-  const nodeValidationIssues = getNodeValidationIssues({ ...form, nodeType }, node.id)
-  const issuesFor = (field) =>
-    nodeValidationIssues.filter(issue => (issue.fields || []).includes(field))
+  const nodeValidationIssues = getNodeValidationIssues({ ...form, nodeType }, node.id, t)
+  const issuesFor = (field) => issuesForField(nodeValidationIssues, field)
   const renderedErrorFields = new Set([
     'task_type', 'description', 'agent_type', 'phase_label', 'reads', 'writes', 'max_retries',
     'operation', 'server', 'binding',
-    'items_from', 'item_key', 'batch_size', 'concurrency', 'max_item_attempts',
+    'items_from', 'item_key', 'batch_size', 'concurrency', 'max_item_attempts', 'item_checks',
   ])
   const unanchoredIssues = nodeValidationIssues.filter(
     issue => !(issue.fields || []).some(field => renderedErrorFields.has(field))
   )
-  const PANEL_INTERNAL_KEYS = new Set(['nodeType', '_isSystem', 'label'])
+  const PANEL_INTERNAL_KEYS = new Set(['nodeType', 'label'])
   const controlledByPanel = new Set([
     ...fields,
     ...(nodeType === 'a2a_agent' ? ['server_id', 'reads', 'writes', 'a2a_poll_interval_seconds', 'a2a_task_timeout_seconds'] : []),
@@ -758,10 +716,6 @@ export default function NodeConfigPanel({
     const v = form[k]
     return v != null && v !== '' && !(Array.isArray(v) && v.length === 0)
   })
-  const inputBorder = (field) =>
-    issuesFor(field).length
-      ? 'border-red-500/70 ring-1 ring-red-500/40'
-      : 'border-slate-600'
   const readsValues = normalizeContractKeyList(form.reads)
   const writesValues = normalizeContractKeyList(form.writes)
   const writesUnset = !hasField(form, 'writes')
@@ -788,6 +742,7 @@ export default function NodeConfigPanel({
     readsMode,
     readsForDescription,
     workflowDefaultReads,
+    t,
   )
   const isDirectOverride =
     form.agent_selection === 'direct' &&
@@ -810,11 +765,11 @@ export default function NodeConfigPanel({
 
   // "Agent default" writes: what actually happens if this node declares nothing.
   const agentDefaultWriteHint = (() => {
-    if (!isDirect) return "the winning agent's own save key decides where the result goes."
-    if (!selectedAgent) return 'pick an agent first — its own save key decides where the result goes.'
+    if (!isDirect) return t('workflowUi.node.auctionWriteHint')
+    if (!selectedAgent) return t('workflowUi.node.directWriteHint')
     return selectedAgent.output_save_key
-      ? `result is saved as "${selectedAgent.output_save_key}" (${selectedAgentName}'s own save key).`
-      : `nothing is saved — ${selectedAgentName} has no save key configured.`
+      ? t('workflowUi.node.agentWriteKey', { agent: selectedAgentName, key: selectedAgent.output_save_key })
+      : t('workflowUi.node.noAgentWriteKey', { agent: selectedAgentName })
   })()
 
   // Delegation is a 3-key chain (node switch + agent has the tool + agent has
@@ -822,25 +777,25 @@ export default function NodeConfigPanel({
   // surface the dead link here instead.
   const delegationStatus = (() => {
     if (!isDirect) {
-      return { tone: 'info', text: 'Applies to whichever agent wins this phase — that agent\'s own hire-list decides who it may hire.' }
+      return { tone: 'info', text: t('workflowUi.node.auctionDelegation') }
     }
     if (!selectedAgent) {
-      return { tone: 'info', text: 'Pick an agent first — its hire-list decides who it may hire.' }
+      return { tone: 'info', text: t('workflowUi.node.directDelegation') }
     }
     const tools = selectedAgent.allowed_tools || []
     if (!tools.includes('delegate_to_agent')) {
-      return { tone: 'warn', text: `${selectedAgentName} doesn't have the delegate_to_agent tool, so this switch does nothing. Add the tool in the agent editor.` }
+      return { tone: 'warn', text: t('workflowUi.node.noDelegateTool', { agent: selectedAgentName }) }
     }
     const targets = (selectedAgent.allowed_delegation_targets || [])
       .map(t => String(t || '').trim())
       .filter(Boolean)
     if (targets.length === 0) {
-      return { tone: 'warn', text: `${selectedAgentName} has an empty "Allowed Delegation Targets" list, so it can't hire anyone yet. Set targets in the agent editor.` }
+      return { tone: 'warn', text: t('workflowUi.node.noDelegateTargets', { agent: selectedAgentName }) }
     }
     if (targets.includes('*')) {
-      return { tone: 'ok', text: `${selectedAgentName} may hire any agent in this tenant (plus system agents).` }
+      return { tone: 'ok', text: t('workflowUi.node.allDelegateTargets', { agent: selectedAgentName }) }
     }
-    return { tone: 'ok', text: `${selectedAgentName} may hire: ${targets.join(', ')}` }
+    return { tone: 'ok', text: t('workflowUi.node.delegateTargets', { agent: selectedAgentName, targets: targets.join(', ') }) }
   })()
 
   // The task_type/description either-or issue renders under Description
@@ -853,17 +808,36 @@ export default function NodeConfigPanel({
   const advancedJsonError = Boolean(jsonFieldErrors.output_schema || jsonFieldErrors.reviewers)
   const advancedOpen = showAdvanced || advancedIssues.length > 0 || advancedJsonError
 
+  const widthPx = clampPanelWidth(panelWidth)
+
   return (
-    <div className="w-[300px] bg-slate-800 border-l border-slate-700 flex flex-col h-full overflow-hidden">
+    <div
+      className="relative flex h-full w-full shrink-0 flex-col overflow-hidden border-t border-hairline bg-paper max-lg:h-auto lg:w-[var(--node-panel-width)] lg:border-l lg:border-t-0"
+      style={{ '--node-panel-width': `${widthPx}px` }}
+    >
+      {onPanelWidthChange && (
+        <div
+          ref={resizeRef}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t('workflowUi.node.resize')}
+          aria-valuemin={PANEL_WIDTH_MIN}
+          aria-valuemax={PANEL_WIDTH_MAX}
+          aria-valuenow={widthPx}
+          onPointerDown={startPanelResize}
+          className="absolute bottom-0 left-0 top-0 z-10 -ml-0.5 hidden w-1.5 cursor-col-resize hover:bg-ink/10 active:bg-ink/15 lg:block"
+        />
+      )}
       {/* Header */}
-      <div className="flex items-center justify-between px-4 py-3 border-b border-slate-700">
+      <div className="flex items-center justify-between px-4 py-3 border-b border-hairline">
         <div>
-          <h3 className="text-sm font-semibold text-slate-200">Node Properties</h3>
-          <span className="text-xs text-slate-400 capitalize">{nodeType}</span>
+          <h3 className="text-sm font-semibold text-ink">{t('workflowUi.node.properties')}</h3>
+          <span className="text-xs text-ash capitalize">{t(`workflowUi.node.type.${nodeType}`, { defaultValue: nodeType })}</span>
         </div>
         <button
           onClick={onClose}
-          className="p-1 text-slate-400 hover:text-slate-200 rounded"
+          aria-label={t('common.close')}
+          className="p-1 text-ash hover:text-ink rounded"
         >
           <X className="w-4 h-4" />
         </button>
@@ -874,40 +848,38 @@ export default function NodeConfigPanel({
         {/* ID (read-only; for phase nodes it lives under Advanced) */}
         {!isPhase && (
           <div>
-            <label className="block text-xs font-medium text-slate-400 mb-1">Node ID</label>
+            <label className="block text-xs font-medium text-ash mb-1">{t('workflowUi.node.id')}</label>
             <input
               type="text"
               value={node.id}
               readOnly
-              className="w-full px-2 py-1.5 bg-slate-700/50 border border-slate-600 rounded text-sm text-slate-400 cursor-not-allowed"
+              className="w-full px-2 py-1.5 bg-mist-soft border border-control-line rounded text-sm text-ash cursor-not-allowed"
             />
           </div>
         )}
 
         {fields.includes('label') && (
           <div>
-            <label className="block text-xs font-medium text-slate-400 mb-1">Label</label>
+            <label className="block text-xs font-medium text-ash mb-1">{t('workflowUi.node.label')}</label>
             <input
               type="text"
               value={form.label || ''}
               onChange={(e) => handleChange('label', e.target.value)}
-              disabled={isSystemWorkflow}
-              className="w-full px-2 py-1.5 bg-slate-700 border border-slate-600 rounded text-sm text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-50"
-              placeholder="Display label"
+              className="w-full px-2 py-1.5 bg-paper border border-control-line rounded text-sm text-ink disabled:bg-mist-soft disabled:text-ash"
+              placeholder={t('workflowUi.node.displayLabel')}
             />
           </div>
         )}
 
         {fields.includes('phase_label') && (
           <div>
-            <FieldLabel text="Phase Label" hint={FIELD_HINTS.phase_label} />
+            <FieldLabel text={t('workflowUi.node.phaseLabel')} hint={t('workflowUi.node.hint.phase_label')} />
             <input
               type="text"
               value={phaseLabelValue}
               onChange={(e) => handlePhaseLabelChange(e.target.value)}
-              disabled={isSystemWorkflow}
-              className={`w-full px-2 py-1.5 bg-slate-700 border ${inputBorder('phase_label')} rounded text-sm text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-50`}
-              placeholder="e.g. Requirements Gathering"
+              className={inputClass(issuesFor('phase_label'))}
+              placeholder={t('workflowUi.node.phasePlaceholder')}
             />
             <FieldErrors issues={issuesFor('phase_label')} />
           </div>
@@ -915,14 +887,13 @@ export default function NodeConfigPanel({
 
         {fields.includes('description') && (
           <div>
-            <FieldLabel text="Description" hint={FIELD_HINTS.description} />
+            <FieldLabel text={t('workflowUi.node.description')} hint={t('workflowUi.node.hint.description')} />
             <textarea
               value={form.description || ''}
               onChange={(e) => handleChange('description', e.target.value)}
-              disabled={isSystemWorkflow}
-              rows={3}
-              className={`w-full px-2 py-1.5 bg-slate-700 border ${inputBorder('description')} rounded text-sm text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500 resize-none disabled:opacity-50`}
-              placeholder={isPhase ? 'What should happen in this phase...' : 'What this node does...'}
+              rows={DESCRIPTION_ROWS_DEFAULT}
+              className={`${inputClass(issuesFor('description'))} min-h-[8.5rem] resize-y`}
+              placeholder={isPhase ? t('workflowUi.node.phaseDescription') : t('workflowUi.node.nodeDescription')}
             />
             {/* The task_type/description either-or rule anchors to both fields;
                 show it here (always visible) and not under Task Type, which sits
@@ -933,12 +904,11 @@ export default function NodeConfigPanel({
 
         {fields.includes('interaction_schema') && (
           <div>
-            <FieldLabel text="Interaction Schema" hint={FIELD_HINTS.interaction_schema} />
+            <FieldLabel text={t('workflowUi.node.interactionSchema')} hint={t('workflowUi.node.hint.interaction_schema')} />
             <MonacoJsonField
               key={node.id + '-interaction_schema'}
               value={form.interaction_schema}
               onChange={(val) => handleChange('interaction_schema', val)}
-              disabled={isSystemWorkflow}
               path="internal://node-field/interaction_schema"
               onBeforeMount={handleMonacoBeforeMount}
               onErrorChange={reportJsonFieldError('interaction_schema')}
@@ -950,9 +920,8 @@ export default function NodeConfigPanel({
           <A2aNodeFields
             form={form}
             servers={a2aServers}
-            contextKeyOptions={collectContextKeyOptions(allNodes, node.id)}
+            contextKeyOptions={collectContextKeyOptions(allNodes, node.id, t)}
             onChange={handleChange}
-            disabled={isSystemWorkflow}
             validationIssues={nodeValidationIssues}
           />
         )}
@@ -961,44 +930,37 @@ export default function NodeConfigPanel({
           <ToolNodeFields
             form={form}
             onChange={handleChange}
-            disabled={isSystemWorkflow}
             validationIssues={nodeValidationIssues}
           />
         )}
 
         {nodeType === 'map' && (
-          <>
-            <MapNodeFields
-              form={form}
-              onChange={handleChange}
-              disabled={isSystemWorkflow}
-              validationIssues={nodeValidationIssues}
-            />
-            <div>
-              <FieldLabel text="Item Checks" hint={FIELD_HINTS.item_checks} />
+          <MapNodeFields
+            form={form}
+            onChange={handleChange}
+            validationIssues={nodeValidationIssues}
+            itemChecksEditor={
               <MonacoJsonField
                 key={node.id + '-item_checks'}
                 value={form.item_checks}
                 onChange={(val) => handleChange('item_checks', val)}
-                disabled={isSystemWorkflow}
                 path="internal://node-field/item_checks"
                 validateArray
                 onBeforeMount={handleMonacoBeforeMount}
                 onErrorChange={reportJsonFieldError('item_checks')}
               />
-            </div>
-          </>
+            }
+          />
         )}
 
         {nodeType === 'validator' && (
           <>
             <div>
-              <FieldLabel text="Checks" hint={FIELD_HINTS.checks} />
+              <FieldLabel text={t('workflowUi.node.checks')} hint={t('workflowUi.node.hint.checks')} />
               <MonacoJsonField
                 key={node.id + '-checks'}
                 value={form.checks}
                 onChange={(val) => handleChange('checks', val)}
-                disabled={isSystemWorkflow}
                 path="internal://node-field/checks"
                 validateArray
                 onBeforeMount={handleMonacoBeforeMount}
@@ -1006,7 +968,7 @@ export default function NodeConfigPanel({
               />
             </div>
             <div>
-              <FieldLabel text="Max Reject Retries" hint={FIELD_HINTS.max_reject_retries} />
+              <FieldLabel text={t('workflowUi.node.rejectRetries')} hint={t('workflowUi.node.hint.max_reject_retries')} />
               <input
                 type="number"
                 min="0"
@@ -1014,9 +976,8 @@ export default function NodeConfigPanel({
                 step="1"
                 value={form.max_reject_retries ?? ''}
                 onChange={(e) => handleMaxRejectRetriesChange(e.target.value)}
-                disabled={isSystemWorkflow}
-                className="w-full px-2 py-1.5 bg-slate-700 border border-slate-600 rounded text-sm text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-50"
-                placeholder="no limit"
+                className="w-full px-2 py-1.5 bg-paper border border-control-line rounded text-sm text-ink disabled:bg-mist-soft disabled:text-ash"
+                placeholder={t('workflowUi.node.noLimit')}
               />
             </div>
           </>
@@ -1024,15 +985,14 @@ export default function NodeConfigPanel({
 
         {fields.includes('agent_selection') && (
           <div>
-            <FieldLabel text="Agent Selection" hint={FIELD_HINTS.agent_selection} />
+            <FieldLabel text={t('workflowUi.node.selection')} hint={t('workflowUi.node.hint.agent_selection')} />
             <select
               value={form.agent_selection || 'auction'}
               onChange={(e) => handleChange('agent_selection', e.target.value)}
-              disabled={isSystemWorkflow}
-              className="w-full px-2 py-1.5 bg-slate-700 border border-slate-600 rounded text-sm text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-50"
+              className="w-full px-2 py-1.5 bg-paper border border-control-line rounded text-sm text-ink disabled:bg-mist-soft disabled:text-ash"
             >
               {AGENT_SELECTION_OPTIONS.map(opt => (
-                <option key={opt} value={opt}>{opt}</option>
+                <option key={opt} value={opt}>{t(`workflowUi.node.selection.${opt}`)}</option>
               ))}
             </select>
           </div>
@@ -1042,14 +1002,13 @@ export default function NodeConfigPanel({
             it in auction mode, so don't render a dead dropdown there. */}
         {fields.includes('agent_type') && isDirect && (
           <div>
-            <FieldLabel text="Agent Type" hint={FIELD_HINTS.agent_type} />
+            <FieldLabel text={t('workflowUi.node.agentType')} hint={t('workflowUi.node.hint.agent_type')} />
             <select
               value={form.agent_type || ''}
               onChange={(e) => handleChange('agent_type', e.target.value)}
-              disabled={isSystemWorkflow}
-              className={`w-full px-2 py-1.5 bg-slate-700 border ${inputBorder('agent_type')} rounded text-sm text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-50`}
+              className={inputClass(issuesFor('agent_type'))}
             >
-              <option value="">Select agent</option>
+              <option value="">{t('workflowUi.node.selectAgent')}</option>
               {directAgentOptions.map(option => (
                 <option key={option.value} value={option.value}>{option.label}</option>
               ))}
@@ -1057,14 +1016,14 @@ export default function NodeConfigPanel({
             <Link
               to="/configurations/agents"
               target="_blank"
-              className="inline-flex items-center gap-1 mt-1.5 text-xs text-blue-400 hover:text-blue-300 transition-colors"
+              className="inline-flex items-center gap-1 mt-1.5 text-xs text-info hover:text-info/80 transition-colors"
             >
               <ExternalLink className="w-3 h-3" />
-              Manage agents
+              {t('workflowUi.node.manageAgents')}
             </Link>
             {isDirectOverride && (
-              <div className="mt-2 p-2 bg-orange-900/30 border border-orange-700/50 rounded text-xs text-orange-300">
-                Override: {form.agent_type} normally participates in [{selectedAgentPhases.join(', ')}], not in "{effectivePhaseLabel}". Direct assignment overrides this.
+              <div className="mt-2 p-2 bg-warning-soft border border-warning-line rounded text-xs text-warning">
+                {t('workflowUi.node.directOverride', { agent: form.agent_type, phases: maskBrand(selectedAgentPhases.join(', ')), phase: maskBrand(effectivePhaseLabel) })}
               </div>
             )}
             <FieldErrors issues={issuesFor('agent_type')} />
@@ -1075,35 +1034,35 @@ export default function NodeConfigPanel({
           <div className="space-y-2">
             <div className="flex items-start justify-between gap-2">
               <div>
-                <label className="block text-xs font-medium text-slate-400">Reads</label>
-                <p className="text-[11px] text-slate-500">
-                  Choose what context this phase receives in its initial prompt.
+                <label className="block text-xs font-medium text-ash">{t('workflowUi.node.reads')}</label>
+                <p className="text-xs text-ash">
+                  {t('workflowUi.node.readsHelp')}
                 </p>
               </div>
               <div className="group relative shrink-0">
                 <button
                   type="button"
-                  className="rounded border border-slate-600/80 bg-slate-900/60 px-1.5 py-0.5 text-[10px] font-medium text-blue-200 hover:border-blue-500/60 hover:bg-blue-950/40"
+                  className="rounded border border-hairline bg-canvas px-1.5 py-0.5 text-xs font-medium text-ink hover:border-ink hover:bg-mist-soft"
                 >
-                  Effective: {effectiveReadsDetails.badge}
+                  {t('workflowUi.node.effective', { setting: effectiveReadsDetails.badge })}
                 </button>
-                <div className="pointer-events-none absolute right-0 top-full z-50 mt-1 hidden w-64 rounded-md border border-slate-600 bg-slate-900 p-2 shadow-xl group-hover:block group-focus-within:block">
-                  <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-blue-300">
-                    Effective reads
+                <div className="pointer-events-none absolute right-0 top-full z-50 mt-1 hidden w-64 rounded-md border border-hairline bg-paper p-2 shadow-xl group-hover:block group-focus-within:block">
+                  <div className="mb-1 text-xs font-semibold uppercase tracking-wide text-info">
+                    {t('workflowUi.node.effectiveReads')}
                   </div>
                   {effectiveReadsDetails.keys.length > 0 ? (
                     <div className="flex max-h-36 flex-wrap gap-1 overflow-y-auto">
                       {effectiveReadsDetails.keys.map(key => (
                         <span
                           key={key}
-                          className="rounded border border-blue-500/30 bg-blue-950/40 px-1.5 py-0.5 text-[10px] text-blue-100"
+                          className="rounded border border-info-line bg-info-soft px-1.5 py-0.5 text-xs text-info"
                         >
                           {key}
                         </span>
                       ))}
                     </div>
                   ) : (
-                    <div className="text-[11px] text-slate-200">{effectiveReadsDetails.text}</div>
+                    <div className="text-xs text-ink">{effectiveReadsDetails.text}</div>
                   )}
                 </div>
               </div>
@@ -1111,24 +1070,22 @@ export default function NodeConfigPanel({
             <select
               value={readsMode}
               onChange={(e) => handleReadsModeChange(e.target.value)}
-              disabled={isSystemWorkflow}
-              className="w-full px-2 py-1.5 bg-slate-700 border border-slate-600 rounded text-sm text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-50"
+              className="w-full px-2 py-1.5 bg-paper border border-control-line rounded text-sm text-ink disabled:bg-mist-soft disabled:text-ash"
             >
-              <option value="inherit">Inherit workflow defaults</option>
+              <option value="inherit">{t('workflowUi.node.inheritReads')}</option>
               {workflowDefaultsCanBeExtended && (
-                <option value="default_extra">Workflow defaults + extra keys</option>
+                <option value="default_extra">{t('workflowUi.node.extendReads')}</option>
               )}
-              <option value="custom">Custom keys only</option>
-              <option value="full">Full context</option>
-              <option value="none">No context</option>
+              <option value="custom">{t('workflowUi.node.customReads')}</option>
+              <option value="full">{t('workflowUi.node.fullContext')}</option>
+              <option value="none">{t('workflowUi.node.noContext')}</option>
             </select>
             {readsInputEnabled && (
               <ChipInput
                 values={editableReadsValues}
                 onChange={handleReadsKeysChange}
                 suggestions={readSuggestions}
-                placeholder="Add context keys"
-                disabled={isSystemWorkflow}
+                placeholder={t('workflowUi.node.contextKeys')}
               />
             )}
             <FieldErrors issues={issuesFor('reads')} />
@@ -1137,43 +1094,40 @@ export default function NodeConfigPanel({
 
         {fields.includes('writes') && (
           <div className="space-y-2">
-            <FieldLabel text="Writes" hint={FIELD_HINTS.writes} />
+            <FieldLabel text={t('workflowUi.node.writes')} hint={t('workflowUi.node.hint.writes')} />
             <div className="flex flex-wrap gap-1.5">
               <ModeButton
                 active={writesUnset}
-                disabled={isSystemWorkflow}
                 onClick={() => handleChange('writes', undefined)}
               >
-                Agent default
+                {t('workflowUi.node.agentDefault')}
               </ModeButton>
               <ModeButton
                 active={!writesUnset && writesValues.length === 0}
-                disabled={isSystemWorkflow}
                 onClick={() => handleKeyListChange('writes', [])}
               >
-                None
+                {t('workflowUi.node.none')}
               </ModeButton>
             </div>
             {writesUnset && (
-              <p className="text-[11px] text-slate-400">
-                Effective: {agentDefaultWriteHint}
+              <p className="text-xs text-ash">
+                {t('workflowUi.node.effective', { setting: maskBrand(agentDefaultWriteHint) })}
               </p>
             )}
             {!writesUnset && writesValues.length === 0 && (
-              <p className="text-[11px] text-slate-400">
-                Effective: nothing is saved for later phases.
+              <p className="text-xs text-ash">
+                {t('workflowUi.node.nothingSaved')}
               </p>
             )}
             <ChipInput
               values={writesValues}
               onChange={(values) => handleKeyListChange('writes', values)}
               suggestions={WRITE_KEY_SUGGESTIONS}
-              placeholder="Or list exact keys the agent must fill"
-              disabled={isSystemWorkflow}
+              placeholder={t('workflowUi.node.writeKeys')}
             />
             {writesValues.length > 1 && (
-              <div className="p-2 bg-amber-900/25 border border-amber-700/40 rounded text-[11px] text-amber-200">
-                Multiple writes are not copied from one plain answer. The agent must return an object keyed by write name or call context_write for each extra key.
+              <div className="p-2 bg-warning-soft border border-warning-line rounded text-xs text-warning">
+                {t('workflowUi.node.multiWriteHelp')}
               </div>
             )}
             <FieldErrors issues={issuesFor('writes')} />
@@ -1181,36 +1135,35 @@ export default function NodeConfigPanel({
         )}
 
         {isPhase && (
-          <div className="border-t border-slate-700 pt-3">
+          <div className="border-t border-hairline pt-3">
             <button
               type="button"
               onClick={() => setShowAdvanced(v => !v)}
-              className="flex w-full items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-slate-200 transition-colors"
+              className="flex w-full items-center gap-1.5 text-xs font-medium text-ash hover:text-ink transition-colors"
             >
               {advancedOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-              Advanced
+              {t('workflowUi.node.advanced')}
             </button>
             {advancedOpen && (
               <div className="mt-3 space-y-4">
                 <div>
-                  <FieldLabel text="Node ID" hint={FIELD_HINTS.node_id} />
+                  <FieldLabel text={t('workflowUi.node.id')} hint={t('workflowUi.node.hint.node_id')} />
                   <input
                     type="text"
                     value={node.id}
                     readOnly
-                    className="w-full px-2 py-1.5 bg-slate-700/50 border border-slate-600 rounded text-sm text-slate-400 cursor-not-allowed"
+                    className="w-full px-2 py-1.5 bg-mist-soft border border-control-line rounded text-sm text-ash cursor-not-allowed"
                   />
                 </div>
 
                 {fields.includes('task_type') && (
                   <div>
-                    <FieldLabel text="Task Type" hint={FIELD_HINTS.task_type} />
+                    <FieldLabel text={t('workflowUi.node.taskType')} hint={t('workflowUi.node.hint.task_type')} />
                     <input
                       type="text"
                       value={form.task_type || ''}
                       onChange={(e) => handleChange('task_type', e.target.value)}
-                      disabled={isSystemWorkflow}
-                      className={`w-full px-2 py-1.5 bg-slate-700 border ${inputBorder('task_type')} rounded text-sm text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-50`}
+                      className={inputClass(issuesFor('task_type'))}
                       placeholder={`Defaults to node id (${node.id})`}
                     />
                     <FieldErrors issues={taskTypeOnlyIssues} />
@@ -1218,43 +1171,43 @@ export default function NodeConfigPanel({
                 )}
 
                 {fields.includes('can_delegate') && (
-                  <div className="p-2.5 bg-slate-700/30 border border-slate-600/50 rounded">
-                    <label className="flex items-start gap-2 text-sm text-slate-200">
+                  <div className="p-2.5 bg-mist-soft border border-hairline rounded">
+                    <label className="flex items-start gap-2 text-sm text-ink">
                       <input
                         type="checkbox"
                         checked={form.can_delegate === true}
                         onChange={(e) => handleChange('can_delegate', e.target.checked)}
-                        disabled={isSystemWorkflow || workflowExecutionMode === 'static'}
-                        className="mt-0.5 rounded border-slate-500 bg-slate-700 text-blue-500 focus:ring-blue-500 disabled:opacity-50"
+                        disabled={workflowExecutionMode === 'static'}
+                        className="mt-0.5 rounded border-hairline bg-paper text-info focus:ring-ink disabled:opacity-50"
                       />
                       <span>
-                        <span className="block font-medium">Can Delegate</span>
-                        <span className="block mt-0.5 text-[11px] text-slate-500">
+                        <span className="block font-medium">{t('workflowUi.node.canDelegate')}</span>
+                        <span className="block mt-0.5 text-xs text-ash">
                           {workflowExecutionMode === 'static'
-                            ? 'Disabled for static workflows.'
-                            : FIELD_HINTS.can_delegate}
+                            ? t('workflowUi.node.staticNoDelegation')
+                            : t('workflowUi.node.hint.can_delegate')}
                         </span>
                       </span>
                     </label>
                     {form.can_delegate === true && (
                       <div
-                        className={`mt-2 rounded border p-2 text-[11px] ${
+                        className={`mt-2 rounded border p-2 text-xs ${
                           delegationStatus.tone === 'warn'
-                            ? 'border-amber-700/40 bg-amber-900/25 text-amber-200'
+                            ? 'border-warning-line bg-warning-soft text-warning'
                             : delegationStatus.tone === 'ok'
-                              ? 'border-emerald-700/40 bg-emerald-900/20 text-emerald-200'
-                              : 'border-slate-600/50 bg-slate-700/30 text-slate-300'
+                              ? 'border-success-line bg-success-soft text-success'
+                              : 'border-hairline bg-mist-soft text-graphite'
                         }`}
                       >
-                        {delegationStatus.text}
+                        {maskBrand(delegationStatus.text)}
                         {delegationStatus.tone === 'warn' && (
                           <Link
                             to="/configurations/agents"
                             target="_blank"
-                            className="mt-1 flex items-center gap-1 text-blue-400 hover:text-blue-300 transition-colors"
+                            className="mt-1 flex items-center gap-1 text-info hover:underline"
                           >
                             <ExternalLink className="w-3 h-3" />
-                            Open agent editor
+                            {t('workflowUi.node.openAgent')}
                           </Link>
                         )}
                       </div>
@@ -1264,7 +1217,7 @@ export default function NodeConfigPanel({
 
                 {fields.includes('max_retries') && (
                   <div>
-                    <FieldLabel text="Max Retries" hint={FIELD_HINTS.max_retries} />
+                    <FieldLabel text={t('workflowUi.node.maxRetries')} hint={t('workflowUi.node.hint.max_retries')} />
                     <input
                       type="number"
                       min="0"
@@ -1272,8 +1225,7 @@ export default function NodeConfigPanel({
                       step="1"
                       value={form.max_retries ?? ''}
                       onChange={(e) => handleMaxRetriesChange(e.target.value)}
-                      disabled={isSystemWorkflow}
-                      className={`w-full px-2 py-1.5 bg-slate-700 border ${inputBorder('max_retries')} rounded text-sm text-slate-200 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-50`}
+                      className={inputClass(issuesFor('max_retries'))}
                       placeholder="3"
                     />
                     <FieldErrors issues={issuesFor('max_retries')} />
@@ -1282,12 +1234,11 @@ export default function NodeConfigPanel({
 
                 {fields.includes('output_schema') && (
                   <div>
-                    <FieldLabel text="Output Schema" hint={FIELD_HINTS.output_schema} />
+                    <FieldLabel text={t('workflowUi.node.outputSchema')} hint={t('workflowUi.node.hint.output_schema')} />
                     <MonacoJsonField
                       key={node.id + '-output_schema'}
                       value={form.output_schema}
                       onChange={(val) => handleChange('output_schema', val)}
-                      disabled={isSystemWorkflow}
                       path="internal://node-field/output_schema"
                       onBeforeMount={handleMonacoBeforeMount}
                       onErrorChange={reportJsonFieldError('output_schema')}
@@ -1297,12 +1248,11 @@ export default function NodeConfigPanel({
 
                 {fields.includes('reviewers') && (
                   <div>
-                    <FieldLabel text="Reviewers" hint={FIELD_HINTS.reviewers} />
+                    <FieldLabel text={t('workflowUi.node.reviewers')} hint={t('workflowUi.node.hint.reviewers')} />
                     <MonacoJsonField
                       key={node.id + '-reviewers'}
                       value={form.reviewers}
                       onChange={(val) => handleChange('reviewers', val)}
-                      disabled={isSystemWorkflow}
                       path="internal://node-field/reviewers"
                       onBeforeMount={handleMonacoBeforeMount}
                       onErrorChange={reportJsonFieldError('reviewers')}
@@ -1315,11 +1265,11 @@ export default function NodeConfigPanel({
         )}
 
         {hiddenFields.length > 0 && (
-          <div className="rounded border border-slate-600/60 bg-slate-700/30 px-3 py-2 text-[11px] text-slate-400">
-            <span className="font-medium text-slate-300">Other fields: </span>
+          <div className="rounded border border-hairline bg-mist-soft px-3 py-2 text-xs text-ash">
+            <span className="font-medium text-graphite">{t('workflowUi.node.otherFields')} </span>
             {hiddenFields.map((k, i) => (
               <span key={k}>
-                <span className="font-mono text-blue-300">{k}</span>
+                <span className="font-mono text-info">{k}</span>
                 {i < hiddenFields.length - 1 && <span>, </span>}
               </span>
             ))}
@@ -1327,25 +1277,18 @@ export default function NodeConfigPanel({
               <button
                 type="button"
                 onClick={onSwitchToJson}
-                className="ml-1.5 underline text-blue-400 hover:text-blue-300 transition-colors"
+                className="ml-1.5 underline text-info hover:decoration-2"
               >
-                view in JSON
+                {t('workflowUi.node.viewJson')}
               </button>
             ) : (
-              <span className="ml-1">— switch to JSON mode to view or edit.</span>
+              <span className="ml-1">{t('workflowUi.node.switchJson')}</span>
             )}
           </div>
         )}
 
         {/* Rules whose field is not rendered for this node type still surface. */}
         <FieldErrors issues={unanchoredIssues} />
-
-
-        {isSystemWorkflow && (
-          <div className="p-2 bg-yellow-900/30 border border-yellow-700/50 rounded text-xs text-yellow-300">
-            System workflow - clone to edit
-          </div>
-        )}
       </div>
     </div>
   )

@@ -1,5 +1,5 @@
-import { stripTrailingCommasForMcpJson } from '../../utils/mcp_cursor_preset'
-export { groupToolsByServer, isZipHostedMcpGroup, isHttpConnectionSettingsGroup } from './mcpServerGroups'
+import { stripTrailingCommasForMcpJson } from '../../utils/mcp_cursor_preset.js'
+export { groupToolsByServer, isZipHostedMcpGroup, isHttpConnectionSettingsGroup } from './mcpServerGroups.js'
 
 export function parseEnvVars(raw) {
   if (!raw || !raw.trim()) return null
@@ -19,27 +19,27 @@ export function parseCmdArgs(raw) {
   return raw.trim().split(/\s+/).filter(Boolean)
 }
 
-export function hasWhitespace(value) {
-  return /\s/.test(String(value || ''))
+export function mcpLaunchFields(form, connectMode) {
+  if (connectMode !== 'docker') return {}
+
+  const image = form.image.trim() || null
+  const dockerFields = {
+    image,
+    docker_env_vars: parseEnvVars(form.docker_env_vars_raw),
+    docker_cmd_args: parseCmdArgs(form.docker_cmd_args_raw),
+  }
+  if (image) return dockerFields
+
+  return {
+    ...dockerFields,
+    command: form.command.trim() || null,
+    command_args: parseCmdArgs(form.command_args_raw),
+    command_env: parseEnvVars(form.command_env_raw),
+  }
 }
 
-export function formatHealthCheckTime(iso) {
-  if (!iso) return '—'
-  try {
-    const d = new Date(iso)
-    if (Number.isNaN(d.getTime())) return String(iso)
-    return new Intl.DateTimeFormat('en-US', {
-      year: 'numeric',
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      timeZoneName: 'short',
-    }).format(d)
-  } catch {
-    return String(iso)
-  }
+export function hasWhitespace(value) {
+  return /\s/.test(String(value || ''))
 }
 
 export function emptyDiscoverForm() {
@@ -91,20 +91,26 @@ export function mcpCategoryLabel(category) {
   return trimmed
 }
 
-export function healthStatusLabel(status) {
-  if (status === 'policy_blocked') return 'allowlist'
-  if (status === 'not_found') return 'not found'
-  return status || '—'
+const HEALTH_LABELS = {
+  ok: 'adminUi.mcpHealthOk',
+  error: 'adminUi.mcpHealthError',
+  skipped: 'adminUi.mcpHealthSkipped',
+  policy_blocked: 'adminUi.mcpHealthBlocked',
+  not_found: 'adminUi.mcpHealthNotFound',
+}
+
+export function healthStatusLabel(status, t) {
+  return Object.hasOwn(HEALTH_LABELS, status) ? t(HEALTH_LABELS[status]) : status || '—'
 }
 
 export function healthStatusColor(status) {
-  if (status === 'ok') return 'text-green-400'
-  if (status === 'policy_blocked' || status === 'skipped') return 'text-amber-300'
-  if (status === 'not_found') return 'text-slate-400'
-  return 'text-red-400'
+  if (status === 'ok') return 'text-success'
+  if (status === 'policy_blocked' || status === 'skipped') return 'text-warning'
+  if (status === 'not_found') return 'text-ash'
+  return 'text-danger'
 }
 
-export { aggregateServerHealthRow, healthRuntimeKey, mergeHealthResult } from './healthMerge'
+export { aggregateServerHealthRow, healthRuntimeKey, mergeHealthResult } from './healthMerge.js'
 
 export function upsertServerIntoCursorJsonText(rawText, form) {
   const baseText = (rawText || '').trim() || '{"mcpServers": {}}'

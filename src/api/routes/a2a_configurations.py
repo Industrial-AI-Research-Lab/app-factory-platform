@@ -3,9 +3,11 @@ from typing import List, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, status, Path, Query
 from fastapi.responses import StreamingResponse
 from pymongo.errors import DuplicateKeyError
+from a2a.utils.errors import TaskNotCancelableError, TaskNotFoundError
 import json
 
 from api import deps
+from api.secret_config_route import SecretConfigRoute
 from api.auth.middleware import require_role
 from api.auth.tenant_context import TenantContext, get_tenant_context
 from schemas.configuration_schemas import (
@@ -22,11 +24,13 @@ from api.services.a2a_configuration_service import (
     A2AConfigurationService,
     _reject_stream_longrunning_conflict,
 )
-from integrations.a2a_client import A2AClientFactory
+from integrations.a2a_client import A2AClientFactory, A2AServerNotFoundError
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/configurations/a2a", tags=["a2a configurations"])
+router = APIRouter(
+    prefix="/api/configurations/a2a", tags=["a2a configurations"], route_class=SecretConfigRoute
+)
 
 
 def get_a2a_service() -> A2AConfigurationService:
@@ -432,6 +436,16 @@ async def get_a2a_task(
             task_id=task_id
         )
         return task
+    except A2AServerNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"A2A server with id {server_id} not found"
+        )
+    except TaskNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"A2A task with id {task_id} not found"
+        )
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -457,6 +471,21 @@ async def cancel_a2a_task(
             task_id=task_id
         )
         return task
+    except A2AServerNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"A2A server with id {server_id} not found"
+        )
+    except TaskNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"A2A task with id {task_id} not found"
+        )
+    except TaskNotCancelableError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"A2A task with id {task_id} cannot be canceled"
+        )
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

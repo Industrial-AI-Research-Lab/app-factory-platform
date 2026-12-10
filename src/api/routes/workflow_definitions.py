@@ -10,33 +10,36 @@ from typing import Any, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from api.deps import get_storage
+from api.deps import get_message_store, get_storage
 from api.auth.tenant_context import TenantContext, get_tenant_context
+from api.services.workflow_authorship import attach_workflow_authorship
+from api.services.workflow_references import (
+    refuse_while_projects_run,
+    refuse_while_projects_wait_at,
+)
+from api.services.workflow_visibility import (
+    list_visible_workflows,
+    requested_workflow_scope,
+    workflow_visible_to,
+)
 from context.shared_context import (
     FULL_CONTEXT_READS_TOKEN,
     READ_ONLY_CONTEXT_KEYS,
+    WRITABLE_CONTEXT_KEYS,
     WORKFLOW_DEFAULT_READS_TOKEN,
 )
-from config.configuration_cow import prepare_configuration_cow_update
 from config.configuration_reference_validation import (
     known_tenant_ids_from_storage,
     known_wire_names_from_storage,
     normalize_workflow_node_references,
 )
-from config.configuration_resolution import (
-    agent_wire_name_from_doc,
-    resolve_tenant_config_for_read,
-)
-from config.agent_loader import dedupe_agent_configs_by_wire_name
+from config.configuration_resolution import agent_wire_name_from_doc
 from orchestration.map_node_contract import map_node_errors
+from orchestration.project_workflow import resolve_project_workflow
 from orchestration.tool_node_contract import binding_errors, tool_node_errors
-from orchestration.validator_operators import (
-    FIELD_OPERATORS,
-    VALUE_RELATION_OPERATORS,
-    missing_path_error,
-    needs_other_key,
-    relation_param_errors,
-)
+from orchestration.validator_id_sets import id_set_config_errors
+from orchestration.validator_relations import relation_config_errors
+from schemas.node_bounds import MAX_OUTPUT_REPAIRS_BOUNDS, MAX_TOOL_FAILURES_BOUNDS, REJECT_RETRY_BOUNDS
 from schemas.configuration_schemas import (
     DAGValidateRequest,
     DAGValidationResult,
@@ -47,6 +50,7 @@ from schemas.configuration_schemas import (
     sync_entity_descriptions_for_save,
     normalize_workflow_execution_mode,
 )
+from utils.phase_output_contract import PhaseOutputSchemaError, validate_phase_output_schema
 
 logger = logging.getLogger(__name__)
 
@@ -65,20 +69,15 @@ router = APIRouter(
 @router.get("/", response_model=List[WorkflowDefinitionResponse])
 async def list_workflow_definitions(
     enabled_only: bool = True,
+    scope: Optional[frozenset[str]] = Depends(requested_workflow_scope),
     ctx: TenantContext = Depends(get_tenant_context),
 ):
-    """Return workflow definitions scoped to caller's tenant + __system__."""
+    """Return the caller's own tenant's workflows; root may pick other tenants."""
     storage = _storage_or_fail()
-    tid = None if ctx.is_root else ctx.tenant_id
-    workflows = await storage.get_workflow_definitions(tenant_id=tid)
-    if tid and not ctx.is_root:
-        if enabled_only:
-            workflows = dedupe_agent_configs_by_wire_name(
-                [w for w in workflows if isinstance(w, dict)],
-                str(tid),
-                enabled_only=True,
-            )
-    return workflows
+    workflows = await list_visible_workflows(
+        storage, ctx, scope, enabled_only=enabled_only,
+    )
+    return await attach_workflow_authorship(storage, workflows, ctx)
 
 
 # ---------------------------------------------------------------------------
@@ -102,17 +101,10 @@ async def get_workflow_definition(workflow_id: str, ctx: TenantContext = Depends
     """Return a single workflow definition by ID."""
     storage = _storage_or_fail()
     doc = await _get_workflow_scoped(storage, workflow_id, ctx)
-    if not doc:
+    if not doc or not workflow_visible_to(ctx, doc):
         raise HTTPException(status_code=404, detail=f"Workflow '{workflow_id}' not found")
-    if not ctx.is_root and doc.get("tenant_id") not in (ctx.tenant_id, "__system__", None):
-        raise HTTPException(status_code=404, detail=f"Workflow '{workflow_id}' not found")
-    if not ctx.is_root:
-        doc = await resolve_tenant_config_for_read(
-            doc,
-            tenant_id=str(ctx.tenant_id),
-            resolve_configuration=storage.resolve_workflow_definition,
-        )
-    return doc
+    enriched = await attach_workflow_authorship(storage, [doc], ctx)
+    return enriched[0]
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +118,7 @@ async def create_workflow_definition(
     """Create a new workflow definition (validates DAG first), stamped with tenant_id."""
     storage = _storage_or_fail()
 
-    tenant_id = _workflow_lookup_tenant(ctx, for_write=True) or SYSTEM_TENANT_ID
+    tenant_id = await _creation_tenant(storage, body.tenant_id, ctx)
     wire = str(body.id).strip()
     existing = await storage.find_workflow_definition_by_name(tenant_id, wire)
     if existing:
@@ -161,7 +153,7 @@ async def create_workflow_definition(
             "nodes": nodes_raw,
             "edges": edges_raw,
             "is_default": body.is_default,
-            "tenant_id": SYSTEM_TENANT_ID if ctx.is_root else ctx.tenant_id,
+            "tenant_id": tenant_id,
         },
         wire_id=wire,
     )
@@ -183,7 +175,7 @@ async def create_workflow_definition(
         wire_names = await known_wire_names_from_storage(storage)
         await normalize_workflow_node_references(
             doc.get("nodes"),
-            tenant_id=str(doc.get("tenant_id") or ctx.tenant_id or SYSTEM_TENANT_ID),
+            tenant_id=tenant_id,
             storage=storage,
             known_tenant_ids=tenant_ids,
             known_wire_names=wire_names,
@@ -195,8 +187,12 @@ async def create_workflow_definition(
     persisted = await storage.get_workflow_definition(saved_id)
     if not persisted:
         persisted = {**doc, "_id": saved_id}
-    logger.info("[CONFIG-API] Created workflow '%s' (tenant=%s)", saved_id, ctx.tenant_id)
-    return persisted
+    logger.info(
+        "[CONFIG-API] Created workflow '%s' tenant=%s caller_tenant=%s",
+        saved_id, tenant_id, ctx.tenant_id,
+    )
+    enriched = await attach_workflow_authorship(storage, [persisted], ctx)
+    return enriched[0]
 
 
 # ---------------------------------------------------------------------------
@@ -213,8 +209,7 @@ async def update_workflow_definition(
     existing = await _get_workflow_scoped(storage, workflow_id, ctx)
     if not existing:
         raise HTTPException(status_code=404, detail=f"Workflow '{workflow_id}' not found")
-
-    if not ctx.is_root and existing.get("tenant_id") not in (ctx.tenant_id, SYSTEM_TENANT_ID, None):
+    if not workflow_visible_to(ctx, existing):
         raise HTTPException(status_code=403, detail="Cannot modify config from another tenant")
 
     updates = body.model_dump(exclude_unset=True)
@@ -238,44 +233,34 @@ async def update_workflow_definition(
             updates.pop("name", None)
             updates["display_name"] = str(new_name).strip()
 
-        # Reject rename that would collide with an existing workflow's wire name.
-        # Only check on direct-update path: CoW preserves the old wire name
-        # (normalize_configuration_identity forces name back to had_wire), so
-        # there is nothing to collide on inherited (__system__) workflows.
-        is_direct_update = ctx.is_root or existing.get("tenant_id") in (ctx.tenant_id, None)
-        if is_direct_update and new_wire and new_wire != had_wire:
+        if new_wire and new_wire != had_wire:
             collision = await storage.find_workflow_definition_by_name(owner_tenant, new_wire)
-            if collision and str(collision["_id"]) != str(workflow_id):
+            if collision and str(collision["_id"]) != str(existing["_id"]):
                 raise HTTPException(
                     status_code=409,
                     detail=f"A workflow named '{new_name}' already exists",
                 )
+
+    # A project holding the _id finds a renamed workflow; one holding the old name does not.
+    if "name" in updates and (
+        str(updates["name"] or "").strip() != str(existing.get("name") or "").strip()
+    ):
+        await refuse_while_projects_run(storage, existing, action="rename", id_references=False)
 
     # Serialize nodes/edges from the Pydantic models directly (not from
     # model_dump output) so that aliases are applied correctly:
     #   WorkflowEdge.source → "from", WorkflowEdge.target → "to"
     if body.nodes is not None:
         updates["nodes"] = [n.model_dump(exclude_none=True) for n in body.nodes]
+        kept = {n.get("id") for n in updates["nodes"]}
+        await refuse_while_projects_wait_at(
+            storage, get_message_store(), existing,
+            {n.get("id") for n in existing.get("nodes") or []} - kept,
+        )
     if body.edges is not None:
         updates["edges"] = [e.model_dump(by_alias=True, exclude_none=True) for e in body.edges]
 
-    try:
-        if ctx.is_root or existing.get("tenant_id") in (ctx.tenant_id, None):
-            merged = {**existing, **updates}
-            target_id = workflow_id
-        else:
-            merged, target_id = await prepare_configuration_cow_update(
-                existing,
-                tenant_id=str(ctx.tenant_id),
-                updates=updates,
-                resolve_configuration=storage.resolve_workflow_definition,
-                get_configuration=storage.get_workflow_definition,
-                find_by_name=storage.find_workflow_definition_by_name,
-            )
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    merged = {**existing, **updates}
 
     if "default_reads" in updates and updates["default_reads"] is None:
         merged.pop("default_reads", None)
@@ -319,24 +304,19 @@ async def update_workflow_definition(
         nodes,
     )
 
-    if target_id == workflow_id:
-        # Direct update — _id stays fixed, rename is just $set on name
-        owner_tenant = str(merged.get("tenant_id") or ctx.tenant_id or SYSTEM_TENANT_ID)
-        saved_id = await storage.update_workflow_definition_by_id(
-            str(existing["_id"]), owner_tenant, merged, actor_id=ctx.user_id,
-        )
-        if not saved_id:
-            raise HTTPException(status_code=404, detail=f"Workflow '{workflow_id}' not found or not owned by tenant")
-    else:
-        # CoW: creating a new tenant-scoped override
-        saved_id = await storage.save_workflow_definition(merged, actor_id=ctx.user_id)
-    persisted = await storage.get_workflow_definition(saved_id or str(existing["_id"]))
-
+    owner_tenant = str(merged.get("tenant_id") or ctx.tenant_id or SYSTEM_TENANT_ID)
+    saved_id = await storage.update_workflow_definition_by_id(
+        str(existing["_id"]), owner_tenant, merged, actor_id=ctx.user_id,
+    )
+    if not saved_id:
+        raise HTTPException(status_code=404, detail=f"Workflow '{workflow_id}' not found or not owned by tenant")
+    persisted = await storage.get_workflow_definition(saved_id)
 
     if not persisted:
         persisted = {**merged, "_id": saved_id}
     logger.info("[CONFIG-API] Updated workflow '%s' fields=%s", saved_id, list(updates.keys()))
-    return persisted
+    enriched = await attach_workflow_authorship(storage, [persisted], ctx)
+    return enriched[0]
 
 
 # ---------------------------------------------------------------------------
@@ -349,27 +329,13 @@ async def delete_workflow_definition(workflow_id: str, ctx: TenantContext = Depe
     storage = _storage_or_fail()
 
     existing = await _get_workflow_scoped(storage, workflow_id, ctx)
-    if not existing:
-        raise HTTPException(status_code=404, detail=f"Workflow '{workflow_id}' not found")
-    if not ctx.is_root and existing.get("tenant_id") not in (ctx.tenant_id, SYSTEM_TENANT_ID, None):
+    if not existing or not workflow_visible_to(ctx, existing):
         raise HTTPException(status_code=404, detail=f"Workflow '{workflow_id}' not found")
 
-    effective = existing
-    if not ctx.is_root:
-        effective = await resolve_tenant_config_for_read(
-            existing,
-            tenant_id=str(ctx.tenant_id),
-            resolve_configuration=storage.resolve_workflow_definition,
-        )
-        if str(effective.get("tenant_id") or "") == SYSTEM_TENANT_ID:
-            raise HTTPException(status_code=403, detail="Cannot delete config from another tenant")
-
-    if not ctx.is_root and effective.get("tenant_id") not in (ctx.tenant_id, None):
-        raise HTTPException(status_code=403, detail="Cannot delete config from another tenant")
-
-    effective_id = str(effective.get("_id") or workflow_id)
-    await storage.delete_workflow_definition(effective_id)
-    logger.info("[CONFIG-API] Deleted workflow '%s'", effective_id)
+    existing_id = str(existing.get("_id") or workflow_id)
+    await refuse_while_projects_run(storage, existing, action="delete")
+    await storage.delete_workflow_definition(existing_id)
+    logger.info("[CONFIG-API] Deleted workflow '%s'", existing_id)
 
 
 # ---------------------------------------------------------------------------
@@ -381,16 +347,8 @@ async def validate_workflow(workflow_id: str, ctx: TenantContext = Depends(get_t
     """Validate the DAG of an existing workflow definition."""
     storage = _storage_or_fail()
     doc = await _get_workflow_scoped(storage, workflow_id, ctx)
-    if not doc:
+    if not doc or not workflow_visible_to(ctx, doc):
         raise HTTPException(status_code=404, detail=f"Workflow '{workflow_id}' not found")
-    if not ctx.is_root and doc.get("tenant_id") not in (ctx.tenant_id, SYSTEM_TENANT_ID, None):
-        raise HTTPException(status_code=404, detail=f"Workflow '{workflow_id}' not found")
-    if not ctx.is_root:
-        doc = await resolve_tenant_config_for_read(
-            doc,
-            tenant_id=str(ctx.tenant_id),
-            resolve_configuration=storage.resolve_workflow_definition,
-        )
 
     return _dag_validation_with_static_mode(
         validate_dag(
@@ -489,9 +447,14 @@ def validate_dag(
             )
             _validate_writes_list(f"Phase node '{node_id}' writes", node.get("writes"), errors)
             _validate_max_retries(node_id, node.get("max_retries"), errors)
-            _validate_max_output_repairs(
-                node_id, node.get("max_output_repairs"), errors
-            )
+            _validate_phase_output_schema(node_id, node.get("output_schema"), errors)
+            for field, bounds in (
+                ("max_tool_failures", MAX_TOOL_FAILURES_BOUNDS),
+                ("max_output_repairs", MAX_OUTPUT_REPAIRS_BOUNDS),
+            ):
+                _validate_node_bound(
+                    f"Phase node '{node_id}' {field}", node.get(field), bounds, errors
+                )
         elif node_type == "tool":
             errors.extend(tool_node_errors(node))
             _validate_reads_list(
@@ -503,6 +466,10 @@ def validate_dag(
             _validate_writes_list(f"Tool node '{node_id}' writes", node.get("writes"), errors)
         elif node_type == "map":
             errors.extend(map_node_errors(node))
+            _validate_node_bound(
+                f"Map node '{node_id}' max_output_repairs",
+                node.get("max_output_repairs"), MAX_OUTPUT_REPAIRS_BOUNDS, errors
+            )
             _validate_reads_list(
                 f"Map node '{node_id}' reads",
                 node.get("reads"),
@@ -527,6 +494,8 @@ def validate_dag(
                 warnings.append(
                     f"Validator node '{node_id}' has no 'rejected' edge — on fail the workflow terminates"
                 )
+
+    _validate_phase_output_schema_checks(nodes, edges, errors)
 
     # 4. Cycle detection (Kahn's algorithm)
     # Skip "rejected" back-edges from approval_gate, validator and map nodes — they
@@ -622,11 +591,15 @@ def _storage_or_fail():
     return storage
 
 
-def _workflow_lookup_tenant(ctx: TenantContext, *, for_write: bool = False) -> str | None:
-    """Tenant scope for workflow wire-name resolution."""
-    if ctx.is_root:
-        return SYSTEM_TENANT_ID if for_write else None
-    return str(ctx.tenant_id)
+async def _creation_tenant(storage, requested: Optional[str], ctx: TenantContext) -> str:
+    if requested is None or requested == ctx.tenant_id:
+        return str(ctx.tenant_id)
+    if not ctx.is_root:
+        raise HTTPException(status_code=403, detail="Cannot create a workflow in another tenant")
+    # __system__ is not in the tenant registry, yet it is where platform workflows live.
+    if requested != SYSTEM_TENANT_ID and not await storage.get_tenant(requested):
+        raise HTTPException(status_code=404, detail=f"Tenant '{requested}' not found")
+    return requested
 
 
 async def _get_workflow_scoped(
@@ -634,10 +607,12 @@ async def _get_workflow_scoped(
     workflow_id: str,
     ctx: TenantContext,
 ):
-    return await storage.get_workflow_definition(
-        workflow_id,
-        tenant_id=_workflow_lookup_tenant(ctx),
-    )
+    """A name resolves in the caller's own tenant, then in ``__system__``. A non-root caller
+    naming a system workflow, by id or by name, gets its own tenant's copy when it has one —
+    the copy the engine runs for that tenant; root gets exactly the document an id names."""
+    if ctx.is_root:
+        return await storage.get_workflow_definition(workflow_id, tenant_id=ctx.tenant_id or None)
+    return await resolve_project_workflow(storage, workflow_id, str(ctx.tenant_id))
 
 
 def _normalize_key_list(value: Any) -> Any:
@@ -749,7 +724,13 @@ def _validate_a2a_node_contract(node_id: str, node: dict, errors: list[str]) -> 
             elif "artifact_name" not in write:
                 errors.append(f"A2A node '{node_id}' writes[{i}] missing 'artifact_name'")
 
-_VALIDATOR_CHECK_KINDS = {"structural", "json_schema", "value_relation", "id_set_equals"}
+_VALIDATOR_CHECK_KINDS = {
+    "structural",
+    "json_schema",
+    "value_relation",
+    "id_set_equals",
+    "phase_output_schema",
+}
 _VALIDATOR_VALUE_TYPES = {"dict", "array", "string", "number", "bool"}
 # Only these have __len__ at runtime (validators.py::_check_structural) — a
 # min_length/max_length paired with "number"/"bool" always rejects, no matter
@@ -764,57 +745,35 @@ def _validate_value_relation_check(
     check: dict,
     errors: list,
 ) -> None:
-    operator = check.get("operator")
-    for path_field in ("key", "other_key") if needs_other_key(check) else ("key",):
-        path = check.get(path_field)
-        if isinstance(path, str) and path.strip():
-            continue
-        errors.append(
-            f"Validator node '{node_id}' {field_name}[{index}] "
-            f"{missing_path_error(path_field, operator)}"
-        )
-    if not isinstance(operator, str) or operator not in VALUE_RELATION_OPERATORS:
-        errors.append(
-            f"Validator node '{node_id}' {field_name}[{index}] has unknown "
-            f"value_relation operator '{operator}'"
-        )
-        return
     errors.extend(
         f"Validator node '{node_id}' {field_name}[{index}] {error}"
-        for error in relation_param_errors(operator, check)
+        for error in relation_config_errors(check)
     )
-    if operator in FIELD_OPERATORS and (
-        not isinstance(check.get("field"), str) or not check["field"].strip()
-    ):
+
+
+def _validate_phase_output_schema(node_id: str, schema: object, errors: list) -> None:
+    if schema is None:
+        return
+    try:
+        validate_phase_output_schema(schema)
+    except PhaseOutputSchemaError as exc:
         errors.append(
-            f"Validator node '{node_id}' {operator} requires a non-empty field"
+            f"Phase node '{node_id}' output_schema is not a valid schema: {exc}"
         )
-    fields = check.get("fields")
-    if operator == "same_item_ids" and fields is not None:
-        if (
-            not isinstance(fields, list)
-            or not fields
-            or any(not isinstance(field, str) or not field.strip() for field in fields)
-            or len(fields) != len(set(fields))
-        ):
-            errors.append(
-                f"Validator node '{node_id}' {field_name}[{index}] same_item_ids "
-                "fields must be non-empty unique strings"
-            )
 
 
 def _validate_validator_node_contract(node_id: str, node: dict, errors: list) -> None:
     """Validator checks are executed verbatim by the engine, so malformed
     entries must die at save-time, not mid-run."""
-    # Per-validator reject→retry cap (AppFactory-77 F3, ADR-0011). Same shape/bounds as
-    # phase max_retries; a malformed value would otherwise fall back to "no cap" at
-    # runtime, silently dropping a guard the author asked for — reject it here instead.
+    # A malformed cap would fall back to "no cap" at runtime, silently
+    # dropping a guard the author asked for.
     cap = node.get("max_reject_retries")
+    low, high = REJECT_RETRY_BOUNDS
     if cap is not None:
         if isinstance(cap, bool) or not isinstance(cap, int):
             errors.append(f"Validator node '{node_id}' max_reject_retries must be an integer")
-        elif cap < 0 or cap > 10:
-            errors.append(f"Validator node '{node_id}' max_reject_retries must be between 0 and 10")
+        elif not low <= cap <= high:
+            errors.append(f"Validator node '{node_id}' max_reject_retries must be between {low} and {high}")
     checks = node.get("checks")
     if not checks:
         errors.append(f"Validator node '{node_id}' has no checks")
@@ -826,7 +785,7 @@ def _validate_validator_node_contract(node_id: str, node: dict, errors: list) ->
         if not isinstance(check, dict):
             errors.append(f"Validator node '{node_id}' checks[{i}] must be an object")
             continue
-        if not str(check.get("key") or "").strip():
+        if not isinstance(check.get("key"), str) or not check["key"].strip():
             errors.append(f"Validator node '{node_id}' checks[{i}] missing 'key'")
         kind = check.get("kind", "structural")
         if kind not in _VALIDATOR_CHECK_KINDS:
@@ -836,8 +795,8 @@ def _validate_validator_node_contract(node_id: str, node: dict, errors: list) ->
             continue
         if kind == "json_schema":
             schema = check.get("json_schema")
-            # An empty {} passes isinstance but the runner (validators.py::_check_json_schema)
-            # treats a falsy schema as missing and always rejects at run time — catch it here too.
+            # An empty schema is valid JSON Schema, but this check kind requires
+            # a constraint; keep save-time and runtime acceptance aligned.
             if not (isinstance(schema, dict) and schema):
                 errors.append(
                     f"Validator node '{node_id}' checks[{i}] (json_schema) missing or empty 'json_schema' object"
@@ -862,23 +821,41 @@ def _validate_validator_node_contract(node_id: str, node: dict, errors: list) ->
                         errors.append(
                             f"Validator node '{node_id}' checks[{i}] (json_schema) is not a valid schema: {e.message}"
                         )
-        if kind == "value_relation":
-            _validate_value_relation_check(node_id, "checks", i, check, errors)
-        if kind == "id_set_equals":
-            for field in ("other_key", "id_field", "other_id_field"):
-                value = check.get(field)
-                if not isinstance(value, str) or not value.strip():
-                    errors.append(
-                        f"Validator node '{node_id}' checks[{i}] missing '{field}'"
-                    )
-            fields = check.get("fields", [])
-            if (
-                not isinstance(fields, list)
-                or any(not isinstance(f, str) or not f.strip() for f in fields)
-                or len(fields) != len(set(fields))
-            ):
+        if kind in ("value_relation", "id_set_equals"):
+            config_errors = (
+                relation_config_errors(check)
+                if kind == "value_relation"
+                else id_set_config_errors(check)
+            )
+            for error in config_errors:
+                message = f"Validator node '{node_id}' checks[{i}] {error}"
+                if message not in errors:
+                    errors.append(message)
+        if kind == "phase_output_schema":
+            raw_key = check.get("key")
+            if isinstance(raw_key, str) and raw_key != raw_key.strip():
                 errors.append(
-                    f"Validator node '{node_id}' id_set_equals fields must be unique non-empty strings"
+                    f"Validator node '{node_id}' checks[{i}] (phase_output_schema) "
+                    "key must not contain surrounding whitespace"
+                )
+            raw_source_phase_id = check.get("source_phase_id")
+            if raw_source_phase_id is None or raw_source_phase_id == "":
+                errors.append(
+                    f"Validator node '{node_id}' checks[{i}] (phase_output_schema) missing 'source_phase_id'"
+                )
+            elif not isinstance(raw_source_phase_id, str):
+                errors.append(
+                    f"Validator node '{node_id}' checks[{i}] (phase_output_schema) "
+                    "source_phase_id must be a string"
+                )
+            elif raw_source_phase_id != raw_source_phase_id.strip():
+                errors.append(
+                    f"Validator node '{node_id}' checks[{i}] (phase_output_schema) "
+                    "source_phase_id must not contain surrounding whitespace"
+                )
+            if "json_schema" in check:
+                errors.append(
+                    f"Validator node '{node_id}' checks[{i}] (phase_output_schema) must not define 'json_schema'"
                 )
         if kind == "structural":
             vtype = check.get("type")
@@ -956,6 +933,73 @@ def _validate_validator_node_contract(node_id: str, node: dict, errors: list) ->
         _validate_value_relation_check(node_id, "refine_checks", i, check, errors)
 
 
+def _validate_phase_output_schema_checks(nodes: list, edges: list, errors: list) -> None:
+    node_by_id = {str(node.get("id") or ""): node for node in nodes}
+    forward_edges: dict[str, list[str]] = defaultdict(list)
+    for edge in edges:
+        if edge.get("condition") == "rejected":
+            continue
+        source = str(edge.get("from", edge.get("source", "")) or "")
+        target = str(edge.get("to", edge.get("target", "")) or "")
+        forward_edges[source].append(target)
+
+    for validator in nodes:
+        if validator.get("type") != "validator":
+            continue
+        validator_id = str(validator.get("id") or "<unknown>")
+        for index, check in enumerate(validator.get("checks") or []):
+            if not isinstance(check, dict) or check.get("kind") != "phase_output_schema":
+                continue
+            source_id = str(check.get("source_phase_id") or "").strip()
+            source = node_by_id.get(source_id)
+            key = str(check.get("key") or "").strip()
+            if not source_id or source is None or source.get("type") != "phase":
+                errors.append(
+                    f"Validator node '{validator_id}' checks[{index}] references unknown phase '{source_id}'"
+                )
+                continue
+            if not isinstance(source.get("output_schema"), dict):
+                errors.append(
+                    f"Validator node '{validator_id}' checks[{index}] phase '{source_id}' has no output_schema"
+                )
+            writes = source.get("writes") or []
+            if not isinstance(writes, list):
+                continue
+            if len(writes) != 1:
+                errors.append(
+                    f"Validator node '{validator_id}' checks[{index}] requires phase "
+                    f"'{source_id}' to have exactly one write; use json_schema "
+                    "to check one key of a multi-write phase"
+                )
+            if key not in writes:
+                errors.append(
+                    f"Validator node '{validator_id}' checks[{index}] key '{key}' is not declared by phase '{source_id}' writes"
+                )
+            if key in WRITABLE_CONTEXT_KEYS:
+                errors.append(
+                    f"Validator node '{validator_id}' checks[{index}] cannot use phase_output_schema "
+                    f"on '{key}': this context key changes the saved shape; use json_schema"
+                )
+            if not _has_forward_path(source_id, validator_id, forward_edges):
+                errors.append(
+                    f"Validator node '{validator_id}' checks[{index}] must run after phase '{source_id}'"
+                )
+
+
+def _has_forward_path(source: str, target: str, edges: dict[str, list[str]]) -> bool:
+    pending = deque([source])
+    visited: set[str] = set()
+    while pending:
+        current = pending.popleft()
+        if current == target:
+            return True
+        if current in visited:
+            continue
+        visited.add(current)
+        pending.extend(edges.get(current, []))
+    return False
+
+
 def _validate_max_retries(node_id: str, value: Any, errors: list[str]) -> None:
     if value is None:
         return
@@ -964,18 +1008,6 @@ def _validate_max_retries(node_id: str, value: Any, errors: list[str]) -> None:
         return
     if value < 0 or value > 10:
         errors.append(f"Phase node '{node_id}' max_retries must be between 0 and 10")
-
-
-def _validate_max_output_repairs(node_id: str, value: Any, errors: list[str]) -> None:
-    if value is None:
-        return
-    if isinstance(value, bool) or not isinstance(value, int):
-        errors.append(f"Phase node '{node_id}' max_output_repairs must be an integer")
-        return
-    if value < 0 or value > 5:
-        errors.append(
-            f"Phase node '{node_id}' max_output_repairs must be between 0 and 5"
-        )
 
 
 def _normalize_edges(edges: list) -> list:
@@ -993,3 +1025,16 @@ def _normalize_edges(edges: list) -> list:
         for key in [k for k, v in edge.items() if v is None]:
             del edge[key]
     return edges
+
+
+def _validate_node_bound(
+    subject: str, value: Any, bounds: tuple[int, int], errors: list[str]
+) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int):
+        errors.append(f'{subject} must be an integer')
+        return
+    low, high = bounds
+    if not low <= value <= high:
+        errors.append(f'{subject} must be between {low} and {high}')

@@ -81,6 +81,31 @@ tools:
               description: "Unified diff text (one file)."
           required: ["path", "diff"]
 
+  - _id: "attachment_upload_from_sandbox"
+    name: "Save Sandbox File as Attachment"
+    description: "Save a file from the project sandbox workspace as a project attachment."
+    category: "attachments"
+    source: "builtin"
+    enabled: true
+    schema:
+      type: "function"
+      function:
+        name: "attachment_upload_from_sandbox"
+        description: "Save a file from the project sandbox workspace as a project attachment."
+        parameters:
+          type: "object"
+          properties:
+            path:
+              type: "string"
+              description: "File path relative to the workspace."
+            filename:
+              type: "string"
+              description: "Optional attachment filename."
+            content_type:
+              type: "string"
+              description: "Optional MIME type."
+          required: ["path"]
+
   - _id: "attachment_presign_get"
     name: "Get Attachment Download URL"
     description: "Generate a temporary presigned URL for downloading a user attachment directly from object storage."
@@ -129,7 +154,7 @@ tools:
 
   - _id: "grep"
     name: "Grep Search"
-    description: "Search codebase using a regex pattern. Use this instead of grep/rg in bash."
+    description: "Search codebase using a regex pattern."
     category: "search"
     source: "builtin"
     enabled: true
@@ -137,7 +162,7 @@ tools:
       type: "function"
       function:
         name: "grep"
-        description: "Search codebase using a regex pattern. Use this instead of grep/rg in bash."
+        description: "Search codebase using a regex pattern."
         parameters:
           type: "object"
           properties:
@@ -184,7 +209,7 @@ tools:
 
   - _id: "bash"
     name: "Run Shell Command"
-    description: "Run a shell command in the sandbox. Do not use grep/rg here; use the grep tool."
+    description: "Run a shell command in the sandbox."
     category: "execution"
     source: "builtin"
     enabled: true
@@ -192,7 +217,7 @@ tools:
       type: "function"
       function:
         name: "bash"
-        description: "Run a shell command in the sandbox. Do not use grep/rg here; use the grep tool."
+        description: "Run a shell command in the sandbox."
         parameters:
           type: "object"
           properties:
@@ -226,6 +251,44 @@ tools:
             max_results:
               type: "integer"
               description: "Max results (default: 5)."
+          required: ["query"]
+
+  - _id: "tavily_search"
+    name: "Tavily Search"
+    description: "Paid web search through the platform's search provider; each call is charged to the run's spend ledger."
+    category: "web"
+    source: "builtin"
+    enabled: true
+    schema:
+      type: "function"
+      function:
+        name: "tavily_search"
+        description: "Search the web through the paid search provider. Returns titles, URLs, snippets and publication or update dates when available; the answer reports the credits charged and whether saving the expense was confirmed. Prefer web_search for casual lookups."
+        parameters:
+          type: "object"
+          properties:
+            query:
+              type: "string"
+              description: "Search query, up to 400 characters."
+            max_results:
+              type: "integer"
+              minimum: 1
+              maximum: 20
+              description: "Rows to return (default 5)."
+            search_depth:
+              type: "string"
+              enum: ["basic", "advanced"]
+              description: "advanced costs twice as much as basic (default basic)."
+            topic:
+              type: "string"
+              enum: ["general", "news"]
+              description: "news restricts results to news sources (default general)."
+            include_domains:
+              type: "array"
+              items:
+                type: "string"
+              maxItems: 20
+              description: "Only these domains."
           required: ["query"]
 
   # ── planning / task management ───────────────────────────────────
@@ -357,6 +420,93 @@ tools:
 
   # ── deploy (integration) ────────────────────────────────────────────
 
+  - _id: "mcp_build_from_sandbox"
+    name: "Build MCP from Sandbox"
+    description: >
+      Package a sandbox directory and run the MCP ZIP build and smoke pipeline
+      (preflight, docker build, smoke discover). Requires the project owner to be
+      tenant_admin or higher. Returns structured build_status.
+    category: "execution"
+    source: "builtin"
+    enabled: true
+    schema:
+      type: "function"
+      function:
+        name: "mcp_build_from_sandbox"
+        description: >
+          Build an MCP server image from a directory in the project sandbox via the
+          same ZIP import pipeline (preflight, docker build, smoke discover).
+        parameters:
+          type: "object"
+          properties:
+            sandbox_path:
+              type: "string"
+              description: "Directory inside the project sandbox (relative to workspace root)."
+            server_id:
+              type: "string"
+              description: "MCP server id; normalized with -zip suffix like ZIP import."
+            mode:
+              type: "string"
+              description: "stdio or streamable-http (http alias accepted by pipeline)."
+            dockerfile_relative_path:
+              type: "string"
+              description: "Dockerfile path relative to packaged root. Optional if exactly one ready candidate."
+            container_port:
+              type: "integer"
+              description: "Required for streamable-http."
+            endpoint_path:
+              type: "string"
+              description: "HTTP path inside container; default /mcp."
+            force_rebuild:
+              type: "boolean"
+              description: "Re-run build and smoke when package is already ready."
+          required: ["sandbox_path", "server_id", "mode"]
+
+  - _id: "mcp_probe_built_image"
+    name: "Probe MCP Tool on Built Image"
+    description: >
+      Call one tool on a locally built MCP Docker image without registering it in the
+      tenant catalog. Requires the project owner to be tenant_admin or higher.
+      Reuses the project-scoped container until idle timeout.
+    category: "execution"
+    source: "builtin"
+    enabled: true
+    schema:
+      type: "function"
+      function:
+        name: "mcp_probe_built_image"
+        description: >
+          Probe a single MCP tool on a built image tag (streamable-http). Returns
+          success with a truncated result or error with error_class.
+        parameters:
+          type: "object"
+          properties:
+            image_tag:
+              type: "string"
+              description: "Local Docker image tag from MCP package build."
+            server_id:
+              type: "string"
+              description: "Package server id (same as build); runtime uses img-probe-- prefix."
+            mode:
+              type: "string"
+              description: "streamable-http only (http alias accepted)."
+            tool_name:
+              type: "string"
+              description: "MCP tool name to call."
+            arguments:
+              type: "object"
+              description: "Arguments object for the tool call. Default empty object."
+            container_port:
+              type: "integer"
+              description: "Container listen port; default 8080."
+            endpoint_path:
+              type: "string"
+              description: "HTTP path inside container; default /mcp."
+            timeout_seconds:
+              type: "integer"
+              description: "Call timeout; clamped to the tenant MCP call ceiling."
+          required: ["image_tag", "server_id", "mode", "tool_name"]
+
   - _id: "deploy_from_artifacts"
     name: "Deploy from Artifacts"
     description: "Build Docker image from project artifacts and deploy to Kubernetes."
@@ -417,8 +567,6 @@ tools:
           required: ["diagnostics"]
 
   # ── legacy MCP tool aliases (used by tool_registry, not by dispatch) ─
-  # These are the container-use MCP tool names. They map 1:1 to the
-  # dispatch tools above but use the names the MCP server expects.
   # Kept for backward compatibility; will be removed in cleanup task.
 
   - _id: "list_files"

@@ -23,7 +23,11 @@ from fastapi.responses import StreamingResponse
 from api.auth.middleware import require_auth
 from api.auth.tenant_context import TenantContext, get_tenant_context
 from api.auth.tenant_guard import load_authorized_project
-from api.routes.archive_download import download_disposition, is_file_artifact
+from api.routes.archive_download import (
+    data_copy_disposition,
+    download_disposition,
+    is_file_artifact,
+)
 from storage.archive_store import ArchiveStore
 
 logger = logging.getLogger(__name__)
@@ -64,6 +68,15 @@ def _public_record(record: Dict[str, Any], *, full_preview: bool) -> Dict[str, A
             for name, rep in reps.items()
             if isinstance(rep, dict)
         }
+    data_copy = record.get("data_copy")
+    if isinstance(data_copy, dict) and data_copy.get("object_key"):
+        public_copy = {
+            k: data_copy[k]
+            for k in ("format", "content_type", "size_bytes")
+            if data_copy.get(k) is not None
+        }
+        if public_copy:
+            out["data_copy"] = public_copy
     return out
 
 
@@ -91,10 +104,16 @@ async def _owned_record(project_id: str, ref_id: str, tenant_ctx: TenantContext)
     return storage, record
 
 
-async def _stored_object(storage, record: Dict[str, Any], ref_id: str):
+async def _stored_object(
+    storage,
+    record: Dict[str, Any],
+    ref_id: str,
+    *,
+    object_key: Optional[str] = None,
+):
     """The store, key and HEAD of a record's object, or the HTTP error that says why not."""
-    object_key = record.get("object_key")
-    if not object_key:
+    key = object_key if object_key is not None else record.get("object_key")
+    if not key:
         logger.warning("[ARCHIVE] ref=%s — record has no stored object", ref_id)
         raise HTTPException(status_code=404, detail="record has no stored object")
 
@@ -104,7 +123,7 @@ async def _stored_object(storage, record: Dict[str, Any], ref_id: str):
         raise HTTPException(status_code=503, detail="archive object storage is not configured")
 
     try:
-        head = await store.head_blob(object_key)
+        head = await store.head_blob(key)
     except Exception as exc:
         logger.error("[ARCHIVE] head failed for %s: %s", ref_id, exc)
         raise HTTPException(status_code=502, detail="archive storage unavailable")
@@ -112,7 +131,7 @@ async def _stored_object(storage, record: Dict[str, Any], ref_id: str):
         # advisory-index contract: the record outlives the object (retention)
         logger.warning("[ARCHIVE] ref=%s — object gone from storage", ref_id)
         raise HTTPException(status_code=404, detail=_GONE_DETAIL)
-    return store, object_key, head
+    return store, key, head
 
 
 def _object_length(head: Dict[str, Any], record: Dict[str, Any]) -> Optional[int]:
@@ -139,13 +158,48 @@ async def get_archive_ref(
 async def get_archive_download_url(
     project_id: str,
     ref_id: str,
+    copy: Optional[str] = None,
     tenant_ctx: TenantContext = Depends(get_tenant_context),
 ):
-    """Mint a short-TTL presigned GET that saves the byte-exact raw object as a named file."""
-    storage, record = await _owned_record(project_id, ref_id, tenant_ctx)
-    store, object_key, _ = await _stored_object(storage, record, ref_id)
+    """Mint a short-TTL presigned GET that saves the object as a named file.
 
+    ``copy=data`` without a mark is 404 (``detail`` differs from a missing ref).
+    """
+    storage, record = await _owned_record(project_id, ref_id, tenant_ctx)
     ttl = _download_ttl_seconds()
+
+    if copy == "data":
+        data_copy = record.get("data_copy")
+        if not isinstance(data_copy, dict) or not data_copy.get("object_key"):
+            logger.warning("[ARCHIVE] data_copy missing ref=%s project=%s", ref_id, project_id)
+            raise HTTPException(status_code=404, detail="clean data copy not available")
+        extension = ".geojson" if data_copy.get("format") == "geojson" else ".json"
+        store, object_key, _ = await _stored_object(
+            storage, record, ref_id, object_key=data_copy["object_key"]
+        )
+        disposition = data_copy_disposition(record, extension)
+        try:
+            url = await store.presign_get(object_key, ttl, content_disposition=disposition)
+        except Exception as exc:
+            logger.error("[ARCHIVE] data_copy presign failed for %s: %s", ref_id, exc)
+            raise HTTPException(status_code=502, detail="failed to mint download url")
+        logger.info(
+            "[ARCHIVE] download-url copy=data ref=%s project=%s ttl=%d — %s",
+            ref_id, project_id, ttl, disposition,
+        )
+        return {
+            "ref_id": ref_id,
+            "url": url,
+            "expires_in_seconds": ttl,
+            "size_bytes": data_copy.get("size_bytes"),
+            "content_type": data_copy.get("content_type"),
+        }
+
+    if copy is not None:
+        logger.warning("[ARCHIVE] unknown copy=%r ref=%s project=%s", copy, ref_id, project_id)
+        raise HTTPException(status_code=404, detail="unknown copy target")
+
+    store, object_key, _ = await _stored_object(storage, record, ref_id)
     disposition = download_disposition(record)
     try:
         url = await store.presign_get(object_key, ttl, content_disposition=disposition)
@@ -170,9 +224,9 @@ async def get_archive_content(
     ref_id: str,
     tenant_ctx: TenantContext = Depends(get_tenant_context),
 ):
-    """Stream a generated file moved to object storage, for the in-browser ZIP,
-    which cannot read the storage domain. Tool results are refused: they can be
-    tens of megabytes and download through download-url, past this process."""
+    """Stream a generated file moved to object storage for the chat's Generated files
+    card, whose preview cannot read the storage domain. Tool results are refused: they
+    can be tens of megabytes and download through download-url, past this process."""
     storage, record = await _owned_record(project_id, ref_id, tenant_ctx)
     if not is_file_artifact(record):
         logger.warning("[ARCHIVE] content refused ref=%s project=%s — not a generated file", ref_id, project_id)

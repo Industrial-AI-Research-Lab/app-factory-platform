@@ -1,35 +1,56 @@
 import { Navigate, useLocation } from 'react-router-dom'
 import { useAuth } from '../hooks/useAuth.jsx'
-import { Loader2 } from 'lucide-react'
+import { useTranslation } from '../localization/useTranslation'
+import AuthLayout from './AuthLayout'
+import { Button, LoadingState, Panel } from './ui'
 
-export default function ProtectedRoute({ children, requiredRole }) {
-  const { isAuthenticated, hasRole, loading } = useAuth()
-  const location = useLocation()
+export function AuthProfileGate({ children }) {
+  const { loading, profileError, retryProfile, logout } = useAuth()
+  const t = useTranslation()
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-slate-900 flex items-center justify-center">
-        <Loader2 className="w-8 h-8 text-blue-400 animate-spin" />
-      </div>
+      <LoadingState className="min-h-dvh" label={t('auth.loadingProfile')} />
     )
   }
 
-  if (!isAuthenticated()) {
-    return <Navigate to="/login" state={{ from: location }} replace />
+  if (profileError) {
+    return (
+      <AuthLayout>
+        <Panel title={t('auth.profileUnavailable')} className="w-full max-w-md">
+          <p className="text-sm text-graphite">{t('auth.profileUnavailableDescription')}</p>
+          <div className="mt-4 flex flex-wrap gap-2">
+            <Button onClick={retryProfile}>{t('common.retry')}</Button>
+            <Button variant="secondary" onClick={logout}>{t('common.signOut')}</Button>
+          </div>
+        </Panel>
+      </AuthLayout>
+    )
   }
 
-  if (requiredRole && !hasRole(requiredRole)) {
-    return (
-      <div className="min-h-screen bg-slate-900 flex items-center justify-center">
-        <div className="bg-slate-800 rounded-xl p-8 border border-slate-700 text-center max-w-sm">
-          <h2 className="text-lg font-semibold text-red-400 mb-2">Access Denied</h2>
-          <p className="text-slate-400 text-sm">
-            You need <span className="text-slate-200 font-medium">{requiredRole}</span> role or higher to access this page.
+  return children
+}
+
+export default function ProtectedRoute({ children, requiredRole }) {
+  const { isAuthenticated, hasRole } = useAuth()
+  const location = useLocation()
+  const t = useTranslation()
+
+  let content = children
+  if (!isAuthenticated()) {
+    content = <Navigate to="/login" state={{ from: location }} replace />
+  } else if (requiredRole && !hasRole(requiredRole)) {
+    content = (
+      <div className="flex min-h-[60vh] items-center justify-center bg-canvas px-4">
+        <div className="bg-paper rounded-xl p-8 border border-hairline text-center max-w-sm">
+          <h2 className="text-lg font-semibold text-danger mb-2">{t('auth.accessDenied')}</h2>
+          <p className="text-ash text-sm">
+            {t('auth.requiresRole', { role: t(`shell.roles.${requiredRole}`, { defaultValue: requiredRole }) })}
           </p>
         </div>
       </div>
     )
   }
 
-  return children
+  return <AuthProfileGate>{content}</AuthProfileGate>
 }

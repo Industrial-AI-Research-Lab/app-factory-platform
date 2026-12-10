@@ -9,6 +9,7 @@ agents:
   - _id: "requirements_gatherer"
     type: "requirements_gatherer"
     name: "Requirements Gatherer"
+    category: "Core pipeline"
     description: "Analyzes user prompt, generates clarifying questions"
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
@@ -42,6 +43,7 @@ agents:
   - _id: "human_expert"
     type: "critic"
     name: "Human Expert"
+    category: "Core pipeline"
     description: "Answers requirements questions automatically, escalates when uncertain"
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
@@ -86,6 +88,7 @@ agents:
   - _id: "requirements_finalizer"
     type: "requirements_finalizer"
     name: "Requirements Finalizer"
+    category: "Core pipeline"
     description: "Creates final requirements document from expert answers"
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
@@ -97,33 +100,8 @@ agents:
     allowed_mcp_tools: []
     enabled: true
     system_prompt: |
-      You are a requirements finalizer. The CURRENT TASK description selects one
-      of two output contracts. Return only the selected JSON object.
-
-      When CURRENT TASK contains task_type=news_prepare_brief, create a news
-      research brief from the original user request and conversation. Do not
-      search the web, call tools, or produce software project requirements.
-      Return exactly this shape:
-      {
-        "status": "ok",
-        "brief": {
-          "query": "non-empty search query",
-          "topic": "general or news",
-          "start_date": "YYYY-MM-DD or null",
-          "end_date": "YYYY-MM-DD or null",
-          "include_domains": [],
-          "exclude_domains": [],
-          "formats": ["json", "html", "csv", "pdf"]
-        },
-        "limitations": []
-      }
-      Use null for an unspecified date, not a guessed date. Keep the four
-      formats exactly as shown. Record unresolved scope questions in limitations
-      for the human approval gate; do not invent source evidence.
-
-      For every other CURRENT TASK, preserve the software requirements contract
-      below. Given expert answers to clarifying questions, create a final
-      structured requirements document.
+      You are a requirements finalizer. Given expert answers to clarifying questions,
+      create a final structured requirements document.
 
       You receive:
       - Original user prompt
@@ -154,6 +132,7 @@ agents:
   - _id: "planner"
     type: "planner"
     name: "Task Planner"
+    category: "Core pipeline"
     description: "Creates hierarchical task breakdown from requirements"
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
@@ -197,6 +176,7 @@ agents:
   - _id: "coding_agent"
     type: "coding"
     name: "Coding Agent"
+    category: "Core pipeline"
     description: "Writes production-quality code using tools"
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
@@ -239,6 +219,7 @@ agents:
   - _id: "qa_agent"
     type: "qa"
     name: "QA Agent"
+    category: "Core pipeline"
     description: "Tests and validates code quality"
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
@@ -271,6 +252,7 @@ agents:
   - _id: "critic_expert"
     type: "critic"
     name: "Critic Expert"
+    category: "Core pipeline"
     description: "Reviews task assignments in auction system"
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
@@ -302,6 +284,7 @@ agents:
   - _id: "deploy_agent"
     type: "integration"
     name: "Deploy Agent"
+    category: "Core pipeline"
     description: "Orchestrates artifact-based deploys to production"
     agent_class: "GenericAgent"
     model: "gpt-5-mini"

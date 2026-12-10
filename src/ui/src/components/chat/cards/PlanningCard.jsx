@@ -1,5 +1,7 @@
+import { useTranslation } from '../../../localization/useTranslation'
 import { ListChecks } from 'lucide-react'
 import { truncatePreviewText } from './previewUtils'
+import { maskBrand } from '../../../utils/brand'
 
 function normalizeTask(task, index) {
   if (typeof task === 'string') {
@@ -18,10 +20,11 @@ function normalizeTask(task, index) {
 }
 
 function previewText(value) {
-  return truncatePreviewText(value).text
+  return maskBrand(truncatePreviewText(value).text)
 }
 
 export default function PlanningCard({ data }) {
+  const t = useTranslation()
   const payload = data?.plan && typeof data.plan === 'object' ? data.plan : data
   const tasks = Array.isArray(payload?.tasks) ? payload.tasks : []
   const phases = Array.isArray(payload?.phases)
@@ -31,10 +34,10 @@ export default function PlanningCard({ data }) {
       : []
 
   return (
-    <div className="rounded-xl border border-slate-700 bg-slate-900/60 p-4 space-y-4">
+    <div className="rounded-xl border border-hairline bg-canvas p-4 space-y-4">
       <div className="flex items-center gap-2">
-        <ListChecks className="w-4 h-4 text-blue-400" />
-        <h3 className="text-sm font-semibold text-slate-100">Planning</h3>
+        <ListChecks className="w-4 h-4 text-info" />
+        <h3 className="text-sm font-semibold text-ink">{t('projects.phases.planning')}</h3>
       </div>
 
       {tasks.length > 0 ? (
@@ -42,12 +45,12 @@ export default function PlanningCard({ data }) {
           {tasks.map((task, index) => {
             const normalized = normalizeTask(task, index)
             return (
-              <div key={normalized.id} className="rounded-lg border border-slate-700 bg-slate-800/70 p-3">
-                <p className="text-xs text-slate-400">{previewText(normalized.id)}</p>
-                <p className="text-sm text-slate-100 mt-1">{previewText(normalized.description)}</p>
+              <div key={normalized.id} className="rounded-lg border border-hairline bg-paper p-3">
+                <p className="text-xs text-ash">{previewText(normalized.id)}</p>
+                <p className="text-sm text-ink mt-1">{previewText(normalized.description)}</p>
                 {normalized.dependencies.length > 0 && (
-                  <p className="text-[11px] text-slate-400 mt-2">
-                    Depends on: {previewText(normalized.dependencies.join(', '))}
+                  <p className="text-xs text-ash mt-2">
+                    {t('projectsUi.planDisplay.dependsOn')}{' '}{previewText(normalized.dependencies.join(', '))}
                   </p>
                 )}
               </div>
@@ -55,15 +58,15 @@ export default function PlanningCard({ data }) {
           })}
         </div>
       ) : (
-        <p className="text-xs text-slate-400">No tasks in this planning payload.</p>
+        <p className="text-xs text-ash">{t('projectsUi.planningCard.noTasksInThisPlanningPayload')}</p>
       )}
 
       {phases.length > 0 && (
-        <div className="rounded-lg border border-slate-700 bg-slate-800/50 p-3">
-          <h4 className="text-xs font-semibold text-slate-200 mb-2">Phases</h4>
+        <div className="rounded-lg border border-hairline bg-paper p-3">
+          <h4 className="text-xs font-semibold text-ink mb-2">{t('projectsUi.planningCard.phases')}</h4>
           <ul className="space-y-1">
             {phases.map((phase, index) => (
-              <li key={`${phase.name || 'phase'}-${index}`} className="text-xs text-slate-300">
+              <li key={`${phase.name || 'phase'}-${index}`} className="text-xs text-graphite">
                 {previewText(phase.name || `Phase ${index + 1}`)}
               </li>
             ))}

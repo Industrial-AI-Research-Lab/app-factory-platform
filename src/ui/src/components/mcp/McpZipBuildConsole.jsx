@@ -1,5 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { Copy } from 'lucide-react'
+import { maskBrand } from '../../utils/brand'
+import { useTranslation } from '../../localization/useTranslation'
 
 const PHASE_LABELS = {
   build: 'docker build',
@@ -18,6 +20,7 @@ function phaseHeader(phase, status) {
 }
 
 export default function McpZipBuildConsole({ buildLog, buildStatus, busy, onCopy }) {
+  const t = useTranslation()
   const endRef = useRef(null)
 
   useEffect(() => {
@@ -43,29 +46,29 @@ export default function McpZipBuildConsole({ buildLog, buildStatus, busy, onCopy
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs text-slate-400 font-medium">
+        <span className="text-xs text-ash font-medium">
           {phaseHeader(buildStatus?.phase, buildStatus?.status)}
         </span>
         {text && (
           <button
             type="button"
             onClick={onCopy}
-            className="flex items-center gap-1 text-xs text-slate-400 hover:text-slate-200"
+            className="flex items-center gap-1 text-xs text-ash hover:text-ink"
           >
-            <Copy className="w-3 h-3" /> Copy
+            <Copy className="w-3 h-3" /> {t('adminUi.copy')}
           </button>
         )}
       </div>
       <pre
-        className={`w-full max-h-[280px] overflow-y-auto bg-slate-900 border rounded px-3 py-2 text-xs font-mono leading-relaxed whitespace-pre-wrap break-all ${
-          failed ? 'border-red-800/60 text-red-100/90' : 'border-slate-600 text-slate-200'
+        className={`w-full max-h-[280px] overflow-y-auto bg-canvas border rounded px-3 py-2 text-xs font-mono leading-relaxed whitespace-pre-wrap break-all ${
+          failed ? 'border-danger-line text-danger' : 'border-hairline text-ink'
         }`}
       >
-        {text || '(empty)'}
+        {maskBrand(text) || t('adminUi.empty')}
         <span ref={endRef} />
       </pre>
       {failed && buildStatus?.error && (
-        <p className="text-xs text-red-300">{buildStatus.error}</p>
+        <p className="text-xs text-danger">{maskBrand(buildStatus.error)}</p>
       )}
     </div>
   )

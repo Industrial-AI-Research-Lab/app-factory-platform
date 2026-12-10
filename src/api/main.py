@@ -16,20 +16,23 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
+from utils.console_output import configure_console_output
 from pymongo.errors import ServerSelectionTimeoutError, OperationFailure
 
 from orchestration.orchestrator import Orchestrator
+import research
 from config.agent_loader import load_agents_from_db
 from config.seed_controls import maybe_write_backend_version
 from storage.mongo_backend import MongoStorageBackend
 from storage.artifact_store import ArtifactStore
 from storage.archive_store import ArchiveStore
+from storage.shared_s3_client import close_shared_s3_clients
 from llm.client import LLMClient
 from tools.tool_registry import ToolRegistry
 from tools.mcp_executor import MCPToolExecutor
 from tools.mcp_zip_recovery import recover_zip_mcp_servers
 from events.emitter import EventEmitter
-from sandbox.container_manager import ContainerManager
+from sandbox.factory import build_container_manager, sandbox_enabled
 from sandbox.external_mcp_manager import ExternalMCPServerManager
 from deploy.service import DeployService
 from telemetry.tracer import get_tracer
@@ -39,6 +42,9 @@ from api import deps
 from api.routes import (
     health_router,
     projects_router,
+    project_workflow_view_router,
+    project_configuration_router,
+    project_restart_router,
     approvals_router,
     control_router,
     runs_router,
@@ -63,15 +69,24 @@ from api.routes import (
     a2a_human_input_router,
     archive_router,
     file_attachments_router,
+    workspace_files_router,
+    workspace_files_link_router,
     tenant_artifacts_router,
+    tenant_llm_connections_router,
+    generation_router,
 )
 from api.auth.routes import router as auth_router
 from api.auth.tenant_routes import router as tenant_router
+from api.routes.tenant_catalog_preview import router as tenant_catalog_preview_router
+from api.routes.file_records_move import router as file_records_move_router
+from api.routes.file_records_move import stop_file_records_move
 from config.seed import seed_run_configurations
 from storage.message_store import MessageStore
 from storage.checkpoint_store import CheckpointStore
 from integrations.a2a_client import A2AClientFactory
 from integrations.checkpoint_logging import install_checkpoint_log_filter
+from sandbox.opensandbox.health import install_probe_log_filter
+from tools.mcp_lean_jsonrpc import install_lean_mcp_client_parse
 
 # Configure logging
 logging.basicConfig(
@@ -80,6 +95,8 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 install_checkpoint_log_filter()
+install_probe_log_filter()
+install_lean_mcp_client_parse()
 for _n in (
         "orchestration.orchestrator",
         "orchestration.auction",
@@ -122,6 +139,16 @@ async def _recover_zip_mcp_servers_on_startup(*, storage, manager) -> None:
         await recover_zip_mcp_servers(storage, manager=manager)
     except Exception:
         logging.exception("[MCP_ZIP_RECOVERY] action=summary status=failed")
+
+
+async def _sync_system_llm_catalog(storage) -> None:
+    from llm.system_catalog_sync import sync_system_catalog
+
+    try:
+        result = await sync_system_catalog(storage)
+        logging.info("[LLM_CATALOG] tenant=__system__ connection=system status=%s count=%s", result.get("status"), result.get("model_count"))
+    except Exception as exc:
+        logging.warning("[LLM_CATALOG] tenant=__system__ connection=system status=error type=%s", type(exc).__name__)
 
 
 def _start_zip_mcp_recovery_task(app: FastAPI, *, storage, manager) -> asyncio.Task:
@@ -330,6 +357,7 @@ def _project_event_persister(orchestrator, storage):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown logic"""
+    configure_console_output()
     print("🚀 Starting AppFactory...")
     logging.info("[SMOKE] app.startup")
 
@@ -339,7 +367,14 @@ async def lifespan(app: FastAPI):
     logging.info("[BOOT] backend_boot_id=%s", boot_id)
     
     load_dotenv(dotenv_path=Path(__file__).resolve().parents[1] / ".env")
-    
+
+    from generation.defaults import log_default_generator_at_startup
+    from utils.heap_reclaim import probe_malloc_trim
+
+    log_default_generator_at_startup()
+    # Early availability log at boot; schedule_heap_reclaim_if_large probes lazily if this is skipped.
+    probe_malloc_trim()
+
     # Version tracking from GitHub Actions
     build_version = os.getenv("BUILD_VERSION", "dev")
     build_sha = os.getenv("BUILD_SHA", "unknown")
@@ -467,19 +502,10 @@ async def lifespan(app: FastAPI):
     event_emitter = EventEmitter(storage_backend=storage)
     
     # Container manager
-    container_enabled = os.getenv("CONTAINER_USE_ENABLED", "true").lower() == "true"
-    container_cli_path = os.getenv("CONTAINER_USE_CLI_PATH", "cu")
-    try:
-        if (not container_cli_path or container_cli_path == "cu") and os.path.exists("/opt/cu/cu"):
-            container_cli_path = "/opt/cu/cu"
-    except Exception:
-        pass
-    from config.artifacts import get_repositories_root
-    repositories_root = get_repositories_root()
-    container_manager = ContainerManager(
-        cli_path=container_cli_path,
+    container_enabled = sandbox_enabled()
+    container_manager = build_container_manager(
         enabled=container_enabled,
-        repositories_root=repositories_root,
+        storage=storage,
     )
     external_mcp_manager = ExternalMCPServerManager(
         docker_binary=os.getenv("DOCKER_BINARY", "docker"),
@@ -530,7 +556,7 @@ async def lifespan(app: FastAPI):
     
     print(f"🐳 Container execution: {'ENABLED' if container_enabled else 'DISABLED (simulated)'}")
     
-    # Initialize orchestrator
+    research.install()
     orchestrator = Orchestrator(
         storage_backend=storage,
         llm_client=llm_client,
@@ -543,7 +569,6 @@ async def lifespan(app: FastAPI):
         mcp_executor=mcp_executor,
     )
 
-    # Load agents dynamically from MongoDB (seeds agents, workflows, tools from YAML/JSON on startup)
     agents = await load_agents_from_db(storage)
 
     # Load tool registry AFTER seeding — load_agents_from_db already called seed_tools(),
@@ -597,16 +622,10 @@ async def lifespan(app: FastAPI):
                 "name": "Root",
                 "enabled": True,
             })
-            # B3: Create default tenant_settings (keys filled via API/Postman)
             existing_settings = await storage.get_tenant_settings("__root__")
             if not existing_settings:
                 await storage.save_tenant_settings({
                     "_id": "__root__",
-                    "llm_provider": "bifrost",
-                    "bifrost_vk": None,
-                    "openai_api_key": None,
-                    "bifrost_url": None,
-                    "bifrost_provider": "openrouter",
                     "default_model": None,
                     "max_concurrent_projects": 5,
                     "enabled": True,
@@ -709,8 +728,6 @@ async def lifespan(app: FastAPI):
     event_emitter.register_callback("phase.planning.completed", _persist_event)
     event_emitter.register_callback("phase.execution.completed", _persist_event)
     event_emitter.register_callback("phase.deployment.completed", _persist_event)
-    event_emitter.register_callback("project_completed", _persist_event)
-    event_emitter.register_callback("project_failed", _persist_event)
     event_emitter.register_callback("phase.execution.completed", _snapshot_final_logs)
     event_emitter.register_callback("project_completed", _snapshot_final_logs)
     event_emitter.register_callback("project_failed", _snapshot_final_logs)
@@ -724,18 +741,35 @@ async def lifespan(app: FastAPI):
     _start_a2a_recovery_task(app, orchestrator=orchestrator)
     await orchestrator.recover_a2a_cancellation_deliveries()
     _start_a2a_cancellation_recovery_task(app, orchestrator=orchestrator)
+    system_catalog_task = asyncio.create_task(
+        _sync_system_llm_catalog(storage), name="system-llm-catalog-startup-sync"
+    )
+    app.state.system_llm_catalog_task = system_catalog_task
     yield
 
     # Shutdown
     print("🛑 Shutting down AppFactory...")
 
+    # Off before any work is cancelled, since cancelled work saves its sandbox too. A commit
+    # cannot be cut short once sent, and one killed with the pod would refuse the project's
+    # workspace commands for up to 30 minutes (ADR 0031).
+    container_manager.commit_workspace = False
     await _stop_active_workflow_tasks(orchestrator)
     await orchestrator.stop_a2a_cancellation_delivery_tasks()
+    if llm_client:
+        await llm_client.close()
 
     await _stop_zip_mcp_recovery_task(app)
     await _stop_mcp_lease_worker_task(app)
     await _stop_a2a_recovery_task(app)
     await _stop_a2a_cancellation_recovery_task(app)
+    await stop_file_records_move(app)
+    if not system_catalog_task.done():
+        system_catalog_task.cancel()
+        try:
+            await system_catalog_task
+        except asyncio.CancelledError:
+            pass
     
     if event_emitter:
         try:
@@ -773,7 +807,15 @@ async def lifespan(app: FastAPI):
         print("⚠️  A2A client shutdown timed out")
     except Exception as e:
         print(f"⚠️  Error during A2A client shutdown: {e}")
-    
+
+    try:
+        await asyncio.wait_for(close_shared_s3_clients(), timeout=5.0)
+        print("✅ Closed archive storage clients")
+    except asyncio.TimeoutError:
+        print("⚠️  Archive storage client shutdown timed out")
+    except Exception as e:
+        print(f"⚠️  Error during archive storage client shutdown: {e}")
+
     if storage:
         await storage.close()
 
@@ -809,6 +851,9 @@ app.add_middleware(
 # Include routers
 app.include_router(health_router)
 app.include_router(projects_router)
+app.include_router(project_workflow_view_router)
+app.include_router(project_configuration_router)
+app.include_router(project_restart_router)
 app.include_router(approvals_router)
 app.include_router(control_router)
 app.include_router(runs_router)
@@ -816,9 +861,11 @@ app.include_router(run_configurations_router)
 app.include_router(deployments_router)
 app.include_router(events_router)
 app.include_router(admin_router)
+app.include_router(file_records_move_router)
 app.include_router(messages_router)
 app.include_router(settings_router)
 app.include_router(auth_router)
+app.include_router(tenant_catalog_preview_router)
 app.include_router(tenant_router)
 app.include_router(agent_configurations_router)
 app.include_router(workflow_definitions_router)
@@ -835,4 +882,8 @@ app.include_router(human_input_router)
 app.include_router(a2a_human_input_router)
 app.include_router(archive_router)
 app.include_router(file_attachments_router)
+app.include_router(workspace_files_router)
+app.include_router(workspace_files_link_router)
 app.include_router(tenant_artifacts_router)
+app.include_router(tenant_llm_connections_router)
+app.include_router(generation_router)

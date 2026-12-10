@@ -1,0 +1,125 @@
+import { flags, writes } from './organizations.backend.js'
+import { waitFor } from './tenant-llm.checks.js'
+import { state as gatewayState } from './tenant-llm.backend.js'
+
+const assert = (condition, message) => { if (!condition) throw new Error(message) }
+const button = (text, scope = document) => [...scope.querySelectorAll('button')].find(node => node.textContent.trim() === text)
+const cards = () => [...document.querySelectorAll('[data-tenant-id]')]
+const card = id => cards().find(node => node.dataset.tenantId === id)
+const dialog = () => [...document.querySelectorAll('[role="dialog"]')].at(-1)
+function type(input, value) {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value)
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+}
+export async function checkAssistantToggle() {
+  const control = () => dialog()?.querySelector('[role="switch"][aria-label="Помощник в проектах"]')
+  await waitFor(() => card('acme'))
+  for (const enabled of [true, false]) {
+    card('acme').click()
+    await waitFor(control)
+    assert(control().getAttribute('aria-checked') === String(!enabled), 'Switch did not load saved state')
+    control().click()
+    await waitFor(() => control()?.getAttribute('aria-checked') === String(enabled), 'Switch did not change')
+    button('Сохранить изменения', dialog()).click()
+    await waitFor(() => !dialog())
+    const saved = writes.filter(write => write.path.endsWith('/acme/settings')).at(-1)?.body
+    assert(saved?.assistant_enabled === enabled && !Object.hasOwn(saved, 'assistant_model'), 'Switch save replaced model or omitted state')
+  }
+}
+
+export async function runOrganizationChecks() {
+  await waitFor(() => cards().length === 4)
+  assert(card('acme').textContent.includes('Иван Петров') && card('acme').textContent.includes('Bifrost'), 'Cards do not show real API metadata')
+  type(document.querySelector('[aria-label="Поиск организаций"]'), 'петров')
+  await waitFor(() => cards().length === 1)
+  assert(card('acme'), 'Administrator search returned the wrong tenant')
+  type(document.querySelector('[aria-label="Поиск организаций"]'), '')
+  button('Фильтры').click()
+  await waitFor(() => document.querySelector('select'))
+  const status = document.querySelector('select')
+  Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(status, 'disabled')
+  status.dispatchEvent(new Event('change', { bubbles: true }))
+  await waitFor(() => cards().length === 1)
+  assert(card('digital'), 'Disabled filter returned an enabled organization')
+  Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(status, '')
+  status.dispatchEvent(new Event('change', { bubbles: true }))
+  await waitFor(() => cards().length === 4)
+  card('acme').click()
+  await waitFor(() => dialog()?.querySelector('[name="max_concurrent_projects"]'))
+  await waitFor(() => dialog().querySelector('input[placeholder="********"]'), 'Masked gateway key did not load')
+  assert(dialog().textContent.includes('Каталог синхронизирован') && dialog().querySelector('time'), 'Persisted catalog status and date are missing')
+  await waitFor(() => dialog().textContent.includes('Источник выхода: Справочник OpenRouter'))
+  gatewayState.refreshFailure = true
+  button('Обновить каталог', dialog()).click()
+  await waitFor(() => dialog().textContent.includes('Ошибка синхронизации') && dialog().textContent.includes('Provider timeout'), 'Failed refresh left the previous ready catalog status')
+  gatewayState.refreshFailure = false
+  button('Обновить каталог', dialog()).click()
+  await waitFor(() => dialog().textContent.includes('Каталог синхронизирован') && !dialog().textContent.includes('Provider timeout'))
+  const writesBeforeInvalidLimit = writes.length
+  assert(dialog().querySelector('[name="organization_name"]').value === 'Acme Corporation', 'Raw editable name was not preserved')
+  assert(button('Сохранить изменения', dialog()).disabled, 'An unchanged form can save')
+  type(dialog().querySelector('[name="organization_name"]'), 'Acme Updated')
+  type(dialog().querySelector('[name="max_concurrent_projects"]'), '0')
+  button('Сохранить изменения', dialog()).click()
+  await waitFor(() => dialog().textContent.includes('целым числом от 1'))
+  assert(writes.length === writesBeforeInvalidLimit, 'Invalid limit reached the API')
+  type(dialog().querySelector('[name="max_concurrent_projects"]'), '7')
+  flags.failSettings = true
+  button('Сохранить изменения', dialog()).click()
+  await waitFor(() => dialog().textContent.includes('Часть настроек могла сохраниться'))
+  assert(dialog().querySelector('[name="organization_name"]').value === 'Acme Updated', 'Partial failure lost the draft')
+  flags.failSettings = false
+  button('Сохранить изменения', dialog()).click()
+  await waitFor(() => !dialog())
+  assert(card('acme').textContent.includes('Acme Updated') && card('acme').textContent.includes('Одновременно: 7'), 'Saved API responses did not update the card')
+  assert(writes.filter(write => write.path === '/api/tenants/acme' && write.method === 'PUT').length === 1, 'Retry resent the already saved name')
+  card('acme').click()
+  await waitFor(() => dialog()?.querySelector('[name="gateway_key"]'))
+  type(dialog().querySelector('[name="gateway_key"]'), 'fixture-replacement-key')
+  button('Проверить подключение', dialog()).click()
+  await waitFor(() => dialog().textContent.includes('Draft model'))
+  assert(dialog().textContent.includes('Источник входа: Провайдер') && dialog().textContent.includes('Источник выхода: Неизвестен'), 'Preview model sources are missing')
+  assert(!writes.some(write => write.path.endsWith('/legacy-bifrost')), 'Preview persisted the draft gateway')
+  const model = [...dialog().querySelectorAll('button[aria-pressed]')].find(node => node.textContent.includes('Draft model'))
+  model.click()
+  const unlimited = [...dialog().querySelectorAll('label')].find(node => node.textContent.includes('Без ограничений'))
+  unlimited.click()
+  button('Сохранить изменения', dialog()).click()
+  await waitFor(() => !dialog())
+  assert(writes.some(write => write.method === 'PATCH' && write.body.api_key === 'fixture-replacement-key'), 'Common save did not persist the draft gateway')
+  assert(writes.some(write => write.path.endsWith('/settings') && write.body.max_concurrent_projects === null && write.body.default_model === 'draft/model'), 'Unlimited or preview model was not saved')
+  card('__system__').click()
+  await waitFor(() => dialog()?.querySelector('summary')); [...dialog().querySelectorAll('summary')].find(node => node.textContent === 'Дополнительные настройки').click(); await waitFor(() => button('Удалить организацию', dialog()))
+  assert(button('Удалить организацию', dialog()).disabled, 'System tenant can be deleted')
+  button('Закрыть', dialog()).click()
+  await waitFor(() => !dialog())
+  button('Создать организацию').click()
+  await waitFor(dialog)
+  assert(!dialog().querySelector('[name="organization_id"]'), 'Creation still requires a manual ID')
+  assert(!dialog().querySelector('[name="max_concurrent_projects"]'), 'Unlimited default still shows a numeric field')
+  button('Создать организацию', dialog()).click()
+  await waitFor(() => dialog().textContent.includes('Введите название'))
+  type(dialog().querySelector('[name="organization_name"]'), 'Новая организация')
+  flags.failSettings = true
+  button('Создать организацию', dialog()).click()
+  await waitFor(() => dialog().textContent.includes('Часть настроек могла сохраниться'))
+  const newId = writes.find(write => write.method === 'POST' && write.path === '/api/tenants/').body.id
+  assert(/^[a-z][a-z0-9_]{1,63}$/.test(newId), 'Generated ID violates the API contract')
+  flags.failSettings = false
+  button('Сохранить изменения', dialog()).click()
+  await waitFor(() => dialog()?.querySelector('h2')?.textContent === 'Настройки организации' && dialog()?.querySelector('[name="organization_name"]')?.value === 'Новая организация')
+  assert(writes.filter(write => write.method === 'POST' && write.path === '/api/tenants/').length === 1, 'Retry duplicated the new tenant')
+  assert(writes.some(write => write.path === `/api/tenants/${newId}/settings` && write.body.max_concurrent_projects === null), 'Unlimited default was not saved')
+  if (!button('Удалить организацию', dialog())?.checkVisibility()) [...dialog().querySelectorAll('summary')].find(node => node.textContent === 'Дополнительные настройки').click()
+  button('Удалить организацию', dialog()).click()
+  await waitFor(() => dialog()?.textContent.includes('Удалить организацию?'))
+  button('Отмена', dialog()).click()
+  await waitFor(() => !dialog()?.textContent.includes('Удалить организацию?'))
+  assert(!writes.some(write => write.method === 'DELETE'), 'Cancel deleted an organization')
+  if (!button('Удалить организацию', dialog())?.checkVisibility()) [...dialog().querySelectorAll('summary')].find(node => node.textContent === 'Дополнительные настройки').click()
+  button('Удалить организацию', dialog()).click()
+  await waitFor(() => button('Удалить организацию', dialog()))
+  button('Удалить организацию', dialog()).click()
+  await waitFor(() => !card(newId) && !dialog())
+  assert(writes.filter(write => write.method === 'DELETE').length === 1, 'Deletion did not target exactly one tenant')
+}

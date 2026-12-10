@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
+import { maskBrand } from '../utils/brand'
 import { Activity, Archive, Plus, RefreshCw, Search, Table2 } from 'lucide-react'
-import TopNavLinks from '../components/TopNavLinks'
 import TabNavigation from '../components/TabNavigation'
 import McpConfigureGuide from '../components/mcp/McpConfigureGuide'
 import McpDiscoveryPanel from '../components/mcp/McpDiscoveryPanel'
@@ -14,12 +14,14 @@ import McpZipImportPanel from '../components/mcp/McpZipImportPanel'
 import useMcpToolsPage from '../hooks/useMcpToolsPage'
 import useMcpZipBuild from '../hooks/useMcpZipBuild'
 import { notify } from '../utils_notify'
+import { useTranslation } from '../localization/useTranslation'
 
 const TAB_INSTALLED = 0
 const TAB_CONFIGURE = 1
 const TAB_ZIP = 2
 
 export default function McpToolConfigurations() {
+  const t = useTranslation()
   const [activeTab, setActiveTab] = useState(TAB_INSTALLED)
   const [selectedServers, setSelectedServers] = useState({})
 
@@ -97,55 +99,55 @@ export default function McpToolConfigurations() {
 
   const tabs = [
     {
-      label: 'Installed tools',
+      label: t('adminUi.installedTools'),
       icon: <Table2 className="w-4 h-4" />,
       badge: p.tools.length > 0 ? String(p.tools.length) : null,
       content: (
         <>
           <div className="flex flex-wrap items-center gap-2 mb-4">
             <div className="relative w-48 max-w-full">
-              <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+              <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-ash pointer-events-none" />
               <input
                 type="text"
                 value={p.filter}
                 onChange={e => p.setFilter(e.target.value)}
-                placeholder="Filter tools..."
-                className="w-full bg-slate-700 border border-slate-600 rounded pl-8 pr-2 py-1.5 text-xs"
+                placeholder={t('adminUi.filterTools')}
+                className="w-full bg-paper border border-hairline rounded pl-8 pr-2 py-1.5 text-xs"
               />
             </div>
             <button
               type="button"
               onClick={() => setActiveTab(TAB_CONFIGURE)}
-              className="px-3 py-1.5 text-xs bg-blue-800 hover:bg-blue-700 rounded flex items-center gap-1 border border-blue-600/60"
+              className="px-3 py-1.5 text-xs bg-action text-action-fg hover:bg-action-hover rounded flex items-center gap-1 border border-action"
             >
-              <Plus className="w-3.5 h-3.5" /> Add MCP server
+              <Plus className="w-3.5 h-3.5" /> {t('adminUi.addMcpServer')}
             </button>
             <button
               type="button"
               onClick={() => h.runHealthCheck()}
               disabled={h.loading}
-              className="px-3 py-1.5 text-xs bg-purple-800 hover:bg-purple-700 rounded flex items-center gap-1 border border-purple-600/60"
-              title="Health check for all saved MCP servers (list_tools)"
+              className="px-3 py-1.5 text-xs bg-action text-action-fg hover:bg-action-hover rounded flex items-center gap-1 border border-action"
+              title={t('adminUi.healthCheckForAllSavedMcpServers')}
             >
               <Activity className={`w-3.5 h-3.5 ${h.loading ? 'animate-pulse' : ''}`} />
-              {h.loading ? 'Checking…' : 'Health Check'}
+              {h.loading ? t('adminUi.checking') : t('adminUi.healthCheck')}
             </button>
             <button
               type="button"
               onClick={() => h.runHealthCheck({ serverIds: selectedIds, tenantId: selectedTenantId })}
               disabled={h.loading || selectedGroupKeys.length === 0 || selectedTenantIds.length !== 1}
-              className="px-3 py-1.5 text-xs bg-purple-900/80 hover:bg-purple-800 rounded flex items-center gap-1 border border-purple-700/50 disabled:opacity-40"
-              title="Health check selected MCP servers from one tenant"
+              className="px-3 py-1.5 text-xs bg-violet-soft hover:bg-violet-soft rounded flex items-center gap-1 border border-violet-line disabled:opacity-40"
+              title={t('adminUi.healthCheckSelectedMcpServersFromOne')}
             >
               <Activity className="w-3.5 h-3.5" />
-              Check selected ({selectedGroupKeys.length})
+              {t('adminUi.checkSelected')}{selectedGroupKeys.length})
             </button>
             <button
               type="button"
               onClick={p.fetchAll}
-              className="px-3 py-1.5 text-xs bg-slate-700 hover:bg-slate-600 rounded flex items-center gap-1"
+              className="px-3 py-1.5 text-xs bg-paper border border-hairline hover:bg-mist-soft rounded flex items-center gap-1"
             >
-              <RefreshCw className="w-3.5 h-3.5" /> Refresh
+              <RefreshCw className="w-3.5 h-3.5" /> {t('adminUi.refresh')}
             </button>
           </div>
 
@@ -159,7 +161,7 @@ export default function McpToolConfigurations() {
             onDismiss={h.dismissPanel}
           />
 
-          {p.loading && <div className="text-slate-400 text-sm my-4">Loading...</div>}
+          {p.loading && <div className="text-ash text-sm my-4">{t('adminUi.loading')}</div>}
 
           <McpToolsByServer
             groups={p.groupedByServer}
@@ -185,7 +187,7 @@ export default function McpToolConfigurations() {
       ),
     },
     {
-      label: 'Add & Configure',
+      label: t('adminUi.addConfigure'),
       icon: <Plus className="w-4 h-4" />,
       content: (
         <>
@@ -207,7 +209,7 @@ export default function McpToolConfigurations() {
       ),
     },
     {
-      label: 'Import from ZIP',
+      label: t('adminUi.importFromZip'),
       icon: <Archive className="w-4 h-4" />,
       badge: zip.builtImages.length > 0 ? String(zip.builtImages.length) : null,
       content: (
@@ -221,21 +223,13 @@ export default function McpToolConfigurations() {
   ]
 
   return (
-    <div className="min-h-screen bg-slate-900 text-white">
-      <header className="bg-slate-800 border-b border-slate-700 px-4 py-2 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <span className="text-lg font-semibold">AppFactory</span>
-          <span className="text-slate-500">/</span>
-          <span className="text-sm text-slate-300">MCP Tools</span>
-        </div>
-        <TopNavLinks />
-      </header>
+    <div className="min-h-screen bg-canvas text-ink">
 
       <main className="max-w-5xl mx-auto px-4 py-6">
-        <h1 className="text-xl font-bold mb-4">MCP Tools</h1>
+        <h1 className="text-xl font-bold mb-4">{t('adminUi.mcpTools')}</h1>
 
         {p.error && (
-          <div className="bg-red-900/50 border border-red-700 text-red-200 px-4 py-2 rounded mb-4 text-sm">{p.error}</div>
+          <div className="bg-danger-soft border border-danger-line text-danger px-4 py-2 rounded mb-4 text-sm">{maskBrand(p.error)}</div>
         )}
 
         <TabNavigation

@@ -2,7 +2,6 @@
 Seed utility — loads initial configurations into MongoDB.
 
 - ``seed_agents``  : agents.yaml  → agent_configurations
-- ``seed_workflows``: workflows.json → workflow_definitions
 - ``seed_tools``   : tools.yaml  → tool_configurations
 
 Upsert on every startup: compares YAML/JSON configs with existing
@@ -32,12 +31,11 @@ from llm.agent_model_params import (
 # backfill branch uses RunConfigurationUpdate before the later local import bound it,
 # which made Python treat the name as local for the whole function and raised
 # UnboundLocalError (PR #99 regression).
-from schemas.configuration_schemas import RunConfigurationUpdate
+from schemas.configuration_schemas import RunConfigurationUpdate, normalize_agent_category
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_YAML = os.path.join(os.path.dirname(__file__), "agents.yaml")
-_DEFAULT_WORKFLOWS_JSON = os.path.join(os.path.dirname(__file__), "workflows.json")
 _DEFAULT_TOOLS_YAML = os.path.join(os.path.dirname(__file__), "tools.yaml")
 _DEFAULT_RUN_CONFIGS_JSON = os.path.join(os.path.dirname(__file__), "run_configs.json")
 
@@ -68,9 +66,6 @@ async def _get_system_seed_doc(
     if kind == "agents":
         get_doc = storage.get_agent_configuration
         find_by_name = getattr(storage, "find_agent_configuration_by_name", None)
-    elif kind == "workflows":
-        get_doc = storage.get_workflow_definition
-        find_by_name = getattr(storage, "find_workflow_definition_by_name", None)
     elif kind == "tools":
         get_doc = storage.get_tool_configuration
         find_by_name = getattr(storage, "find_tool_configuration_by_name", None)
@@ -167,6 +162,7 @@ async def seed_agents(storage, yaml_path: str = _DEFAULT_YAML) -> int:
                             "— canonicalized allowlists and/or seed description baseline",
                             agent_id,
                         )
+                await _backfill_tenant_copy_category(storage, agent_id, existing, enabled=enabled)
                 continue  # yaml baseline matches (after canonical compare)
 
             to_save = normalize_configuration_identity(
@@ -175,22 +171,22 @@ async def seed_agents(storage, yaml_path: str = _DEFAULT_YAML) -> int:
             )
             _apply_audit_stamps(to_save)
             operation, result = ("update", "updated") if existing else ("insert", "inserted")
-            if not enabled:
-                changed += 1
+            if enabled:
+                await storage.save_agent_configuration(to_save)
+                logger.info(
+                    "[SEED] kind=agent mode=write action=%s agent=%s",
+                    result,
+                    agent_id,
+                )
+            else:
                 logger.info(
                     "[SEED] kind=agent mode=dry-run action=%s agent=%s "
                     "— skipped write because SEED_ENABLED=false",
                     operation,
                     agent_id,
                 )
-                continue
-            await storage.save_agent_configuration(to_save)
             changed += 1
-            logger.info(
-                "[SEED] kind=agent mode=write action=%s agent=%s",
-                result,
-                agent_id,
-            )
+            await _backfill_tenant_copy_category(storage, agent_id, to_save, enabled=enabled)
         except Exception as e:
             logger.error("[SEED] Failed to upsert agent '%s': %s", agent_id, e)
 
@@ -220,142 +216,45 @@ async def seed_agents(storage, yaml_path: str = _DEFAULT_YAML) -> int:
     return changed
 
 
-# ── workflows ────────────────────────────────────────────────────
-
-def _validate_seed_workflow(workflow: dict) -> None:
-    """Same DAG + static-delegation checks as CRUD/bundle import."""
-    from api.routes.workflow_definitions import (
-        _static_workflow_delegation_violation,
-        validate_dag,
-    )
-    from schemas.configuration_schemas import normalize_workflow_execution_mode, WorkflowNode
-
-    nodes = workflow.get("nodes") or []
-    edges = workflow.get("edges") or []
-    validation = validate_dag(nodes, edges, default_reads=workflow.get("default_reads"))
-    if not validation.valid:
-        raise ValueError(f"invalid workflow DAG: {validation.errors}")
-    for node in nodes:
-        try:
-            WorkflowNode.model_validate(node)
-        except Exception as exc:
-            raise ValueError(f"invalid node '{node.get('id', '?')}': {exc}") from exc
-    workflow["execution_mode"] = normalize_workflow_execution_mode(
-        workflow.get("execution_mode"),
-    )
-    violation = _static_workflow_delegation_violation(
-        workflow["execution_mode"],
-        nodes,
-    )
-    if violation:
-        raise ValueError(
-            f"static workflow delegation: {violation['message']} "
-            f"(node_id={violation['node_id']})"
+async def _backfill_tenant_copy_category(
+    storage, agent_id: str, system_doc: Dict[str, Any], *, enabled: bool
+) -> None:
+    """Tenant copies snapshotted before the system agent had a category have no key at all."""
+    category = normalize_agent_category(system_doc.get("category"))
+    if not category:
+        return
+    try:
+        touched = await storage.backfill_tenant_agent_category(
+            agent_id, category, dry_run=not enabled
         )
-
-
-async def seed_workflows(storage, json_path: str = _DEFAULT_WORKFLOWS_JSON) -> int:
-    """Upsert workflow_definitions from JSON on every startup.
-
-    Returns:
-        Number of workflows inserted or updated.
-    """
-    workflows = _load_json(json_path, key="workflows")
-    if not workflows:
-        logger.warning("[SEED] No workflows found in %s", json_path)
-        return 0
-
-    enabled = seed_writes_enabled()
-    if not enabled:
+    except Exception as exc:
+        logger.error(
+            "[SEED] kind=agent mode=%s action=category_backfill agent=%s category=%r "
+            "— failed, tenant copies without a category keep none: %s",
+            "write" if enabled else "dry-run",
+            agent_id,
+            category,
+            exc,
+        )
+        return
+    if not touched:
+        return
+    if enabled:
         logger.info(
-            "[SEED] kind=workflow mode=dry-run source=%s item_count=%d "
-            "— comparing configs without writing",
-            json_path,
-            len(workflows),
+            "[SEED] kind=agent mode=write action=category_backfill agent=%s category=%r "
+            "tenant_copies=%d — gave tenant copies without a category the system one",
+            agent_id,
+            category,
+            touched,
         )
-
-    changed = 0
-    for wf in workflows:
-        wf.setdefault("tenant_id", "__system__")
-        wf_id = wf.get("_id", "?")
-        if wf.get("tenant_id") != "__system__":
-            logger.info(
-                "[SEED] kind=workflow action=skip workflow=%s tenant_id=%s "
-                "— non-system scope owned by Configuration I/O tool",
-                wf_id,
-                wf.get("tenant_id"),
-            )
-            continue
-        try:
-            existing = await _get_system_seed_doc(storage, kind="workflows", wire_id=wf_id)
-            if existing and _configs_equal(existing, wf):
-                if _seed_needs_description_baseline(existing, wf):
-                    if not enabled:
-                        changed += 1
-                        logger.info(
-                            "[SEED] kind=workflow mode=dry-run action=migrate workflow=%s "
-                            "— would backfill seed description baseline",
-                            wf_id,
-                        )
-                        continue
-                    to_save = _backfill_seed_description_baseline(existing, wf)
-                    _apply_audit_stamps(to_save)
-                    await storage.save_workflow_definition(to_save)
-                    changed += 1
-                    logger.info(
-                        "[SEED] kind=workflow mode=write action=migrated workflow=%s "
-                        "— backfilled seed description baseline",
-                        wf_id,
-                    )
-                continue
-            operation, result = ("update", "updated") if existing else ("insert", "inserted")
-            _validate_seed_workflow(wf)
-            if not enabled:
-                changed += 1
-                logger.info(
-                    "[SEED] kind=workflow mode=dry-run action=%s workflow=%s "
-                    "— skipped write because SEED_ENABLED=false",
-                    operation,
-                    wf_id,
-                )
-                continue
-
-            wf = _prepare_seed_description_doc(existing, wf)
-            _apply_audit_stamps(wf)
-            await storage.save_workflow_definition(wf)
-            changed += 1
-            logger.info(
-                "[SEED] kind=workflow mode=write action=%s workflow=%s",
-                result,
-                wf_id,
-            )
-        except Exception as e:
-            logger.error("[SEED] Failed to upsert workflow '%s': %s", wf_id, e)
-
-    if changed:
-        if enabled:
-            logger.info(
-                "[SEED] kind=workflow mode=write changed=%d source=%s "
-                "— upserted configurations",
-                changed,
-                json_path,
-            )
-        else:
-            logger.info(
-                "[SEED] kind=workflow mode=dry-run changed=%d source=%s "
-                "— detected configuration changes without writing",
-                changed,
-                json_path,
-            )
     else:
         logger.info(
-            "[SEED] kind=workflow mode=%s changed=0 source=%s total=%d "
-            "— all configurations up-to-date",
-            "write" if enabled else "dry-run",
-            json_path,
-            len(workflows),
+            "[SEED] kind=agent mode=dry-run action=category_backfill agent=%s category=%r "
+            "tenant_copies=%d — skipped write because SEED_ENABLED=false",
+            agent_id,
+            category,
+            touched,
         )
-    return changed
 
 
 # ── tools ────────────────────────────────────────────────────────
@@ -435,8 +334,12 @@ async def seed_tools(storage, yaml_path: str = _DEFAULT_TOOLS_YAML) -> int:
 
             from config.tool_configuration_schema import normalize_tool_schema_for_storage
 
+            desired = dict(tool_cfg)
+            if existing:
+                desired.pop("enabled", None)
+                desired.pop("category", None)
             to_save = normalize_configuration_identity(
-                _prepare_seed_description_doc(existing, dict(tool_cfg)),
+                _prepare_seed_description_doc(existing, desired),
                 wire_id=str(tool_id),
             )
             normalize_tool_schema_for_storage(to_save)
@@ -547,7 +450,11 @@ async def seed_run_configurations(storage, json_path: str = _DEFAULT_RUN_CONFIGS
                     is_default=cfg.get("is_default", False),
                     metadata=prepared.get("metadata") if isinstance(prepared.get("metadata"), dict) else {},
                 )
-                await store.create_config(payload, tenant_id=cfg.get("tenant_id"))
+                await store.create_config(
+                    payload,
+                    tenant_id=cfg.get("tenant_id"),
+                    prefer_client_id=True,
+                )
                 action = "inserted"
 
             changed += 1
@@ -668,7 +575,8 @@ def _tool_configs_equal(existing: Dict[str, Any], desired: Dict[str, Any]) -> bo
     if _stored_configuration_identity_differs(existing, wire_id=wire_id):
         return False
     desired_view = normalize_configuration_identity(desired, wire_id=wire_id)
-    skip = _seed_compare_skip_keys()
+    # Existing enabled/category values are root-owned; YAML supplies these two fields only on insert.
+    skip = _seed_compare_skip_keys() | frozenset({"enabled", "category"})
     for key, value in desired_view.items():
         if key in skip:
             continue
@@ -738,6 +646,9 @@ def _agent_configs_equal(existing: Dict[str, Any], desired: Dict[str, Any]) -> b
     desired_view = normalize_configuration_identity(desired, wire_id=wire_id)
     desired_canon = _canonical_agent_allowlists(desired_view)
     skip = _seed_compare_skip_keys()
+    # A stored category (even "") is root's; YAML fills it only where the key is absent.
+    if "category" in existing:
+        skip = skip | frozenset({"category"})
     for key, value in desired_view.items():
         if key in skip:
             continue
@@ -861,6 +772,8 @@ def _merge_agent_seed_doc(
     if not existing:
         return apply_agent_tool_allowlist_normalization(merged)
 
+    if "category" in existing:
+        merged["category"] = existing["category"]
     canon = _canonical_agent_allowlists(existing)
     yaml_mcp = merged.get("allowed_mcp_tools") if isinstance(merged.get("allowed_mcp_tools"), list) else []
     if not yaml_mcp and canon["allowed_mcp_tools"]:
@@ -893,7 +806,7 @@ def _load_yaml_key(path: str, key: str) -> List[Dict[str, Any]]:
         return []
 
 
-def _load_json(path: str, key: str = "workflows") -> List[Dict[str, Any]]:
+def _load_json(path: str, key: str) -> List[Dict[str, Any]]:
     """Read list of documents from a JSON file under *key*."""
     try:
         with open(path, "r", encoding="utf-8") as f:

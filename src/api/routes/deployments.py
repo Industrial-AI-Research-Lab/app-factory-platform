@@ -9,6 +9,7 @@ from typing import Optional
 import os
 
 from api.deps import get_orchestrator, get_deploy_service
+from orchestration.sandbox_lifecycle import project_sandbox_work
 
 router = APIRouter(tags=["deployments"], dependencies=[Depends(require_auth)])
 
@@ -48,13 +49,14 @@ async def deploy_project(
     if not shared_context:
         raise HTTPException(status_code=500, detail="SharedContext not available for project")
 
-    result = await deploy_service.deploy_static_demo_local(
-        project_id=project_id,
-        shared_context=shared_context,
-        deploy_slug=body.deploy_slug,
-        target_namespace=body.target_namespace,
-        cluster_target=body.cluster_target,
-    )
+    async with project_sandbox_work(orchestrator, project_id):
+        result = await deploy_service.deploy_static_demo_local(
+            project_id=project_id,
+            shared_context=shared_context,
+            deploy_slug=body.deploy_slug,
+            target_namespace=body.target_namespace,
+            cluster_target=body.cluster_target,
+        )
 
     return {
         "project_id": project_id,
@@ -91,12 +93,13 @@ async def deploy_project_static_demo_prod(project_id: str, body: DeployRequest, 
     if not shared_context:
         raise HTTPException(status_code=500, detail="SharedContext not available for project")
 
-    result = await deploy_service.deploy_static_demo_prod(
-        project_id=project_id,
-        shared_context=shared_context,
-        deploy_slug=body.deploy_slug,
-        target_namespace=body.target_namespace,
-    )
+    async with project_sandbox_work(orchestrator, project_id):
+        result = await deploy_service.deploy_static_demo_prod(
+            project_id=project_id,
+            shared_context=shared_context,
+            deploy_slug=body.deploy_slug,
+            target_namespace=body.target_namespace,
+        )
 
     return {
         "project_id": project_id,
@@ -297,33 +300,13 @@ async def list_deployments(
     tenant_ctx: TenantContext = Depends(get_tenant_context),
 ):
     """List all deployments for a project."""
-    orchestrator = get_orchestrator()
     storage, _ = await load_authorized_project(project_id, tenant_ctx)
-    
-    if not orchestrator:
-        raise HTTPException(status_code=500, detail="Orchestrator not initialized")
-
-    project = orchestrator.active_projects.get(project_id)
-    if project:
-        shared_context = project.get("shared_context")
-        if not shared_context:
-            raise HTTPException(status_code=500, detail="SharedContext not available for project")
-        return {
-            "project_id": project_id,
-            "deploy_status": shared_context.get("deploy_status", "not_started"),
-            "deployments": shared_context.get("deployments", []),
-        }
-
-    if storage:
-        ctx = await storage.load_context(project_id)
-        if ctx is not None:
-            return {
-                "project_id": project_id,
-                "deploy_status": ctx.get("deploy_status", "not_started"),
-                "deployments": ctx.get("deployments", []),
-            }
-
-    raise HTTPException(status_code=404, detail="Project not found")
+    state = await storage.get_deploy_state(project_id)
+    return {
+        "project_id": project_id,
+        "deploy_status": state["deploy_status"],
+        "deployments": state["deployments"],
+    }
 
 
 @router.get("/api/projects/{project_id}/deployments/{deployment_id}")
@@ -333,28 +316,9 @@ async def get_deployment(
     tenant_ctx: TenantContext = Depends(get_tenant_context),
 ):
     """Fetch a single deployment for a project."""
-    orchestrator = get_orchestrator()
     storage, _ = await load_authorized_project(project_id, tenant_ctx)
-    
-    if not orchestrator:
-        raise HTTPException(status_code=500, detail="Orchestrator not initialized")
-
-    project = orchestrator.active_projects.get(project_id)
-    if project:
-        shared_context = project.get("shared_context")
-        if not shared_context:
-            raise HTTPException(status_code=500, detail="SharedContext not available for project")
-        deployments = shared_context.get("deployments", [])
-        for d in deployments:
-            if isinstance(d, dict) and d.get("deployment_id") == deployment_id:
-                return {"project_id": project_id, "deployment": d}
-
-    if storage:
-        ctx = await storage.load_context(project_id)
-        if ctx is not None:
-            deployments = ctx.get("deployments", []) or []
-            for d in deployments:
-                if isinstance(d, dict) and d.get("deployment_id") == deployment_id:
-                    return {"project_id": project_id, "deployment": d}
-
+    state = await storage.get_deploy_state(project_id)
+    for deployment in state["deployments"]:
+        if deployment.get("deployment_id") == deployment_id:
+            return {"project_id": project_id, "deployment": deployment}
     raise HTTPException(status_code=404, detail="Deployment not found")

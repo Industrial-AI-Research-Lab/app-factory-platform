@@ -1,13 +1,19 @@
 """Health check routes"""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 import logging
 
 from api.deps import get_storage, get_container_manager, get_orchestrator
-from sandbox.host_cli import run_host_cli
 from pymongo.errors import ServerSelectionTimeoutError, OperationFailure
+from sandbox.health_guard import HealthGuard
 
 router = APIRouter(tags=["health"])
+_guard = HealthGuard()
+
+
+def get_health_guard() -> HealthGuard:
+    return _guard
+
 
 # Health details logging flag
 HEALTH_DETAILS_LOG_ENABLED = False
@@ -25,7 +31,7 @@ async def root():
     return {
         "status": "running",
         "version": "0.1.0",
-        "agents": len(orchestrator.agent_pool) if orchestrator else 0
+        "agents": len(orchestrator.agent_pool) if orchestrator else 0,
     }
 
 
@@ -36,11 +42,11 @@ async def api_health():
 
 
 @router.get("/api/health/details")
-async def api_health_details():
-    """Detailed health for API, MongoDB, and Container-Use."""
+async def api_health_details(guard: HealthGuard = Depends(get_health_guard)):
+    """Detailed health for API, MongoDB, and the sandbox provider."""
     storage = get_storage()
     container_manager = get_container_manager()
-    
+
     api = {"status": "up"}
 
     mongodb_status = {"status": "down", "error": None}
@@ -56,48 +62,22 @@ async def api_health_details():
         mongodb_status = {"status": "down", "error": str(e)}
 
     container = {
-        "enabled": bool(container_manager.enabled) if container_manager else False,
+        "enabled": False,
+        "provider": None,
         "status": "down",
-        "cli_path": container_manager.cli_path if container_manager else None,
+        "cli_path": None,
         "version": None,
         "exit_code": None,
-        "error": None,
+        "error": "Container manager not initialized",
     }
-    try:
-        if container_manager and container_manager.enabled:
-            candidates = [container_manager.cli_path]
-            if container_manager.cli_path != "/opt/cu/cu":
-                candidates.append("/opt/cu/cu")
-            if container_manager.cli_path != "cu":
-                candidates.append("cu")
-            res = None
-            chosen = None
-            for c in candidates:
-                r = await run_host_cli([c, "--version"])
-                if res is None:
-                    res = r
-                if r.get("exit_code") == 0:
-                    res = r
-                    chosen = c
-                    break
-            if chosen:
-                container["cli_path"] = chosen
-            container["exit_code"] = res.get("exit_code") if res else None
-            container["version"] = (res.get("stdout") or "").strip() or None
-            container["error"] = (res.get("stderr") or "").strip() or None
-            container["status"] = "up" if res and res.get("exit_code") == 0 else "down"
-        elif container_manager and not container_manager.enabled:
-            container["status"] = "disabled"
-        else:
-            container["status"] = "down"
-            container["error"] = "Container manager not initialized"
-    except Exception as e:
-        container["status"] = "down"
-        container["error"] = str(e)
+    if container_manager:
+        container = await guard.check(container_manager)
 
     return {
         "api": api,
         "mongodb": mongodb_status,
+        "sandbox": container,
+        # Older independently deployed UIs still read this key.
         "container_use": container,
     }
 

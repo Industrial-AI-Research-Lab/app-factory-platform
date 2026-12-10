@@ -1,3 +1,4 @@
+import { useTranslation } from '../../localization/useTranslation'
 /**
  * ThoughtMessage Component
  * 
@@ -7,12 +8,13 @@
 import { useState } from 'react'
 import { Brain, ChevronDown, ChevronRight, Gavel, Clock, Coins, Search } from 'lucide-react'
 import AgentInvocationInspector from '../AgentInvocationInspector'
+import { maskBrand } from '../../utils/brand'
 
-function formatAgentName(agentId) {
+export function formatAgentName(agentId) {
   if (!agentId) return null
   // Convert agent_id like "requirements_gatherer_001@abc123" to "Requirements Gatherer"
   const base = agentId.split('@')[0].replace(/_\d+$/, '')
-  return base.split('_').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ')
+  return maskBrand(base.split('_').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' '))
 }
 
 function formatTime(date) {
@@ -34,6 +36,7 @@ function formatUsage(usage) {
 }
 
 export default function ThoughtMessage({ message }) {
+  const t = useTranslation()
   const [isExpanded, setIsExpanded] = useState(false)
   const [inspectorOpen, setInspectorOpen] = useState(false)
   const capture = message._capture || null
@@ -81,16 +84,16 @@ export default function ThoughtMessage({ message }) {
   
   // Different styling for bidding vs actual work
   const containerClass = isBidding
-    ? "inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800/50 border border-slate-600/50 cursor-pointer hover:bg-slate-700/50 transition-colors"
-    : "inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-purple-900/30 border border-purple-700/50 cursor-pointer hover:bg-purple-900/40 transition-colors"
+    ? "inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-paper border border-hairline cursor-pointer hover:bg-mist-soft transition-colors"
+    : "inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-violet-soft border border-violet-line cursor-pointer hover:bg-violet-soft transition-colors"
   
-  const textClass = isBidding ? "text-xs text-slate-400" : "text-sm font-medium text-purple-200"
-  const iconClass = isBidding ? "text-slate-500" : "text-purple-400"
+  const textClass = isBidding ? "text-xs text-ash" : "text-sm font-medium text-violet"
+  const iconClass = isBidding ? "text-ash" : "text-violet"
   const IconComponent = isBidding ? Gavel : Brain
   
   return (
     <div className={`flex gap-4 ${isBidding ? 'my-1' : 'my-3'}`}>
-      <div className={`flex-shrink-0 w-10 h-10 rounded-full ${isBidding ? 'bg-slate-800/50' : 'bg-purple-900/50'} flex items-center justify-center`}>
+      <div className={`flex-shrink-0 w-10 h-10 rounded-full ${isBidding ? 'bg-paper' : 'bg-violet-soft'} flex items-center justify-center`}>
         <IconComponent className={`w-5 h-5 ${iconClass}`} />
       </div>
       
@@ -100,21 +103,21 @@ export default function ThoughtMessage({ message }) {
             className={containerClass}
             onClick={() => setIsExpanded(!isExpanded)}
           >
-            {isBidding && <span className="text-xs text-slate-500">[bid]</span>}
+            {isBidding && <span className="text-xs text-ash">{t('projectsUi.thoughtMessage.bid')}</span>}
             <span className={textClass}>
               {timeLabel}
             </span>
             {round > 1 && (
-              <span className="text-xs text-slate-500">
-                (round {round})
+              <span className="text-xs text-ash">
+                {t('projectsUi.eventSummary.roundContext', { round })}
               </span>
             )}
             {finishReason && (
               <span
                 className={`text-xs px-1.5 py-0.5 rounded border ${
                   finishReason === 'error'
-                    ? 'text-red-300 border-red-500/40 bg-red-900/20'
-                    : 'text-amber-300 border-amber-500/40 bg-amber-900/20'
+                    ? 'text-danger border-danger-line bg-danger-soft'
+                    : 'text-warning border-warning-line bg-warning-soft'
                 }`}
                 title={`Stream did not complete naturally: ${finishReason}`}
               >
@@ -123,10 +126,10 @@ export default function ThoughtMessage({ message }) {
             )}
             {buffered && !finishReason && (
               <span
-                className="text-xs px-1.5 py-0.5 rounded border text-amber-300/80 border-amber-500/30 bg-amber-900/10"
+                className="text-xs px-1.5 py-0.5 rounded border text-warning border-warning-line bg-warning-soft"
                 title={`Provider sent the full response in one SSE chunk (wire elapsed ${wireElapsedS}s). Real token-by-token streaming wasn't available on this endpoint.`}
               >
-                buffered
+                {t('projectsUi.thoughtMessage.buffered')}
               </span>
             )}
             <button className={`${iconClass} hover:opacity-80 ml-1`}>
@@ -140,15 +143,15 @@ export default function ThoughtMessage({ message }) {
           {capture?.callId && (
             <button
               onClick={(e) => { e.stopPropagation(); setInspectorOpen(true) }}
-              className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-slate-600/60 text-slate-300 hover:bg-slate-700/50 hover:text-slate-100"
-              title="Open Inspector: see effective prompt, tools, and raw response"
+              className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-hairline text-graphite hover:bg-mist-soft hover:text-ink"
+              title={t('projectsUi.thoughtMessage.openInspectorSeeEffectivePromptToolsAndRawResponse')}
             >
-              <Search className="w-3 h-3" /> Inspector
+              <Search className="w-3 h-3" />{' '}{t('projectsUi.assistantMessage.inspector')}
             </button>
           )}
           
           {/* Metadata: timestamp, usage */}
-          <div className="flex items-center gap-3 text-xs text-slate-500">
+          <div className="flex items-center gap-3 text-xs text-ash">
             {finishedTimeStr && (
               <span className="flex items-center gap-1">
                 <Clock className="w-3 h-3" />
@@ -165,9 +168,9 @@ export default function ThoughtMessage({ message }) {
         </div>
         
         {isExpanded && content && (
-          <div className={`mt-2 p-4 rounded-lg ${isBidding ? 'bg-slate-900/50 border-slate-700/30' : 'bg-slate-900/80 border-purple-700/30'} border`}>
-            <div className="text-sm text-slate-300 whitespace-pre-wrap font-mono max-h-96 overflow-y-auto">
-              {content}
+          <div className={`mt-2 p-4 rounded-lg ${isBidding ? 'bg-canvas border-hairline' : 'bg-canvas border-violet-line'} border`}>
+            <div className="text-sm text-graphite whitespace-pre-wrap font-mono max-h-96 overflow-y-auto">
+              {maskBrand(content)}
             </div>
           </div>
         )}

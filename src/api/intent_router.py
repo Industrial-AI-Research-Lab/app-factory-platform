@@ -9,8 +9,8 @@ import uuid
 from fastapi import HTTPException
 
 from llm.agent_model_params import resolve_tenant_default_model
-from api.research_followup import collection_followup_scope
-from api.research_followup_answer import build_followup_payload
+from api.followup_scopes import followup_answer_message, followup_scope
+from orchestration.sandbox_lifecycle import project_sandbox_work
 from schemas import ApprovalSchema, TaskSchema
 from schemas.event_schema import EventSchema
 from storage.checkpoint_restore_store import RestoreError
@@ -75,23 +75,32 @@ def _build_followup_context(shared_context) -> str:
     return "\n\n".join(parts)
 
 
-async def _sync_and_reseed_output_approval(
+async def _request_followup_approval(
+    *, orchestrator, proj: Dict[str, Any], project_id: str, approval_type: str, data: Dict[str, Any],
+) -> None:
+    # Auto mode creates no approval cards, matching the workflow engine's gates: an
+    # unanswered card here would turn the user's next chat message into feedback on it.
+    approval_mode = proj.get("approval_mode", "human")
+    if approval_mode != "human":
+        logger.info(
+            "[ADHOC] project_id=%s approval_mode=%s — %s refreshed, approval not requested",
+            project_id,
+            approval_mode,
+            approval_type,
+        )
+        # request_approval makes this copy in human mode. The Answer tab, revert and filling
+        # a new sandbox read these DB copies, so auto mode needs it too.
+        await orchestrator.approvals._snapshot_files_to_db(project_id, proj.get("run_id"))
+        return
+    await orchestrator.approvals.request_approval(project_id, approval_type, data, run_id=proj.get("run_id"))
+
+
+async def _refresh_and_reseed_output_approval(
     *, orchestrator, message_store, project_id: str, proj: Dict[str, Any],
     shared_context, execution_result: Dict[str, Any],
 ) -> Optional[List[Dict[str, Any]]]:
-    """Push sandbox edits back to the repo, refresh artifacts, and reopen the
-    output approval so the user re-approves a changed deliverable.
-
-    Shared by the ad-hoc coding task and the write-capable follow-up chat: both
-    mutate a completed project's sandbox and must re-request `output` approval
-    (superseding any pending one). Returns the refreshed artifacts for the
-    caller's assistant message, or None if the refresh failed.
-    """
-    try:
-        await orchestrator._sync_container_to_repo(project_id)
-    except Exception as e:
-        logger.warning("[ADHOC] sync_container_to_repo failed project_id=%s err=%s", project_id, str(e))
-
+    """Supersedes any pending output approval; returns the artifacts, None when the
+    refresh failed."""
     refreshed_artifacts = None
     try:
         refreshed_artifacts = await orchestrator._prepare_final_artifacts(project_id, proj, shared_context)
@@ -114,11 +123,12 @@ async def _sync_and_reseed_output_approval(
             except Exception:
                 pass
 
-            await orchestrator.approvals.request_approval(
-                project_id,
-                "output",
-                {"artifacts": refreshed_artifacts, "execution_result": execution_result},
-                run_id=proj.get("run_id"),
+            await _request_followup_approval(
+                orchestrator=orchestrator,
+                proj=proj,
+                project_id=project_id,
+                approval_type="output",
+                data={"artifacts": refreshed_artifacts, "execution_result": execution_result},
             )
     except Exception as e:
         logger.warning("[ADHOC] reseed_output_approval failed project_id=%s err=%s", project_id, str(e))
@@ -179,22 +189,17 @@ async def route_user_message(
         intent = "feedback"
         classification = {**classification, "intent": "feedback", "_escalated_from": "general"}
     if pending_approval_type and intent in refinement_intents:
-        # Call the tenant-free core directly. Calling `refine_approval` (the
-        # HTTP route) from here used to silently die: its `tenant_ctx`
-        # defaulted to a `fastapi.params.Depends` instance (FastAPI's DI
-        # only resolves Depends on HTTP entry, not on direct Python calls),
-        # and `verify_project_tenant.is_root` raised AttributeError. The
-        # `except Exception: pass` below ate every trace. See the contract
-        # block on `_refine_approval_core` in approvals.py for the full
-        # story. Authorization for project_id was already enforced upstream
-        # in `messages.send_message` via `load_authorized_project`.
-        from api.routes.approvals import _refine_approval_core
+        from orchestration.approval_refinement import refine_approval as refine_service
+        from orchestration.approval_records import ApprovalError
+        from api.routes.approvals import _persist_interaction_response
         logger.info(
             "[REFINE] dispatching feedback project=%s approval_type=%r approval_id=%s",
             project_id, pending_approval_type, pending_approval_id,
         )
         try:
-            result = await _refine_approval_core(
+            result = await refine_service(
+                orchestrator=orchestrator, storage=orchestrator.storage, message_store=message_store,
+                persist_interaction=_persist_interaction_response,
                 project_id=project_id,
                 approval_type=pending_approval_type,
                 feedback=content,
@@ -207,6 +212,8 @@ async def route_user_message(
                 "message": message,
                 "result": result,
             }
+        except ApprovalError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         except HTTPException:
             # Propagate well-typed errors to the HTTP layer rather than
             # swallowing — they already carry actionable status + detail.
@@ -235,7 +242,9 @@ async def route_user_message(
                 proj = orchestrator.active_projects.get(project_id)
                 if not proj:
                     await orchestrator.projects.load_project_to_active(project_id, orchestrator.agent_pool)
-                await orchestrator.revert_to_latest_user_message(project_id)
+                await orchestrator.revert_to_latest_user_message(
+                    project_id, before_sequence=message.get("sequence")
+                )
             except RestoreError as exc:
                 logger.warning(
                     "[REVERT] project_id=%s run_id=%s restore_run_id=%s code=%s — chat revert rejected",
@@ -318,25 +327,22 @@ async def route_user_message(
                 model=model,
                 temperature=0,
             )
-            answer = (
-                resp.get("content") if isinstance(resp, dict) else str(resp)
-            ) or ""
+            answer = (resp.get("content") if isinstance(resp, dict) else str(resp)) or ""
             await _emit_answer(answer.strip() or "I couldn't produce an answer.")
 
-        async def _answer_with_tools(
-            proj, shared_context, agents, system_prompt, msgs, scope=None
-        ) -> bool:
-            union = sorted(
-                {
-                    t
-                    for a in agents
-                    for t in (getattr(a, "_effective_allowed_tools", None) or [])
-                }
-            )
+        async def _answer_with_tools(proj, shared_context, agents, system_prompt, msgs, scope=None) -> bool:
+            # Every project tool by default: the union of what each agent could
+            # call. One representative agent's dispatcher routes the whole union
+            # — dispatch keys on tool name and execution is per-project, not
+            # per-agent allowlist.
+            union = sorted({
+                t for a in agents for t in (getattr(a, "_effective_allowed_tools", None) or [])
+            })
             options = {}
             if scope is not None:
                 union = sorted(scope["constraints"])
                 options["tool_argument_constraints"] = scope["constraints"]
+                options["AppFactory_bound_arguments"] = scope.get("bound", {})
             result = await agents[0].answer_followup(
                 [{"role": "system", "content": system_prompt}, *msgs[-20:]],
                 allowed_tool_ids=union,
@@ -346,7 +352,7 @@ async def route_user_message(
             if not result.get("had_tools"):
                 return False  # tool-less project → let the plain-completion path answer
             if result.get("wrote"):
-                await _sync_and_reseed_output_approval(
+                await _refresh_and_reseed_output_approval(
                     orchestrator=orchestrator,
                     message_store=message_store,
                     project_id=project_id,
@@ -355,25 +361,14 @@ async def route_user_message(
                     execution_result={"followup_chat": True},
                 )
             answer = (result.get("content") or "").strip() or "I couldn't produce an answer."
-            payload = None
-            has_collection_scope = scope is not None and isinstance(scope.get("collection_sha256"), str)
-            if has_collection_scope:
-                payload = build_followup_payload(content, answer, scope.get("collection_sha256"), result.get("tool_results"))
-            if payload is None:
-                if has_collection_scope:
-                    logger.warning(
-                        "[POSTRUN_CHAT] project_id=%s tool_results=%s — no ok query result, plain answer",
-                        project_id,
-                        len(result.get("tool_results") or []),
-                    )
+            card = followup_answer_message(content, answer, scope, result.get("tool_results") or [])
+            if card is None:
                 await _emit_answer(answer)
             else:
-                await _emit_answer(
-                    json.dumps(payload, ensure_ascii=False),
-                    extra={"task_type": "knowledge_collection_followup", "collection_sha256": payload["collection_sha256"]},
-                )
+                await _emit_answer(card["content"], extra=card["metadata"])
             return True
 
+        @project_sandbox_work(orchestrator, project_id)
         async def _do_answer():
             try:
                 # The newest 50 conversation messages, NOT the last 50
@@ -438,10 +433,7 @@ async def route_user_message(
                     )
                 context_text = _build_followup_context(shared_context)
                 system_prompt = base_prompt + (f"\n\nProject context:\n{context_text}" if context_text else "")
-
-                scope = await collection_followup_scope(
-                    shared_context, agents, project_id=project_id
-                )
+                scope = await followup_scope(shared_context, agents, project_id)
                 if scope is not None:
                     system_prompt = base_prompt + "\n\n" + scope["prompt"]
                     agents = [scope["agent"]] if scope["agent"] is not None else []
@@ -450,26 +442,16 @@ async def route_user_message(
                 if proj and shared_context and agents:
                     try:
                         async with run_trace_scope(
-                            orchestrator.storage,
-                            orchestrator.tracer,
-                            project_id,
-                            proj.get("run_id"),
+                            orchestrator.storage, orchestrator.tracer, project_id, proj.get("run_id"),
                         ):
-                            answered = await _answer_with_tools(
-                                proj, shared_context, agents, system_prompt, msgs, scope
-                            )
+                            answered = await _answer_with_tools(proj, shared_context, agents, system_prompt, msgs, scope)
                     except Exception:
-                        logger.exception(
-                            "[POSTRUN_CHAT] tool answer failed project_id=%s",
-                            project_id,
-                        )
+                        logger.exception("[POSTRUN_CHAT] tool answer failed project_id=%s", project_id)
 
                 if not answered:
                     await _answer_toolless(shared_context, system_prompt, msgs)
             except Exception:
-                logger.exception(
-                    "[POSTRUN_CHAT] answer failed project_id=%s", project_id
-                )
+                logger.exception("[POSTRUN_CHAT] answer failed project_id=%s", project_id)
 
         try:
             create_task_with_context(_do_answer())
@@ -514,11 +496,12 @@ async def route_user_message(
                             del orchestrator.approvals.pending_approvals[aid]
 
                         plan_data = shared_context.get("plan") if shared_context else None
-                        await orchestrator.approvals.request_approval(
-                            project_id,
-                            "plan",
-                            plan_data or {},
-                            run_id=proj.get("run_id"),
+                        await _request_followup_approval(
+                            orchestrator=orchestrator,
+                            proj=proj,
+                            project_id=project_id,
+                            approval_type="plan",
+                            data=plan_data or {},
                         )
                     except Exception:
                         pass
@@ -563,7 +546,7 @@ async def route_user_message(
                     lambda: orchestrator._is_cancelled(project_id),
                 )
 
-                refreshed_artifacts = await _sync_and_reseed_output_approval(
+                refreshed_artifacts = await _refresh_and_reseed_output_approval(
                     orchestrator=orchestrator,
                     message_store=message_store,
                     project_id=project_id,
@@ -604,6 +587,7 @@ async def route_user_message(
             except Exception as e:
                 logger.error(f"[ADHOC] _run_agent_task failed project_id={project_id}: {e}", exc_info=True)
 
+        @project_sandbox_work(orchestrator, project_id)
         async def _run_agent_task():
             try:
                 proj = orchestrator.active_projects.get(project_id)

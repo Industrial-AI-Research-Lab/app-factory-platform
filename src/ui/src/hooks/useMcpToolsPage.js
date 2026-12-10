@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { apiFetch, formatApiDetail } from '../utils_api'
+import { apiFetch, createApiError, readApiError } from '../utils_api'
 import { notify } from '../utils_notify'
 import { emptyMcpToolForm, groupToolsByServer, hasWhitespace, isMcpTool, mcpCategoryLabel } from '../components/mcp/helpers'
-import { partitionServerToolsForDelete } from '../components/mcp/serverToolOwnership'
 import { entityDescriptionsForForm, entityDescriptionsForSave } from '../utils/entity_descriptions'
+import { maskBrand } from '../utils/brand'
 import useMcpCursorJson from './useMcpCursorJson'
 import useMcpDiscoverImport from './useMcpDiscoverImport'
 import useMcpHealthCheck from './useMcpHealthCheck'
 import { formFromServerTools } from '../components/mcp/McpServerSettingsModal'
 import { useAuth } from './useAuth'
+import { useActionTranslation } from '../localization/useActionTranslation'
+import { adminApiDetail, mcpDeleteServerPrompt, mcpDeleteToolPrompt, mcpForkPrompt } from '../localization/adminEntityCopy'
 
 export default function useMcpToolsPage({ onImportSuccess } = {}) {
+  const t = useActionTranslation()
   const { user } = useAuth()
   const isRoot = user?.role === 'root'
   const [tools, setTools] = useState([])
@@ -35,19 +38,18 @@ export default function useMcpToolsPage({ onImportSuccess } = {}) {
     try {
       const res = await apiFetch('/configurations/mcp-tools/')
       if (!res.ok) {
-        const e = await res.json().catch(() => ({}))
-        throw new Error(formatApiDetail(e.detail) || `Failed to load MCP tools (${res.status})`)
+        throw await readApiError(res)
       }
       const data = await res.json()
       const list = Array.isArray(data) ? data : []
       setTools(list.filter(isMcpTool))
     } catch (err) {
-      setError(err.message)
-      notify({ title: 'Failed to load MCP tools', message: err.message, variant: 'error', ttl: 7000 })
+      setError(adminApiDetail(t, err))
+      notify({ title: t('adminUi.hooks.failedToLoadMcpTools'), message: adminApiDetail(t, err), variant: 'error', ttl: 7000 })
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [t])
 
   const cursorJson = useMcpCursorJson({ onSaved: fetchAll })
 
@@ -63,8 +65,16 @@ export default function useMcpToolsPage({ onImportSuccess } = {}) {
     return tools.filter(t => {
       if (!filter) return true
       const q = filter.toLowerCase()
-      return (t.name || '').toLowerCase().includes(q) ||
+      // t.name and t.mcp_server (serverId) both render through maskBrand in
+      // McpToolsByServer — compare the masked value so typing the label on
+      // screen still hits. id is a wire identifier, never displayed, stays raw.
+      // mcp_server must ALSO match its raw form: the "Edit MCP" deep link
+      // (EventModelCog -> ?server=<wire mcp_server>, resolveServer() in
+      // eventEnrichment.js) pre-fills this same filter with the raw wire
+      // value, not the masked label a human would type.
+      return maskBrand(t.name || '').toLowerCase().includes(q) ||
              (t.id || t._id || '').toLowerCase().includes(q) ||
+             maskBrand(t.mcp_server || '').toLowerCase().includes(q) ||
              (t.mcp_server || '').toLowerCase().includes(q)
     })
   }, [tools, filter])
@@ -74,19 +84,18 @@ export default function useMcpToolsPage({ onImportSuccess } = {}) {
   // Shared servers are read-only for tenants (ADR-0013): the backend answers an
   // edit with 409 fork_required, and the confirmed fork copies the whole server.
   // Returns null when the user declines, otherwise the retry's result.
-  const confirmForkThen = async (detail, retry) => {
-    if (!window.confirm(`${detail.message}\n\nCreate your tenant's copy now?`)) return null
+  const confirmForkThen = async (detail, retry, toolId) => {
+    if (!window.confirm(mcpForkPrompt(t, detail, toolId))) return null
     const res = await apiFetch(
       `/configurations/mcp-tools/mcp-servers/${encodeURIComponent(detail.server_id)}/fork`,
       { method: 'POST' },
     )
     if (!res.ok) {
-      const e = await res.json().catch(() => ({}))
-      throw new Error(formatApiDetail(e.detail) || 'Fork failed')
+      throw await readApiError(res)
     }
     notify({
-      title: 'Server forked',
-      message: `Created your copy of "${detail.server_id}" — platform updates no longer apply to it`,
+      title: t('adminUi.hooks.serverForked'),
+      message: t('adminUi.hooks.createdYourCopyOfPlatformUpdatesNo', { server_id: detail.server_id }),
       variant: 'success',
       ttl: 6000,
     })
@@ -115,19 +124,18 @@ export default function useMcpToolsPage({ onImportSuccess } = {}) {
           await confirmForkThen(e.detail, async () => {
             const r2 = await putToggle()
             if (!r2.ok) {
-              const e2 = await r2.json().catch(() => ({}))
-              throw new Error(formatApiDetail(e2.detail) || 'Update failed')
+              throw await readApiError(r2)
             }
             await fetchAll()
-          })
+          }, id)
           return
         }
-        throw new Error(formatApiDetail(e.detail) || 'Update failed')
+        throw createApiError(res.status, e)
       }
       const updated = await res.json()
       setTools(prev => prev.map(t => (t.id || t._id) === id ? updated : t))
     } catch (err) {
-      notify({ title: 'Toggle failed', message: err.message, variant: 'error', ttl: 6000 })
+      notify({ title: t('adminUi.hooks.toggleFailed'), message: adminApiDetail(t, err), variant: 'error', ttl: 6000 })
     } finally {
       setSaving(prev => ({ ...prev, [id]: false }))
     }
@@ -167,17 +175,17 @@ export default function useMcpToolsPage({ onImportSuccess } = {}) {
   const saveTool = async () => {
     setModalError(null)
     if (formIdHasSpaces) {
-      setModalError({ message: 'Tool ID cannot contain spaces. Use "-" or "_".' })
+      setModalError({ message: t('adminUi.toolIdCannotContainSpacesUseOr') })
       return
     }
     const wire = String(form.name || '').trim()
     if (wire) {
       if (wire.length > 64) {
-        setModalError({ message: 'Wire name must be at most 64 characters.' })
+        setModalError({ message: t('adminUi.hooks.wireNameMustBeAtMost64') })
         return
       }
       if (!/^[a-zA-Z0-9_-]+$/.test(wire)) {
-        setModalError({ message: 'Wire name must match [a-zA-Z0-9_-].' })
+        setModalError({ message: t('adminUi.hooks.wireNameMustMatchAZaZ0') })
         return
       }
     }
@@ -205,6 +213,7 @@ export default function useMcpToolsPage({ onImportSuccess } = {}) {
     const id = editingId || form.id
     setSaving(prev => ({ ...prev, modal: true }))
     try {
+      // eslint-disable-next-line no-unused-vars -- destructured only to exclude id from updateBody
       const { id: _id, ...updateBody } = body
       const res = await apiFetch(`/configurations/mcp-tools/${id}`, {
         method: 'PUT',
@@ -226,26 +235,25 @@ export default function useMcpToolsPage({ onImportSuccess } = {}) {
               body: JSON.stringify(updateBody),
             })
             if (!r2.ok) {
-              const e2 = await r2.json().catch(() => ({}))
-              throw new Error(formatApiDetail(e2.detail) || 'Save failed')
+              throw await readApiError(r2)
             }
             return true
-          })
+          }, id)
           if (done) {
             closeModal()
             await fetchAll()
-            notify({ title: 'MCP tool updated', message: body.name || id, variant: 'success', ttl: 4000 })
+            notify({ title: t('adminUi.hooks.mcpToolUpdated'), message: body.name || id, variant: 'success', ttl: 4000 })
           }
           return
         }
-        throw new Error(formatApiDetail(detail) || 'Save failed')
+        throw createApiError(res.status, e)
       }
       closeModal()
       await fetchAll()
-      notify({ title: 'MCP tool updated', message: body.name || id, variant: 'success', ttl: 4000 })
+      notify({ title: t('adminUi.hooks.mcpToolUpdated'), message: body.name || id, variant: 'success', ttl: 4000 })
     } catch (err) {
-      setModalError({ message: `Save failed: ${err.message}` })
-      notify({ title: 'Save failed', message: err.message, variant: 'error', ttl: 7000 })
+      setModalError(err)
+      notify({ title: t('adminUi.hooks.saveFailed'), message: adminApiDetail(t, err), variant: 'error', ttl: 7000 })
     } finally {
       setSaving(prev => ({ ...prev, modal: false }))
     }
@@ -253,76 +261,19 @@ export default function useMcpToolsPage({ onImportSuccess } = {}) {
 
   const deleteTool = async (tool) => {
     const id = tool.id || tool._id
-    if (!confirm(`Delete MCP tool "${tool.name || id}"?`)) return
+    // Native confirm(), not React DOM — same maskBrand gap as confirmForkThen above.
+    if (!confirm(mcpDeleteToolPrompt(t, tool, id))) return
     try {
       const res = await apiFetch(`/configurations/mcp-tools/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       })
       if (!res.ok && res.status !== 204) {
-        const e = await res.json().catch(() => ({}))
-        throw new Error(formatApiDetail(e.detail) || 'Delete failed')
+        throw await readApiError(res)
       }
       setTools(prev => prev.filter(t => (t.id || t._id) !== id))
-      notify({ title: 'Tool deleted', message: tool.name || id, variant: 'success', ttl: 4000 })
+      notify({ title: t('adminUi.hooks.toolDeleted'), message: tool.name || id, variant: 'success', ttl: 4000 })
     } catch (err) {
-      notify({ title: 'Delete failed', message: err.message, variant: 'error', ttl: 7000 })
-    }
-  }
-
-  const deleteServer = async (serverId, serverTools) => {
-    const sid = String(serverId || '').trim()
-    if (!sid || sid === '(no server)' || !serverTools?.length) return
-    // Delete only the tenant's own tools; shared __system__ tools 403 and would
-    // abort the loop after owned forks were already destroyed (see helper).
-    const { owned, shared } = partitionServerToolsForDelete(serverTools)
-    if (!owned.length) {
-      notify({
-        title: 'Nothing to delete',
-        message: `"${sid}" is a shared platform server — its tools can't be removed by a tenant.`,
-        variant: 'info',
-        ttl: 6000,
-      })
-      return
-    }
-    const count = owned.length
-    const sharedNote = shared.length
-      ? ` ${shared.length} shared platform tool(s) will remain — those aren't yours to delete.`
-      : ''
-    if (
-      !window.confirm(
-        `Delete MCP server "${sid}" and ${count} installed tool(s)?${sharedNote} Tenant mcp.json will be updated.`
-      )
-    ) {
-      return
-    }
-    const saveKey = `server:${sid}`
-    setSaving(prev => ({ ...prev, [saveKey]: true }))
-    try {
-      for (const tool of owned) {
-        const id = tool.id || tool._id
-        const res = await apiFetch(`/configurations/mcp-tools/${encodeURIComponent(id)}`, {
-          method: 'DELETE',
-        })
-        if (!res.ok && res.status !== 204) {
-          const e = await res.json().catch(() => ({}))
-          throw new Error(
-            formatApiDetail(e.detail) || `Delete failed for ${tool.name || id}`
-          )
-        }
-      }
-      await fetchAll()
-      await cursorJson.load()
-      notify({
-        title: 'Server removed',
-        message: `Deleted ${count} tool(s) for "${sid}"`,
-        variant: 'success',
-        ttl: 5000,
-      })
-    } catch (err) {
-      notify({ title: 'Delete server failed', message: err.message, variant: 'error', ttl: 8000 })
-      await fetchAll()
-    } finally {
-      setSaving(prev => ({ ...prev, [saveKey]: false }))
+      notify({ title: t('adminUi.hooks.deleteFailed'), message: adminApiDetail(t, err), variant: 'error', ttl: 7000 })
     }
   }
 
@@ -339,19 +290,18 @@ export default function useMcpToolsPage({ onImportSuccess } = {}) {
         body: JSON.stringify({ tenant_id: tenantId }),
       })
       if (!res.ok) {
-        const e = await res.json().catch(() => ({}))
-        throw new Error(formatApiDetail(e.detail) || 'Restart failed')
+        throw await readApiError(res)
       }
       const result = await res.json()
       await fetchAll()
       notify({
-        title: 'Server restarted',
-        message: `"${sid}" is ready; ${result.tools_count || 0} tool(s) discovered`,
+        title: t('adminUi.hooks.serverRestarted'),
+        message: t('adminUi.hooks.isReadyToolSDiscovered', { sid, value2: result.tools_count || 0 }),
         variant: 'success',
         ttl: 5000,
       })
     } catch (err) {
-      notify({ title: 'Restart server failed', message: err.message, variant: 'error', ttl: 8000 })
+      notify({ title: t('adminUi.hooks.restartServerFailed'), message: adminApiDetail(t, err), variant: 'error', ttl: 8000 })
       await fetchAll()
     } finally {
       setSaving(prev => ({ ...prev, [saveKey]: false }))
@@ -362,10 +312,8 @@ export default function useMcpToolsPage({ onImportSuccess } = {}) {
     const sid = String(group?.serverId || '').trim()
     const tenantId = String(group?.tenantId || '').trim()
     if (!sid || sid === '(no server)' || !tenantId || !group?.tools?.length) return
-    const extra = group.isZipHosted
-      ? ' This also removes the runtime container, ZIP package record, and built Docker image.'
-      : ''
-    if (!window.confirm(`Delete MCP server "${sid}" in tenant "${tenantId}" and all ${group.tools.length} tool(s)?${extra}`)) return
+    // Native confirm(), not React DOM — same maskBrand gap as confirmForkThen above.
+    if (!window.confirm(mcpDeleteServerPrompt(t, group, sid, tenantId))) return
     const saveKey = `server:${group.groupKey}`
     setSaving(prev => ({ ...prev, [saveKey]: true }))
     try {
@@ -375,14 +323,13 @@ export default function useMcpToolsPage({ onImportSuccess } = {}) {
         body: JSON.stringify({ tenant_id: tenantId }),
       })
       if (!res.ok) {
-        const e = await res.json().catch(() => ({}))
-        throw new Error(formatApiDetail(e.detail) || 'Delete failed')
+        throw await readApiError(res)
       }
       await fetchAll()
       await cursorJson.load()
-      notify({ title: 'Server removed', message: `Deleted "${sid}"`, variant: 'success', ttl: 5000 })
+      notify({ title: t('adminUi.hooks.serverRemoved'), message: t('adminUi.hooks.deleted', { sid }), variant: 'success', ttl: 5000 })
     } catch (err) {
-      notify({ title: 'Delete server failed', message: err.message, variant: 'error', ttl: 8000 })
+      notify({ title: t('adminUi.hooks.deleteServerFailed'), message: adminApiDetail(t, err), variant: 'error', ttl: 8000 })
       await fetchAll()
     } finally {
       setSaving(prev => ({ ...prev, [saveKey]: false }))
@@ -446,8 +393,8 @@ export default function useMcpToolsPage({ onImportSuccess } = {}) {
             await cursorJson.load()
             closeServerSettings()
             notify({
-              title: 'Server forked',
-              message: `Open Settings on your copy of "${sid}" to change connection`,
+              title: t('adminUi.hooks.serverForked'),
+              message: t('adminUi.hooks.openSettingsOnYourCopyOfTo', { sid }),
               variant: 'success',
               ttl: 7000,
             })
@@ -455,26 +402,25 @@ export default function useMcpToolsPage({ onImportSuccess } = {}) {
           }
           res = retryRes
         } else {
-          throw new Error(formatApiDetail(e.detail) || 'Save failed')
+          throw createApiError(res.status, e)
         }
       }
       if (!res.ok) {
-        const e = await res.json().catch(() => ({}))
-        throw new Error(formatApiDetail(e.detail) || 'Save failed')
+        throw await readApiError(res)
       }
       const result = await res.json()
       await fetchAll()
       await cursorJson.load()
       closeServerSettings()
       notify({
-        title: 'Server settings saved',
-        message: `Updated ${result.tools_updated || 0} tool(s) on "${sid}"`,
+        title: t('adminUi.hooks.serverSettingsSaved'),
+        message: t('adminUi.hooks.updatedToolSOn', { value1: result.tools_updated || 0, sid }),
         variant: 'success',
         ttl: 5000,
       })
     } catch (err) {
-      setServerSettingsError(err.message)
-      notify({ title: 'Save settings failed', message: err.message, variant: 'error', ttl: 8000 })
+      setServerSettingsError(adminApiDetail(t, err))
+      notify({ title: t('adminUi.hooks.saveSettingsFailed'), message: adminApiDetail(t, err), variant: 'error', ttl: 8000 })
     } finally {
       setSaving(prev => ({ ...prev, [saveKey]: false }))
     }

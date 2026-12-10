@@ -15,15 +15,16 @@ from api.runtime_sync import sync_runtime_after_config_change
 from api.services.configuration_usage_service import (
     WorkflowUsageByAgent,
     build_workflow_usage_by_agent,
-    list_visible_workflow_definitions_for_usage,
     workflow_usage_agent_key,
 )
+from api.services.workflow_visibility import list_visible_workflows, workflow_tenant_scope
 from api.services.agent_configuration_identity import (
     agent_owner_tenant_id,
     resolve_agent_configuration_resource,
 )
 from api.auth.tenant_context import TenantContext, get_tenant_context
 from schemas.configuration_schemas import (
+    AgentCategoriesResponse,
     AgentConfigurationCreate,
     AgentConfigurationUpdate,
     AgentConfigurationResponse,
@@ -32,7 +33,9 @@ from schemas.configuration_schemas import (
     AgentBulkEnabledFailure,
     AGENT_ID_PATTERN,
     AGENT_ID_DESCRIPTION,
+    CATEGORY_UNASSIGNED,
     ENTITY_DESCRIPTION_FIELDS,
+    normalize_agent_category,
     sync_entity_descriptions_for_save,
 )
 from config.configuration_cow import prepare_configuration_cow_update
@@ -58,13 +61,17 @@ from config.agent_loader import dedupe_agent_configs_by_wire_name
 from tools.agent_allowed_tools import (
     apply_agent_tool_allowlist_normalization,
     clear_agent_mcp_allowlist,
+    refresh_and_canonicalize_agent_allow_lists,
 )
 from llm.agent_model_params import (
     AgentModelParamsValidationError,
     MODEL_PARAM_FIELDS,
     ModelConfigResolutionError,
     materialize_agent_model_params,
-    validate_agent_model_params,
+)
+from llm.effective_agent_model_validation import (
+    require_unambiguous_model_id,
+    validate_agent_model_params_for_save,
 )
 
 logger = logging.getLogger(__name__)
@@ -86,18 +93,24 @@ async def _validate_model_params_or_raise(
     doc: dict,
     storage,
     *,
+    tenant_id: str,
     fields_to_validate: frozenset[str] | None = None,
+    ambiguity_only: bool = False,
 ) -> dict:
     """Materialize the model contract and validate the selected fields."""
     normalized = materialize_agent_model_params(doc)
     try:
-        await validate_agent_model_params(
-            model=normalized["model"],
-            temperature=normalized["temperature"],
-            reasoning_effort=normalized["reasoning_effort"],
-            storage=storage,
-            fields_to_validate=fields_to_validate,
-        )
+        if ambiguity_only:
+            await require_unambiguous_model_id(normalized["model"], storage)
+        else:
+            await validate_agent_model_params_for_save(
+                tenant_id=tenant_id,
+                model=normalized["model"],
+                temperature=normalized["temperature"],
+                reasoning_effort=normalized["reasoning_effort"],
+                storage=storage,
+                fields_to_validate=fields_to_validate,
+            )
     except AgentModelParamsValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.to_detail()) from exc
     except ModelConfigResolutionError as exc:
@@ -140,13 +153,13 @@ async def _workflow_usage_by_agent_for_context(
     agent_docs: list[dict] | None = None,
     enabled_only: bool = True,
 ) -> WorkflowUsageByAgent:
-    tid = None if ctx.is_root else ctx.tenant_id
     if agent_docs is None:
         agent_docs = await _agent_docs_for_context(storage, ctx, enabled_only=enabled_only)
-    workflows = await list_visible_workflow_definitions_for_usage(
+    # Root's agent list spans every tenant, so its usage counts every tenant's workflows.
+    workflows = await list_visible_workflows(
         storage,
-        tenant_id=str(tid) if tid else None,
-        is_root=ctx.is_root,
+        ctx,
+        workflow_tenant_scope(ctx, all_tenants=True),
         enabled_only=enabled_only,
     )
     return build_workflow_usage_by_agent(
@@ -223,6 +236,10 @@ def _agent_list_search_blob(item: dict) -> str:
     for kw in item.get("eval_keywords") or []:
         parts.append(kw)
     return " ".join(str(p or "") for p in parts).lower()
+
+
+def _agent_list_category_key(item: dict) -> str:
+    return normalize_agent_category(item.get("category")) or CATEGORY_UNASSIGNED
 
 
 def _agent_matches_list_query(item: dict, q: str) -> bool:
@@ -312,6 +329,10 @@ async def list_agent_configurations(
     enabled: Optional[bool] = Query(None),
     agent_type: Optional[str] = Query(None, alias="type"),
     agent_class: Optional[str] = Query(None),
+    category: Optional[str] = Query(
+        None,
+        description=f"Exact category; `{CATEGORY_UNASSIGNED}` selects uncategorized agents",
+    ),
     tenant_id: Optional[str] = Query(None),
     q: Optional[str] = Query(None),
     sort_by: str = Query(
@@ -393,6 +414,9 @@ async def list_agent_configurations(
             item for item in items
             if (item.get("agent_class") or "GenericAgent") == agent_class
         ]
+    category_key = (category or "").strip()
+    if category_key:
+        items = [item for item in items if _agent_list_category_key(item) == category_key]
     if q:
         items = [item for item in items if _agent_matches_list_query(item, q)]
 
@@ -402,6 +426,27 @@ async def list_agent_configurations(
     if limit is not None:
         items = items[:limit]
     return items
+
+
+@router.get("/categories", response_model=AgentCategoriesResponse)
+async def list_agent_categories(ctx: TenantContext = Depends(get_tenant_context)):
+    storage = _storage_or_fail()
+    configs = await _agent_docs_for_context(storage, ctx, enabled_only=False)
+    if not ctx.is_root:
+        # The default list's agents plus the disabled ones: a disabled tenant copy adds
+        # its category but does not hide the system twin the list still shows.
+        tenant_id = str(ctx.tenant_id)
+        configs = dedupe_agent_configs_by_wire_name(
+            configs, tenant_id, enabled_only=True
+        ) + dedupe_agent_configs_by_wire_name(configs, tenant_id, enabled_only=False)
+    categories = {normalize_agent_category(doc.get("category")) for doc in configs}
+    categories.discard("")
+    logger.info(
+        "[CONFIG-API] Listed agent categories count=%s tenant=%s",
+        len(categories),
+        ctx.tenant_id,
+    )
+    return AgentCategoriesResponse(items=sorted(categories, key=lambda c: (c.lower(), c)))
 
 
 # ---------------------------------------------------------------------------
@@ -479,7 +524,7 @@ async def create_agent_configuration(
     if label and label != body.id:
         doc["display_name"] = label
     doc["name"] = body.id
-    doc = await _validate_model_params_or_raise(doc, storage)
+    doc = await _validate_model_params_or_raise(doc, storage, tenant_id=tenant_id)
     try:
         tenant_ids = await known_tenant_ids_from_storage(storage)
         wire_names = await known_wire_names_from_storage(storage)
@@ -517,6 +562,18 @@ async def create_agent_configuration(
                 status_code=409,
                 detail=f"Agent with name '{identity_name}' already exists for tenant '{tenant_id}'",
             )
+    try:
+        doc = await refresh_and_canonicalize_agent_allow_lists(
+            storage,
+            doc,
+            updates={
+                "allowed_tools": list(doc.get("allowed_tools") or []),
+                "allowed_mcp_tools": list(doc.get("allowed_mcp_tools") or []),
+            },
+            storage_id=body.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     saved_id = await storage.save_agent_configuration(doc, actor_id=ctx.user_id)
     persisted = await storage.get_agent_configuration(saved_id)
     if not persisted:
@@ -791,6 +848,30 @@ def _http_error_detail(exc: HTTPException) -> str:
     return str(detail)
 
 
+async def _overrides_system_agent(storage, doc: dict, wire_id: str) -> bool:
+    owner = str(doc.get("tenant_id") or "").strip()
+    if not owner or owner == SYSTEM_TENANT_ID:
+        return False
+    system_doc = await storage.find_agent_configuration_by_name(
+        SYSTEM_TENANT_ID, wire_id
+    )
+    return system_doc is not None
+
+
+def _override_fields_to_validate(
+    existing: dict, merged: dict, updates: dict
+) -> frozenset[str]:
+    if updates.get("enabled") is True and existing.get("enabled") is not True:
+        return MODEL_PARAM_FIELDS
+    # `merged` can be built on the tenant's disabled copy rather than on `existing`,
+    # so a field the edit did not send can still change.
+    before = materialize_agent_model_params(existing)
+    after = materialize_agent_model_params(merged)
+    return frozenset(
+        field for field in MODEL_PARAM_FIELDS if before[field] != after[field]
+    )
+
+
 async def _persist_agent_configuration_update(
     storage,
     ctx: TenantContext,
@@ -813,8 +894,11 @@ async def _persist_agent_configuration_update(
     if not ctx.is_root and existing.get("tenant_id") not in (ctx.tenant_id, SYSTEM_TENANT_ID, None):
         raise HTTPException(status_code=403, detail="Cannot modify config from another tenant")
 
+    inherits_system_agent = not (
+        ctx.is_root or existing.get("tenant_id") in (ctx.tenant_id, None)
+    )
     try:
-        if ctx.is_root or existing.get("tenant_id") in (ctx.tenant_id, None):
+        if not inherits_system_agent:
             merged = {**existing, **updates}
             target_id = str(existing.get("_id") or agent_id)
         else:
@@ -861,11 +945,26 @@ async def _persist_agent_configuration_update(
     fields_to_validate = MODEL_PARAM_FIELDS.intersection(updates)
     if updates.get("enabled") is True:
         fields_to_validate = MODEL_PARAM_FIELDS
+    # Clients send back every field they read. On a copy of a system agent the values
+    # sent back unchanged were chosen for the system agent, so only a changed value
+    # or enabling the agent is checked against the tenant's catalog.
+    if fields_to_validate and (
+        inherits_system_agent
+        or await _overrides_system_agent(storage, existing, wire_id)
+    ):
+        fields_to_validate &= _override_fields_to_validate(existing, merged, updates)
     if fields_to_validate:
         merged = await _validate_model_params_or_raise(
             merged,
             storage,
+            tenant_id=owner_tenant,
             fields_to_validate=fields_to_validate,
+        )
+    elif inherits_system_agent and merged.get("enabled") is True:
+        # The startup audit checks this enabled tenant copy too: it only warns on an
+        # effort the tenant's catalog lacks, but stops on an ambiguous model ID.
+        await _validate_model_params_or_raise(
+            merged, storage, tenant_id=owner_tenant, ambiguity_only=True
         )
     if set(updates.keys()) - {"enabled"}:
         try:
@@ -895,6 +994,15 @@ async def _persist_agent_configuration_update(
                         f"for tenant '{owner_tenant}'"
                     ),
                 )
+    try:
+        merged = await refresh_and_canonicalize_agent_allow_lists(
+            storage,
+            merged,
+            updates=updates,
+            storage_id=str(target_id),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     saved_id = await storage.save_agent_configuration(merged, actor_id=ctx.user_id)
     persisted = await storage.get_agent_configuration(saved_id)
     if not persisted:

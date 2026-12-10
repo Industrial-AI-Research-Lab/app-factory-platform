@@ -1,7 +1,9 @@
+import { useTranslation } from '../../localization/useTranslation'
+import { useLocaleFormat } from '../../localization/useLocaleFormat'
 /**
  * DiagnosticDrawer
  *
- * Right-side instrument drawer for inspecting a running (or completed) AppFactory
+ * Right-side instrument drawer for inspecting a running (or completed)
  * workflow. Internal devtool. Off by default; toggle with ⌘⇧D or the edge
  * handle. Lives at the page level (ExecutionMonitor.jsx) so it can overlay
  * everything, not just chat.
@@ -27,22 +29,23 @@ import {
   Cpu, MessageSquare, Wrench, Zap, FileText, ShieldCheck,
   Loader, Clock, Package, Copy, ExternalLink, RefreshCw
 } from 'lucide-react'
+import { maskBrand, maskBrandJson } from '../../utils/brand'
 
 const DRAWER_WIDTH = 420
 
 function formatAgentName(agentId) {
   if (!agentId) return '—'
   const base = agentId.split('@')[0].replace(/_\d+$/, '')
-  return base.split('_').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ')
+  return maskBrand(base.split('_').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' '))
 }
 
-function formatElapsed(ms) {
+function formatElapsed(ms, t) {
   if (ms == null || !Number.isFinite(ms)) return '—'
   const totalS = Math.floor(ms / 1000)
   const m = Math.floor(totalS / 60)
   const s = totalS % 60
-  if (m === 0) return `${(ms / 1000).toFixed(1)}s`
-  return `${m}m ${String(s).padStart(2, '0')}s`
+  if (m === 0) return t('projectsUi.liveActivity.elapsedSeconds', { seconds: Math.round(ms / 100) / 10 })
+  return t('projectsUi.liveActivity.elapsedMinutes', { minutes: m, seconds: s })
 }
 
 // Parse the backend "<float>-<seq>" timestamp; fall back to client-side time.
@@ -268,25 +271,26 @@ function deriveStreams(allEvents) {
 }
 
 function PhaseTimeline({ phases, currentPhase, projectDone, projectStatus }) {
+  const t = useTranslation()
   if (!phases.length) {
-    return <div className="text-xs text-slate-500 italic">No phases yet</div>
+    return <div className="text-xs text-ash italic">{t('projectsUi.diagnosticDrawer.noPhasesYet')}</div>
   }
   return (
     <div className="flex items-center gap-2 overflow-x-auto">
       {phases.map((p, i) => {
         let glyph = '○'
-        let cls = 'text-slate-600'
-        if (p.status === 'complete') { glyph = '●'; cls = 'text-emerald-500/80' }
-        else if (p.status === 'failed') { glyph = '✕'; cls = 'text-red-400' }
+        let cls = 'text-ash'
+        if (p.status === 'complete') { glyph = '●'; cls = 'text-success' }
+        else if (p.status === 'failed') { glyph = '✕'; cls = 'text-danger' }
         else if (p.status === 'running') {
           glyph = '◐'
-          cls = projectDone ? 'text-amber-400' : 'text-blue-400 animate-pulse'
+          cls = projectDone ? 'text-warning' : 'text-info animate-pulse'
         }
         const label = p.name.length > 8 ? p.name.slice(0, 8) : p.name
         return (
           <div key={`${p.name}-${i}`} className="flex flex-col items-center min-w-[42px]">
             <span className={`text-base leading-none ${cls}`}>{glyph}</span>
-            <span className={`text-[10px] mt-0.5 truncate w-full text-center ${p.name === currentPhase ? 'text-slate-200' : 'text-slate-500'}`} title={p.name}>{label}</span>
+            <span className={`text-xs mt-0.5 truncate w-full text-center ${p.name === currentPhase ? 'text-ink' : 'text-ash'}`} title={maskBrand(p.name)}>{maskBrand(label)}</span>
           </div>
         )
       })}
@@ -297,17 +301,17 @@ function PhaseTimeline({ phases, currentPhase, projectDone, projectStatus }) {
 function Section({ icon: Icon, title, count, accent, accentClass, defaultOpen = false, children }) {
   const [open, setOpen] = useState(defaultOpen)
   return (
-    <div className="border-b border-slate-800/60">
+    <div className="border-b border-hairline">
       <button
         onClick={() => setOpen(o => !o)}
-        className="w-full flex items-center gap-2 px-3 py-2 hover:bg-slate-900/40 text-left"
+        className="w-full flex items-center gap-2 px-3 py-2 hover:bg-mist-soft text-left"
       >
-        {open ? <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" /> : <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
-        {Icon && <Icon className="w-3.5 h-3.5 text-slate-400 shrink-0" />}
-        <span className="text-[12px] text-slate-200 font-sans">{title}</span>
-        {count != null && <span className="text-[11px] text-slate-500 font-mono">{count}</span>}
+        {open ? <ChevronDown className="w-3.5 h-3.5 text-ash shrink-0" /> : <ChevronRight className="w-3.5 h-3.5 text-ash shrink-0" />}
+        {Icon && <Icon className="w-3.5 h-3.5 text-ash shrink-0" />}
+        <span className="text-[12px] text-ink font-sans">{title}</span>
+        {count != null && <span className="text-xs text-ash font-mono">{count}</span>}
         {accent && (
-          <span className={`ml-auto text-[10px] px-1.5 py-0.5 rounded border ${accentClass || 'text-slate-400 border-slate-700'}`}>{accent}</span>
+          <span className={`ml-auto text-xs px-1.5 py-0.5 rounded border ${accentClass || 'text-ash border-hairline'}`}>{accent}</span>
         )}
       </button>
       {open && <div className="px-3 pb-3 pt-1">{children}</div>}
@@ -317,63 +321,65 @@ function Section({ icon: Icon, title, count, accent, accentClass, defaultOpen = 
 
 function PlaceholderRow({ label }) {
   return (
-    <div className="text-[11px] text-slate-500 italic font-sans">
+    <div className="text-xs text-ash italic font-sans">
       — {label} —
     </div>
   )
 }
 
 function EmptyOrError({ hasAgent, loading, error }) {
-  if (!hasAgent) return <PlaceholderRow label="no active agent yet" />
-  if (loading && !error) return <PlaceholderRow label="loading…" />
+  const t = useTranslation()
+  if (!hasAgent) return <PlaceholderRow label={t('projectsUi.diagnosticDrawer.noActiveAgentYet')} />
+  if (loading && !error) return <PlaceholderRow label={t('projectsUi.diagnosticDrawer.loading')} />
   if (error) return (
-    <div className="text-[11px] text-red-400 font-sans break-words">
-      {error}
+    <div className="text-xs text-danger font-sans break-words">
+      {maskBrand(error)}
     </div>
   )
   return null
 }
 
 function SystemPromptBody({ ctx, error, loading, hasAgent }) {
+  const t = useTranslation()
   const fallback = <EmptyOrError hasAgent={hasAgent} loading={loading} error={error} />
-  if (!ctx) return fallback || <PlaceholderRow label="no data" />
+  if (!ctx) return fallback || <PlaceholderRow label={t('projectsUi.diagnosticDrawer.noData')} />
   const text = ctx.system_prompt
   if (!text) {
     return (
-      <div className="text-[11px] text-slate-500 italic font-sans">
-        This agent builds its system prompt per-task from shared_context.
-        No static prompt is stored on the instance.
+      <div className="text-xs text-ash italic font-sans">
+        {t('projectsUi.diagnosticDrawer.thisAgentBuildsItsSystemPromptPerTaskFromShared')}
       </div>
     )
   }
   return (
-    <pre className="text-[11px] text-slate-300 font-mono whitespace-pre-wrap break-words max-h-[300px] overflow-y-auto bg-slate-900/40 rounded p-2 border border-slate-800">
-      {text}
+    <pre className="text-xs text-graphite font-mono whitespace-pre-wrap break-words max-h-[300px] overflow-y-auto bg-canvas rounded p-2 border border-hairline">
+      {maskBrand(text)}
     </pre>
   )
 }
 
 function ConversationBody({ ctx, error, loading, hasAgent }) {
+  const t = useTranslation()
   const fallback = <EmptyOrError hasAgent={hasAgent} loading={loading} error={error} />
-  if (!ctx) return fallback || <PlaceholderRow label="no data" />
+  if (!ctx) return fallback || <PlaceholderRow label={t('projectsUi.diagnosticDrawer.noData')} />
   const entries = Array.isArray(ctx.conversation_preview) ? ctx.conversation_preview : []
-  if (!entries.length) return <PlaceholderRow label="conversation history empty" />
+  if (!entries.length) return <PlaceholderRow label={t('projectsUi.diagnosticDrawer.conversationHistoryEmpty')} />
   return (
     <div className="space-y-1.5 max-h-[320px] overflow-y-auto">
       {entries.map((e, i) => (
-        <div key={i} className="bg-slate-900/40 rounded p-2 border border-slate-800/60">
+        <div key={i} className="bg-canvas rounded p-2 border border-hairline">
           <div className="flex items-center gap-2 mb-1">
-            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono">
+            <span className="text-xs px-1.5 py-0.5 rounded bg-mist text-graphite font-mono">
               {e.role || '?'}
             </span>
             {e.agent_id && (
-              <span className="text-[10px] text-slate-500 font-mono truncate" title={e.agent_id}>
+              <span className="text-xs text-ash font-mono truncate" title={maskBrand(e.agent_id)}>
                 {formatAgentName(e.agent_id)}
               </span>
             )}
           </div>
-          <div className="text-[11px] text-slate-300 font-mono whitespace-pre-wrap break-words">
-            {e.content_preview}
+          <div className="text-xs text-graphite font-mono whitespace-pre-wrap break-words">
+            {maskBrand(e.content_preview)}
           </div>
         </div>
       ))}
@@ -382,23 +388,24 @@ function ConversationBody({ ctx, error, loading, hasAgent }) {
 }
 
 function ToolsBody({ ctx, error, loading, hasAgent }) {
+  const t = useTranslation()
   const fallback = <EmptyOrError hasAgent={hasAgent} loading={loading} error={error} />
-  if (!ctx) return fallback || <PlaceholderRow label="no data" />
+  if (!ctx) return fallback || <PlaceholderRow label={t('projectsUi.diagnosticDrawer.noData')} />
   const tools = Array.isArray(ctx.tools) ? ctx.tools : []
-  if (!tools.length) return <PlaceholderRow label="no tools registered for this agent" />
+  if (!tools.length) return <PlaceholderRow label={t('projectsUi.diagnosticDrawer.noToolsRegisteredForThisAgent')} />
   return (
     <div className="space-y-1 max-h-[260px] overflow-y-auto">
       {tools.map((t, i) => (
-        <div key={t.id || i} className="flex items-start gap-2 text-[11px] font-mono">
-          <span className="text-slate-200 shrink-0">{t.id || '—'}</span>
+        <div key={t.id || i} className="flex items-start gap-2 text-xs font-mono">
+          <span className="text-ink shrink-0">{maskBrand(t.id) || '—'}</span>
           {t.category && (
-            <span className="text-[10px] px-1 py-0.5 rounded bg-slate-800 text-slate-400 shrink-0">
+            <span className="text-xs px-1 py-0.5 rounded bg-mist text-ash shrink-0">
               {t.category}
             </span>
           )}
           {t.description && (
-            <span className="text-slate-500 truncate" title={t.description}>
-              {t.description}
+            <span className="text-ash truncate" title={maskBrand(t.description)}>
+              {maskBrand(t.description)}
             </span>
           )}
         </div>
@@ -408,6 +415,8 @@ function ToolsBody({ ctx, error, loading, hasAgent }) {
 }
 
 export default function DiagnosticDrawer({ open, setOpen, project, recentEvents, allEvents, pendingApproval }) {
+  const t = useTranslation()
+  const { formatDate } = useLocaleFormat()
   const [nowTick, setNowTick] = useState(() => Date.now())
 
   // Esc closes (open/toggle shortcut is owned by parent so the same key works
@@ -434,8 +443,8 @@ export default function DiagnosticDrawer({ open, setOpen, project, recentEvents,
 
   const phaseElapsedMs = live.phaseStartMs ? (nowTick - live.phaseStartMs) : null
   const liveDotCls = live.projectDone
-    ? (live.projectStatus === 'completed' ? 'bg-emerald-500' : 'bg-red-500')
-    : 'bg-blue-400 animate-pulse'
+    ? (live.projectStatus === 'completed' ? 'bg-success' : 'bg-danger')
+    : 'bg-info animate-pulse'
 
   // Agent context fetch — populates System prompt / Conversation / Tools.
   // Re-fetches when drawer opens, when the active agent changes, or when
@@ -610,7 +619,7 @@ export default function DiagnosticDrawer({ open, setOpen, project, recentEvents,
   const handleCopyDiagnostics = async () => {
     try {
       const snap = buildDiagnosticSnapshot()
-      const json = JSON.stringify(snap, null, 2)
+      const json = maskBrandJson(snap)
       if (navigator?.clipboard?.writeText) {
         await navigator.clipboard.writeText(json)
         setCopyStatus('ok')
@@ -638,68 +647,68 @@ export default function DiagnosticDrawer({ open, setOpen, project, recentEvents,
       {!open && (
         <button
           onClick={() => setOpen(true)}
-          title="Open diagnostics (Ctrl+I)"
-          className={`fixed right-0 top-1/2 -translate-y-1/2 z-30 h-32 w-7 flex flex-col items-center justify-center gap-1 bg-slate-800 hover:bg-slate-700 border border-r-0 border-slate-600 rounded-l-md text-slate-300 hover:text-slate-100 shadow-lg group transition-colors ${concurrencyAlert ? 'ring-2 ring-red-500/60 animate-pulse' : ''}`}
+          title={t('projectsUi.diagnosticDrawer.openDiagnosticsCtrlI')}
+          className={`fixed right-0 top-1/2 -translate-y-1/2 z-30 h-32 w-7 hidden lg:flex flex-col items-center justify-center gap-1 bg-paper hover:bg-mist-soft border border-r-0 border-hairline rounded-l-md text-graphite hover:text-ink shadow-lg group transition-colors ${concurrencyAlert ? 'ring-2 ring-danger/60 animate-pulse' : ''}`}
         >
           <Activity className="w-3.5 h-3.5" />
-          <span className="text-[9px] font-mono tracking-wider [writing-mode:vertical-rl] rotate-180">DIAG</span>
+          <span className="text-xs font-mono tracking-wider [writing-mode:vertical-rl] rotate-180">{t('projectsUi.diagnosticDrawer.diag')}</span>
           {(concurrencyAlert || bufferedAlert) && (
-            <span className={`absolute -left-1 -top-1 w-2 h-2 rounded-full ${concurrencyAlert ? 'bg-red-400' : 'bg-amber-400'}`}></span>
+            <span className={`absolute -left-1 -top-1 w-2 h-2 rounded-full ${concurrencyAlert ? 'bg-danger' : 'bg-warning'}`}></span>
           )}
         </button>
       )}
 
       {/* Drawer */}
       <div
-        className={`fixed top-0 right-0 bottom-0 z-40 flex flex-col bg-slate-950 border-l border-slate-700/40 transform transition-transform duration-150 ease-out ${open ? 'translate-x-0' : 'translate-x-full'}`}
+        className={`fixed top-0 right-0 bottom-0 z-40 flex flex-col bg-canvas border-l border-hairline transform transition-transform duration-150 ease-out ${open ? 'translate-x-0' : 'translate-x-full'}`}
         style={{ width: `${DRAWER_WIDTH}px` }}
       >
         {/* Title bar */}
-        <div className="px-3 py-2 border-b border-slate-800 flex items-center justify-between bg-slate-950/95">
+        <div className="px-3 py-2 border-b border-hairline flex items-center justify-between bg-canvas">
           <div className="flex items-center gap-2">
-            <Activity className="w-3.5 h-3.5 text-slate-400" />
-            <span className="text-xs font-sans text-slate-200 font-medium">Diagnostics</span>
+            <Activity className="w-3.5 h-3.5 text-ash" />
+            <span className="text-xs font-sans text-ink font-medium">{t('projectsUi.diagnosticDrawer.diagnostics')}</span>
           </div>
           <div className="flex items-center gap-1">
             <button
               onClick={handleCopyDiagnostics}
-              className={`px-2 py-1 rounded text-[11px] font-mono inline-flex items-center gap-1 transition-colors ${
+              className={`px-2 py-1 rounded text-xs font-mono inline-flex items-center gap-1 transition-colors ${
                 copyStatus === 'ok'
-                  ? 'bg-emerald-900/40 text-emerald-200 border border-emerald-700/40'
+                  ? 'bg-success-soft text-success border border-success-line'
                   : copyStatus === 'err'
-                    ? 'bg-red-900/40 text-red-200 border border-red-700/40'
-                    : 'bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-slate-100 border border-slate-700/40'
+                    ? 'bg-danger-soft text-danger border border-danger-line'
+                    : 'bg-paper hover:bg-mist-soft text-graphite hover:text-ink border border-hairline'
               }`}
-              title="Copy structured diagnostics snapshot (project state + last 60 events + stream state) to clipboard"
+              title={t('projectsUi.diagnosticDrawer.copyStructuredDiagnosticsSnapshotProjectStateLast60EventsStream')}
             >
               <Copy className="w-3 h-3" />
-              {copyStatus === 'ok' ? 'Copied' : copyStatus === 'err' ? 'Failed' : 'Copy diag'}
+              {copyStatus === 'ok' ? t('projects.answer.copied') : copyStatus === 'err' ? t('projects.status.failed') : t('projectsUi.diagnosticDrawer.copyDiag')}
             </button>
-            <button onClick={() => setOpen(false)} className="text-slate-500 hover:text-slate-200 ml-1" title="Close (Esc)">
+            <button onClick={() => setOpen(false)} className="text-ash hover:text-ink ml-1" title={t('projectsUi.diagnosticDrawer.closeEsc')}>
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
 
         {/* Live header */}
-        <div className="px-3 py-2 border-b border-slate-800 space-y-1.5 font-mono text-[12px]">
+        <div className="px-3 py-2 border-b border-hairline space-y-1.5 font-mono text-[12px]">
           <div className="flex items-center gap-2">
             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${liveDotCls}`}></span>
-            <span className="text-slate-500 font-sans text-[11px] w-12 shrink-0">phase</span>
-            <span className="text-slate-100 truncate">{live.currentPhase || '—'}</span>
-            <span className="ml-auto text-slate-400">{formatElapsed(phaseElapsedMs)}</span>
+            <span className="text-ash font-sans text-xs w-12 shrink-0">{t('projectsUi.diagnosticDrawer.phase')}</span>
+            <span className="text-ink truncate">{maskBrand(live.currentPhase) || '—'}</span>
+            <span className="ml-auto text-ash">{formatElapsed(phaseElapsedMs, t)}</span>
           </div>
           <div className="flex items-center gap-2">
             <span className="w-1.5 h-1.5 shrink-0"></span>
-            <span className="text-slate-500 font-sans text-[11px] w-12 shrink-0">agent</span>
-            <span className="text-slate-200 truncate" title={live.activeAgent || ''}>{formatAgentName(live.activeAgent)}</span>
+            <span className="text-ash font-sans text-xs w-12 shrink-0">{t('projectsUi.diagnosticDrawer.agent')}</span>
+            <span className="text-ink truncate" title={maskBrand(live.activeAgent || '')}>{formatAgentName(live.activeAgent)}</span>
             {agentContextUrl && (
               <a
                 href={agentContextUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="ml-auto text-slate-500 hover:text-slate-200 shrink-0"
-                title="Open agent context JSON in a new tab"
+                className="ml-auto text-ash hover:text-ink shrink-0"
+                title={t('projectsUi.diagnosticDrawer.openAgentContextJsonInANewTab')}
               >
                 <ExternalLink className="w-3 h-3" />
               </a>
@@ -708,8 +717,8 @@ export default function DiagnosticDrawer({ open, setOpen, project, recentEvents,
               <button
                 type="button"
                 onClick={() => setAgentRefreshTick(t => t + 1)}
-                className="text-slate-500 hover:text-slate-200 shrink-0"
-                title="Refresh agent context"
+                className="text-ash hover:text-ink shrink-0"
+                title={t('projectsUi.diagnosticDrawer.refreshAgentContext')}
                 disabled={agentContextLoading}
               >
                 <RefreshCw className={`w-3 h-3 ${agentContextLoading ? 'animate-spin' : ''}`} />
@@ -718,21 +727,21 @@ export default function DiagnosticDrawer({ open, setOpen, project, recentEvents,
           </div>
           <div className="flex items-center gap-2">
             <span className="w-1.5 h-1.5 shrink-0"></span>
-            <span className="text-slate-500 font-sans text-[11px] w-12 shrink-0">model</span>
-            <span className="text-slate-200 truncate" title={live.model || ''}>{live.model || '—'}</span>
+            <span className="text-ash font-sans text-xs w-12 shrink-0">{t('projectsUi.eventModelCog.model')}</span>
+            <span className="text-ink truncate" title={maskBrand(live.model || '')}>{maskBrand(live.model) || '—'}</span>
             {live.model && (
               <span
-                className="text-[10px] px-1 py-0.5 rounded border text-slate-400 border-slate-700"
-                title="Real model after fallback resolution will land in piece 3 of the brief. For now this is the configured value from project state."
+                className="text-xs px-1 py-0.5 rounded border text-ash border-hairline"
+                title={t('projectsUi.diagnosticDrawer.realModelAfterFallbackResolutionWillLandInPiece3')}
               >
-                configured
+                {t('projectsUi.diagnosticDrawer.configured')}
               </span>
             )}
           </div>
         </div>
 
         {/* Timeline */}
-        <div className="px-3 py-2 border-b border-slate-800">
+        <div className="px-3 py-2 border-b border-hairline">
           <PhaseTimeline
             phases={live.phases}
             currentPhase={live.currentPhase}
@@ -745,16 +754,16 @@ export default function DiagnosticDrawer({ open, setOpen, project, recentEvents,
         <div className="flex-1 overflow-y-auto">
           <Section
             icon={FileText}
-            title="System prompt"
+            title={t('projectsUi.agentInvocationInspector.systemPrompt')}
             accent={agentContextLoading ? 'loading' : (agentContextError ? 'error' : null)}
-            accentClass={agentContextError ? 'text-red-400 border-red-700' : null}
+            accentClass={agentContextError ? 'text-danger border-danger-line' : null}
           >
             <SystemPromptBody ctx={agentContext} error={agentContextError} loading={agentContextLoading} hasAgent={!!activeAgent} />
           </Section>
 
           <Section
             icon={MessageSquare}
-            title="Conversation"
+            title={t('projects.tabs.conversation')}
             count={agentContext?.conversation_preview?.length || null}
           >
             <ConversationBody ctx={agentContext} error={agentContextError} loading={agentContextLoading} hasAgent={!!activeAgent} />
@@ -762,7 +771,7 @@ export default function DiagnosticDrawer({ open, setOpen, project, recentEvents,
 
           <Section
             icon={Wrench}
-            title="Tools"
+            title={t('shell.tools')}
             count={agentContext?.tools?.length || null}
           >
             <ToolsBody ctx={agentContext} error={agentContextError} loading={agentContextLoading} hasAgent={!!activeAgent} />
@@ -770,32 +779,32 @@ export default function DiagnosticDrawer({ open, setOpen, project, recentEvents,
 
           <Section
             icon={Zap}
-            title="Streams"
+            title={t('projectsUi.diagnosticDrawer.streams')}
             count={streamState.streams.length}
             accent={streamState.bufferedCount > 0 ? `${streamState.bufferedCount} buffered` : (streamState.activeCount > 0 ? `${streamState.activeCount} active` : null)}
-            accentClass={streamState.bufferedCount > 0 ? 'text-amber-300/80 border-amber-500/30' : 'text-blue-300/80 border-blue-500/30'}
+            accentClass={streamState.bufferedCount > 0 ? 'text-warning border-warning-line' : 'text-info border-info-line'}
             defaultOpen={streamState.bufferedCount > 0 || streamState.activeCount > 0}
           >
             {streamState.streams.length === 0 ? (
-              <div className="text-[11px] text-slate-500 italic font-sans">No streams recorded yet</div>
+              <div className="text-xs text-ash italic font-sans">{t('projectsUi.diagnosticDrawer.noStreamsRecordedYet')}</div>
             ) : (
               <div className="space-y-1.5">
                 {streamState.streams.slice(0, 30).map(s => (
-                  <div key={s.key} className="flex items-center gap-2 text-[11px] font-mono">
-                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${s.active ? 'bg-blue-400 animate-pulse' : (s.closureReason === 'closed' ? 'bg-slate-600' : (s.closureReason ? 'bg-red-400' : 'bg-slate-500'))}`}></span>
-                    <span className="text-slate-200 truncate min-w-0 max-w-[120px]" title={s.agent_id}>{formatAgentName(s.agent_id)}</span>
+                  <div key={s.key} className="flex items-center gap-2 text-xs font-mono">
+                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${s.active ? 'bg-info animate-pulse' : (s.closureReason === 'closed' ? 'bg-mist' : (s.closureReason ? 'bg-danger' : 'bg-ash'))}`}></span>
+                    <span className="text-ink truncate min-w-0 max-w-[120px]" title={maskBrand(s.agent_id)}>{formatAgentName(s.agent_id)}</span>
                     {s.kind && (
-                      <span className="text-slate-500 shrink-0" title={s.kind}>{s.kind === 'thinking' ? 'thnk' : (s.kind === 'text' ? 'text' : '…')}</span>
+                      <span className="text-ash shrink-0" title={s.kind}>{s.kind === 'thinking' ? t('projectsUi.diagnosticDrawer.thnk') : (s.kind === 'text' ? t('projectsUi.diagnosticDrawer.text') : '…')}</span>
                     )}
-                    <span className="text-slate-500 truncate">{s.phase || '—'}</span>
-                    <span className="ml-auto text-slate-400 shrink-0">{formatElapsed(s.wireElapsedMs)}</span>
+                    <span className="text-ash truncate">{maskBrand(s.phase) || '—'}</span>
+                    <span className="ml-auto text-ash shrink-0">{formatElapsed(s.wireElapsedMs, t)}</span>
                     {s.buffered && (
-                      <span className="text-[10px] px-1 rounded border text-amber-300/80 border-amber-500/30 shrink-0" title={`${s.deltaCount} delta · ${s.thinkingChars + s.textChars} chars in one chunk`}>buf</span>
+                      <span className="text-xs px-1 rounded border text-warning border-warning-line shrink-0" title={`${s.deltaCount} delta · ${s.thinkingChars + s.textChars} chars in one chunk`}>{t('projectsUi.diagnosticDrawer.buf')}</span>
                     )}
                     {s.closureReason && s.closureReason !== 'closed' && (
-                      <span className="text-[10px] px-1 rounded border text-red-300/80 border-red-500/40 shrink-0">{s.closureReason}</span>
+                      <span className="text-xs px-1 rounded border text-danger border-danger-line shrink-0">{s.closureReason}</span>
                     )}
-                    <span className="text-slate-600 shrink-0" title={`${s.deltaCount} deltas · ${s.thinkingChars + s.textChars} chars`}>×{s.deltaCount}</span>
+                    <span className="text-ash shrink-0" title={`${s.deltaCount} deltas · ${s.thinkingChars + s.textChars} chars`}>×{s.deltaCount}</span>
                   </div>
                 ))}
               </div>
@@ -804,29 +813,29 @@ export default function DiagnosticDrawer({ open, setOpen, project, recentEvents,
 
           <Section
             icon={AlertTriangle}
-            title="Concurrency"
+            title={t('projectsUi.diagnosticDrawer.concurrency')}
             accent={concurrencyAlert ? `${streamState.concurrencyIncidents.length} incident${streamState.concurrencyIncidents.length === 1 ? '' : 's'}` : 'no warnings'}
-            accentClass={concurrencyAlert ? 'text-red-300/80 border-red-500/40' : 'text-slate-500 border-slate-700'}
+            accentClass={concurrencyAlert ? 'text-danger border-danger-line' : 'text-ash border-hairline'}
             defaultOpen={concurrencyAlert}
           >
             {!concurrencyAlert ? (
-              <div className="text-[11px] text-slate-500 italic font-sans">No overlap detected</div>
+              <div className="text-xs text-ash italic font-sans">{t('projectsUi.diagnosticDrawer.noOverlapDetected')}</div>
             ) : (
               <div className="space-y-1.5">
                 {streamState.concurrencyIncidents.slice(-10).reverse().map((inc, i) => (
-                  <div key={i} className="text-[11px] font-mono text-slate-300">
-                    <span className="text-red-400">⚠</span>{' '}
-                    <span className="text-slate-200">{formatAgentName(inc.newAgent)}</span>
-                    <span className="text-slate-500"> opened while {inc.existingCount} other(s) active</span>
+                  <div key={i} className="text-xs font-mono text-graphite">
+                    <span className="text-danger">⚠</span>{' '}
+                    <span className="text-ink">{formatAgentName(inc.newAgent)}</span>
+                    <span className="text-ash"> {t('projectsUi.diagnosticDrawer.overlap', { count: inc.existingCount })}</span>
                   </div>
                 ))}
                 <button
                   onClick={() => {
-                    try { navigator.clipboard.writeText(JSON.stringify(streamState.concurrencyIncidents, null, 2)) } catch {}
+                    try { navigator.clipboard.writeText(maskBrandJson(streamState.concurrencyIncidents)) } catch {}
                   }}
-                  className="mt-1 inline-flex items-center gap-1 text-[10px] px-2 py-1 rounded border border-slate-700 text-slate-400 hover:text-slate-200 hover:border-slate-500 font-sans"
+                  className="mt-1 inline-flex items-center gap-1 text-xs px-2 py-1 rounded border border-hairline text-ash hover:text-ink hover:border-ink/20 font-sans"
                 >
-                  <Copy className="w-3 h-3" /> Copy as JSON
+                  <Copy className="w-3 h-3" />{' '}{t('projectsUi.diagnosticDrawer.copyAsJson')}
                 </button>
               </div>
             )}
@@ -834,23 +843,23 @@ export default function DiagnosticDrawer({ open, setOpen, project, recentEvents,
 
           <Section
             icon={Clock}
-            title="Events"
+            title={t('projects.tabs.events')}
             count={recent30.length}
             defaultOpen={false}
           >
             {recent30.length === 0 ? (
-              <div className="text-[11px] text-slate-500 italic font-sans">No events</div>
+              <div className="text-xs text-ash italic font-sans">{t('projectsUi.diagnosticDrawer.noEvents')}</div>
             ) : (
-              <div className="space-y-0.5 text-[11px] font-mono max-h-[280px] overflow-y-auto">
+              <div className="space-y-0.5 text-xs font-mono max-h-[280px] overflow-y-auto">
                 {recent30.map((e, i) => {
                   const ms = eventEpochMs(e)
-                  const time = ms ? new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—'
+                  const time = ms ? formatDate(ms, { timeStyle: 'medium' }) : '—'
                   return (
                     <div key={i} className="flex gap-2 leading-tight">
-                      <span className="text-slate-600 shrink-0">{time}</span>
-                      <span className="text-slate-300 truncate" title={e?.type}>{e?.type || '—'}</span>
+                      <span className="text-ash shrink-0">{time}</span>
+                      <span className="text-graphite truncate" title={e?.type}>{e?.type || '—'}</span>
                       {e?.data?.agent_id && (
-                        <span className="text-slate-500 truncate ml-auto max-w-[140px]" title={e.data.agent_id}>{formatAgentName(e.data.agent_id)}</span>
+                        <span className="text-ash truncate ml-auto max-w-[140px]" title={maskBrand(e.data.agent_id)}>{formatAgentName(e.data.agent_id)}</span>
                       )}
                     </div>
                   )
@@ -861,22 +870,22 @@ export default function DiagnosticDrawer({ open, setOpen, project, recentEvents,
 
           <Section
             icon={ShieldCheck}
-            title="Approvals"
+            title={t('projectsUi.diagnosticDrawer.approvals')}
             count={pendingApproval ? 1 : 0}
             accent={pendingApproval ? 'pending' : null}
-            accentClass={pendingApproval ? 'text-amber-300/80 border-amber-500/30' : 'text-slate-500 border-slate-700'}
+            accentClass={pendingApproval ? 'text-warning border-warning-line' : 'text-ash border-hairline'}
             defaultOpen={!!pendingApproval}
           >
             {!pendingApproval ? (
-              <div className="text-[11px] text-slate-500 italic font-sans">No pending approval</div>
+              <div className="text-xs text-ash italic font-sans">{t('projectsUi.diagnosticDrawer.noPendingApproval')}</div>
             ) : (
-              <div className="text-[11px] font-mono">
-                <div className="text-slate-300">
-                  <span className="text-amber-300">⏸</span>{' '}
-                  <span className="text-slate-200">{pendingApproval?.data?.gate_type || pendingApproval?.data?.type || 'approval'}</span>
+              <div className="text-xs font-mono">
+                <div className="text-graphite">
+                  <span className="text-warning">⏸</span>{' '}
+                  <span className="text-ink">{maskBrand(pendingApproval?.data?.gate_type || pendingApproval?.data?.type) || t('projectsUi.diagnosticDrawer.approval')}</span>
                 </div>
                 {pendingApproval?.data?.approval_id && (
-                  <div className="text-slate-500 mt-0.5 truncate">id {pendingApproval.data.approval_id}</div>
+                  <div className="text-ash mt-0.5 truncate">id {pendingApproval.data.approval_id}</div>
                 )}
               </div>
             )}
@@ -884,8 +893,8 @@ export default function DiagnosticDrawer({ open, setOpen, project, recentEvents,
         </div>
 
         {/* Footer */}
-        <div className="px-3 py-1.5 border-t border-slate-800 text-[10px] text-slate-500 font-sans">
-          <span className="text-slate-400">Ctrl+I</span> toggle · <span className="text-slate-400">esc</span> close
+        <div className="px-3 py-1.5 border-t border-hairline text-xs text-ash font-sans">
+          {t('projectsUi.diagnosticDrawer.keyboardHelp')}
         </div>
       </div>
     </>

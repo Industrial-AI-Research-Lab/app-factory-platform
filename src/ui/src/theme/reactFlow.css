@@ -1,0 +1,81 @@
+@import '@xyflow/react/dist/style.css';
+
+.react-flow {
+  --xy-edge-stroke: rgb(var(--color-ash));
+  --xy-edge-stroke-selected: rgb(var(--color-ink));
+  --xy-connectionline-stroke: rgb(var(--color-ash));
+  --xy-attribution-background-color: rgb(var(--color-paper));
+  --xy-minimap-background-color: rgb(var(--color-paper));
+  --xy-minimap-mask-background-color: rgb(var(--color-mist) / 0.65);
+  --xy-minimap-mask-stroke-color: rgb(var(--color-control-line));
+  --xy-minimap-node-background-color: rgb(var(--color-ash));
+  --xy-background-color: rgb(var(--color-canvas));
+  --xy-background-pattern-color: rgb(var(--color-hairline));
+  --xy-node-color: rgb(var(--color-ink));
+  --xy-node-background-color: rgb(var(--color-paper));
+  --xy-node-group-background-color: rgb(var(--color-mist-soft));
+  --xy-node-border: 1px solid rgb(var(--color-control-line));
+  --xy-node-border-radius: 8px;
+  --xy-node-boxshadow-hover: 0 0 0 1px rgb(var(--color-control-line));
+  --xy-node-boxshadow-selected: 0 0 0 2px rgb(var(--color-ink));
+  --xy-handle-background-color: rgb(var(--color-ash));
+  --xy-handle-border-color: rgb(var(--color-paper));
+  --xy-selection-background-color: rgb(var(--color-selection) / 0.18);
+  --xy-selection-border: 1px dashed rgb(var(--color-focus));
+  --xy-controls-button-background-color: rgb(var(--color-paper));
+  --xy-controls-button-background-color-hover: rgb(var(--color-mist-soft));
+  --xy-controls-button-color: rgb(var(--color-graphite));
+  --xy-controls-button-color-hover: rgb(var(--color-ink));
+  --xy-controls-button-border-color: rgb(var(--color-control-line));
+  --xy-controls-box-shadow: 0 2px 8px rgb(var(--color-shadow) / 0.12);
+  --xy-edge-label-background-color: rgb(var(--color-paper));
+  --xy-edge-label-color: rgb(var(--color-ink));
+  --xy-resize-background-color: rgb(var(--color-info));
+}
+
+.react-flow__controls,
+.react-flow__minimap {
+  border: 1px solid rgb(var(--color-control-line));
+  border-radius: 4px;
+}
+
+.react-flow__controls-button {
+  width: 32px;
+  height: 32px;
+}
+
+.react-flow__controls-button:focus-visible {
+  position: relative;
+  outline: 2px solid rgb(var(--color-focus));
+  outline-offset: -3px;
+}
+
+.react-flow__node.selectable:focus-visible {
+  outline: 2px solid rgb(var(--color-focus));
+  outline-offset: 3px;
+}
+
+.react-flow__edge.selectable:focus-visible .react-flow__edge-path {
+  stroke-width: 3px;
+  filter: drop-shadow(0 0 1px rgb(var(--color-focus)));
+}
+
+.react-flow__edge.updating .react-flow__edge-path {
+  stroke: rgb(var(--color-ash));
+}
+
+.react-flow__attribution,
+.react-flow__edge-text {
+  font-size: 12px;
+}
+
+.react-flow__attribution a {
+  color: rgb(var(--color-ash));
+}
+
+@media (max-width: 639px) {
+  .react-flow__minimap svg {
+    width: 84px;
+    height: 63px;
+  }
+}

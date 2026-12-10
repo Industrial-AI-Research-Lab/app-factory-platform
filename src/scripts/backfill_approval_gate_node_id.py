@@ -16,7 +16,7 @@ Approvals minted by the post-PR `request_approval` carry
 workflow_engine.py:544 and :653). Pre-PR approvals were written with
 subtype-only data and would all become un-rehydratable on first PR-version
 backend startup. This backfill maps `subtype → gate_node_id` per the default
-workflow definition (config/workflows.json) and sets the field on every
+workflow definition (`default_build`) and sets the field on every
 legacy PENDING row so the rehydration path works.
 
 Idempotent: skips docs that already have a non-empty `data.gate_node_id`.
@@ -42,7 +42,7 @@ from pymongo.errors import OperationFailure, ServerSelectionTimeoutError
 
 
 # Maps the legacy `subtype` field on approval message rows to the matching
-# `node["id"]` in the default build workflow (config/workflows.json). Adding a
+# `node["id"]` in the default build workflow (`default_build`). Adding a
 # new workflow with a different gate naming scheme means adding rows here AND
 # re-running the backfill against legacy data minted before that workflow's
 # rollout. Workflows that don't share these exact subtype strings need their

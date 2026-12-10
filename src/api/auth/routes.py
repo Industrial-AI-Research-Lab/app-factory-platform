@@ -33,10 +33,14 @@ from api.auth.utils import (
     create_access_token,
     create_refresh_token,
     decode_token,
+    token_user_id,
 )
 from api.auth.middleware import require_auth, require_role, _role_level
+from api.auth.preferences import patch_preferences, preferences_write_enabled, read_preferences
 from api.auth.tenant_context import TenantContext, get_tenant_context
 from schemas.auth_schemas import (
+    AccountPreferences,
+    AccountPreferencesPatch,
     ForgotPasswordRequest,
     LoginRequest,
     TokenResponse,
@@ -75,12 +79,16 @@ async def login(body: LoginRequest):
     if not user.get("enabled", True):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account disabled")
 
-    # Update last_login
-    user["last_login"] = datetime.now(timezone.utc).isoformat()
-    await storage.save_user(user)
+    user = await storage.update_user_fields(
+        user["_id"],
+        {"last_login": datetime.now(timezone.utc).isoformat()},
+        match={"password_hash": user["password_hash"], "enabled": user.get("enabled", {"$exists": False})},
+    )
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
-    access = create_access_token(str(user["_id"]), user.get("tenant_id", ""), user["role"])
-    refresh = create_refresh_token(str(user["_id"]))
+    access = create_access_token(user["_id"], user.get("tenant_id", ""), user["role"])
+    refresh = create_refresh_token(user["_id"])
 
     logger.info("User %s logged in (role=%s, tenant=%s)", user["email"], user["role"], user.get("tenant_id"))
     return TokenResponse(access_token=access, refresh_token=refresh)
@@ -98,17 +106,17 @@ async def refresh_token(body: RefreshRequest):
     except _jwt.InvalidTokenError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
 
-    if payload.get("type") != "refresh":
+    user_id = token_user_id(payload, "refresh")
+    if user_id is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not a refresh token")
 
-    user_id = payload.get("sub")
     storage = deps.get_storage()
-    user = await storage.get_user_by_id(user_id)
+    user = await storage.get_user_by_native_id(user_id)
 
     if not user or not user.get("enabled", True):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or disabled")
 
-    user_id = str(user["_id"])
+    user_id = user["_id"]
     access = create_access_token(user_id, user.get("tenant_id", ""), user["role"])
     refresh = create_refresh_token(user_id)
     return TokenResponse(access_token=access, refresh_token=refresh)
@@ -127,7 +135,22 @@ async def get_me(user: dict = Depends(require_auth)):
         name=user["name"],
         role=user["role"],
         tenant_id=user.get("tenant_id"),
+        preferences=read_preferences(user),
+        preferences_write_enabled=preferences_write_enabled(),
+        preferences_warm_theme_supported=True,
     )
+
+
+@router.patch("/me/preferences", response_model=AccountPreferences)
+async def update_me_preferences(
+    body: AccountPreferencesPatch,
+    supports_warm_theme: bool = False,
+    user: dict = Depends(require_auth),
+):
+    preferences = await patch_preferences(user, body)
+    if preferences.theme == "warm" and not supports_warm_theme and body.theme != "warm":
+        return preferences.model_copy(update={"theme": "system"})
+    return preferences
 
 # ---------------------------------------------------------------------------
 # User management (tenant_admin+ only)
@@ -239,6 +262,10 @@ async def update_user(user_id: str, body: UserUpdate, user: dict = Depends(requi
     if user["role"] != "root" and target.get("tenant_id") != user.get("tenant_id"):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
+    # Otherwise a tenant admin could disable or demote a root user who shares their tenant
+    if _role_level(target.get("role")) > _role_level(user["role"]):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot change a user with a higher role than your own")
+
     # Prevent escalation
     if body.role and _role_level(body.role) > _role_level(user["role"]):
         raise HTTPException(
@@ -261,8 +288,14 @@ async def update_user(user_id: str, body: UserUpdate, user: dict = Depends(requi
     if not updates:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No fields to update")
 
-    target.update(updates)
-    await storage.save_user(target, actor_id=ctx.user_id)
+    target = await storage.update_user_fields(
+        target["_id"],
+        updates,
+        match={"role": target.get("role"), "tenant_id": target.get("tenant_id")},
+        actor_id=ctx.user_id,
+    )
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     logger.info("User updated: %s by %s", target["email"], user["email"])
     return UserResponse.model_validate(target)
 
@@ -287,7 +320,10 @@ async def delete_user(user_id: str, user: dict = Depends(require_role("tenant_ad
     if target["role"] == "root" and user["role"] != "root":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot delete root user")
 
-    deleted = await storage.delete_user(user_id)
+    deleted = await storage.delete_user(
+        target["_id"],
+        match={"role": target.get("role"), "tenant_id": target.get("tenant_id")},
+    )
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     logger.info("User deleted: %s by %s", target["email"], user["email"])
@@ -310,8 +346,18 @@ async def reset_password(
     if user["role"] != "root" and target.get("tenant_id") != user.get("tenant_id"):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
-    target["password_hash"] = hash_password(body.new_password)
-    await storage.save_user(target,  actor_id=ctx.user_id)
+    # Otherwise a tenant admin could sign in as a root user who shares their tenant
+    if _role_level(target.get("role")) > _role_level(user["role"]):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot reset the password of a user with a higher role than your own")
+
+    target = await storage.update_user_fields(
+        target["_id"],
+        {"password_hash": hash_password(body.new_password)},
+        match={"role": target.get("role"), "tenant_id": target.get("tenant_id")},
+        actor_id=ctx.user_id,
+    )
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     logger.info("Password reset for %s by %s", target["email"], user["email"])
     return {"detail": "Password reset successfully"}
 
@@ -370,7 +416,7 @@ async def reset_password_with_token(body: ResetPasswordRequest):
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Reset token has expired"
         )
-    user = await storage.get_user_by_id(token_data["user_id"])
+    user = await storage.get_user_by_native_id(token_data["user_id"])
     if not user:
         logger.error(f"User not found for valid token: {token_data['user_id']}")
         raise HTTPException(
@@ -384,13 +430,15 @@ async def reset_password_with_token(body: ResetPasswordRequest):
             detail="Account is disabled. Contact administrator."
         )
     hashed_password = hash_password(body.new_password)
-    await storage.db.users.update_one(
-        {"_id": token_data["user_id"]},
+    result = await storage.db.users.update_one(
+        {"_id": user["_id"], "enabled": user.get("enabled", {"$exists": False})},
         {"$set": {
             "password_hash": hashed_password,
             "updated_at": datetime.utcnow().isoformat()
         }}
     )
+    if not result.matched_count:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid reset token")
     await storage.delete_reset_token(body.token)
     logger.info(f"Password reset successful for user: {user['email']}")
     return {"message": "Password reset successful. You can now login with your new password."}

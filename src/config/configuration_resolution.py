@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Awaitable, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -77,8 +78,15 @@ def _configuration_identity_matches(
     wire_name: str,
 ) -> bool:
     owner = str(doc.get("tenant_id") or "").strip()
-    wire = _configuration_wire_from_doc(doc, runtime_tenant_id=owner)
-    return owner == str(tenant_id or "").strip() and wire == str(wire_name or "").strip()
+    wire = str(wire_name or "").strip()
+    if owner != str(tenant_id or "").strip() or not wire:
+        return False
+    agent_wire = _configuration_wire_from_doc(doc, runtime_tenant_id=owner)
+    if agent_wire == wire:
+        return True
+    # Run-config names may fall outside the agent wire-name pattern.
+    human = configuration_identity_name(doc)
+    return bool(human) and human == wire
 
 
 def _mcp_tool_row_matches_incoming(
@@ -380,6 +388,57 @@ def render_openai_tool(
     )
 
 
+async def find_newest_by_tenant_and_identity_name(
+    collection: Any,
+    tenant_id: str,
+    name: str,
+    *,
+    scan_limit: int = 100_000,
+) -> Optional[dict[str, Any]]:
+    """Newest doc for ``(tenant_id, stripped name)``, including legacy padded Names."""
+    tid = str(tenant_id or "").strip()
+    wire = str(name or "").strip()
+    if not tid or not wire:
+        return None
+
+    # Exact Name first (common path). Then strip-equal scan so padded legacy
+    # rows match the same identity DELETE/list already use.
+    exact = await collection.find_one(
+        {"tenant_id": tid, "name": wire},
+        sort=[("updated_at", -1), ("created_at", -1)],
+    )
+    cursor = collection.find({"tenant_id": tid})
+    if hasattr(cursor, "__aiter__"):
+        docs = [doc async for doc in cursor]
+    else:
+        docs = await cursor.to_list(length=scan_limit)
+    matches = [
+        doc
+        for doc in docs
+        if isinstance(doc, dict) and str(doc.get("name") or "").strip() == wire
+    ]
+    if not matches:
+        return exact if isinstance(exact, dict) else None
+    if len(matches) == 1:
+        return matches[0]
+
+    matches.sort(key=configuration_recency_key, reverse=True)
+    return matches[0]
+
+
+def configuration_recency_key(doc: dict[str, Any]) -> tuple[str, str]:
+    """Comparable newest-wins key when twins mix datetime and missing timestamps."""
+
+    def _one(value: Any) -> str:
+        if value is None or value == "":
+            return ""
+        if isinstance(value, datetime):
+            return value.isoformat()
+        return str(value)
+
+    return (_one(doc.get("updated_at")), _one(doc.get("created_at")))
+
+
 async def resolve_by_tenant_and_name(
     collection: Any,
     tenant_id: str,
@@ -398,8 +457,10 @@ async def resolve_by_tenant_and_name(
         )
         return None
 
-    tenant_doc = await collection.find_one(
-        {"tenant_id": normalized_tenant, "name": normalized_name},
+    tenant_doc = await find_newest_by_tenant_and_identity_name(
+        collection,
+        normalized_tenant,
+        normalized_name,
     )
     if isinstance(tenant_doc, dict) and tenant_doc.get("enabled") is not False:
         wire = agent_wire_name_from_doc(
@@ -416,8 +477,10 @@ async def resolve_by_tenant_and_name(
     if normalized_tenant == system_tenant_id:
         return None
 
-    system_doc = await collection.find_one(
-        {"tenant_id": system_tenant_id, "name": normalized_name},
+    system_doc = await find_newest_by_tenant_and_identity_name(
+        collection,
+        system_tenant_id,
+        normalized_name,
     )
     if not isinstance(system_doc, dict):
         return None
@@ -435,12 +498,19 @@ async def resolve_tenant_config_for_read(
     *,
     tenant_id: str,
     resolve_configuration: ResolveConfigurationFn,
+    identity_from_doc: Callable[[dict[str, Any]], str | None] | None = None,
 ) -> dict[str, Any]:
-    """When a tenant reads a ``__system__`` doc by storage id, return tenant override if any."""
+    """Rematch system or owned twin ids to the live override (newest-wins)."""
     tenant = str(tenant_id or "").strip()
-    if not tenant or str(doc.get("tenant_id") or "").strip() != SYSTEM_TENANT_ID:
+    if not tenant:
         return doc
-    wire = agent_wire_name_from_doc(doc, runtime_tenant_id=tenant)
+    owner = str(doc.get("tenant_id") or "").strip()
+    if owner not in (SYSTEM_TENANT_ID, tenant):
+        return doc
+    if identity_from_doc is not None:
+        wire = identity_from_doc(doc)
+    else:
+        wire = agent_wire_name_from_doc(doc, runtime_tenant_id=tenant)
     if not wire:
         return doc
     resolved = await resolve_configuration(tenant, wire)

@@ -15,6 +15,8 @@ import ThoughtMessage from './ThoughtMessage'
 import ToolCallMessage from './ToolCallMessage'
 import AskHumanCard from './AskHumanCard'
 import A2AInputRequiredCard from './A2AInputRequiredCard'
+import GeneratedFilesCard from './GeneratedFilesCard'
+import { useTranslation } from '../../localization/useTranslation'
 
 /**
  * Renders a message based on its type.
@@ -42,6 +44,7 @@ export default function MessageRenderer({
   refetchMessages,
   toolJournal
 }) {
+  const t = useTranslation()
   if (!message) return null
 
   switch (message.type) {
@@ -58,15 +61,17 @@ export default function MessageRenderer({
     
     case 'approval':
       return (
-        <ApprovalCardV2
-          message={message}
-          onApprove={onApprove}
-          onReject={onReject}
-          projectId={projectId}
-          reqAnswers={reqAnswers}
-          setReqAnswers={setReqAnswers}
-          refetchMessages={refetchMessages}
-        />
+        <div data-message-id={message.id} tabIndex={-1} className="rounded-xl">
+          <ApprovalCardV2
+            message={message}
+            onApprove={onApprove}
+            onReject={onReject}
+            projectId={projectId}
+            reqAnswers={reqAnswers}
+            setReqAnswers={setReqAnswers}
+            refetchMessages={refetchMessages}
+          />
+        </div>
       )
     
     case 'system':
@@ -77,6 +82,9 @@ export default function MessageRenderer({
     
     case 'thought':
       return <ThoughtMessage message={message} />
+
+    case 'generated_files':
+      return <GeneratedFilesCard message={message} projectId={projectId} />
 
     case 'tool_call':
       // An ask_human call is a question to the user, not a tool line: while
@@ -106,6 +114,7 @@ export default function MessageRenderer({
         <ToolCallMessage
           call={message}
           result={toolJournal?.resultByCallMsgId?.get(message.id)}
+          projectId={projectId}
         />
       )
 
@@ -114,13 +123,13 @@ export default function MessageRenderer({
       // duplicate of an in-window closed call is suppressed; only a result
       // whose call fell outside the fetched window stands alone.
       if (toolJournal?.pairedResultIds?.has(message.id)) return null
-      return <ToolCallMessage result={message} />
+      return <ToolCallMessage result={message} projectId={projectId} />
 
     default:
       console.warn('Unknown message type:', message.type)
       return (
-        <div className="text-xs text-slate-500 p-2">
-          Unknown message type: {message.type}
+        <div className="text-xs text-ash p-2">
+          {t('projectsUi.messageRenderer.unknownType', { type: message.type })}
         </div>
       )
   }

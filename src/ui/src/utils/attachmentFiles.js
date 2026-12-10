@@ -1,29 +1,11 @@
-/** Client-side attachment pick limits (mirror backend defaults). */
+import { maskBrand } from './brand.js'
+
+/** Used until GET /settings/upload-limits answers, and if it fails. */
 export const DEFAULT_MAX_ATTACHMENT_FILES = 10
 export const DEFAULT_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
-/** Keep in sync with FileAttachmentStore.list_user_attachments max page size. */
-export const USER_ATTACHMENT_LIST_PAGE_SIZE = 500
 
-/** Keep in sync with src/storage/file_upload_validation.py ALLOWED_UPLOAD_KINDS. */
-export const ALLOWED_ATTACHMENT_EXTENSIONS = [
-  '.csv',
-  '.docx',
-  '.html',
-  '.jpeg',
-  '.jpg',
-  '.json',
-  '.jsonl',
-  '.md',
-  '.pdf',
-  '.png',
-  '.py',
-  '.sqlite3',
-  '.txt',
-  '.xlsx',
-]
-export const ATTACHMENT_FILE_ACCEPT = ALLOWED_ATTACHMENT_EXTENSIONS.join(',')
-
-const ALLOWED_EXT = new Set(ALLOWED_ATTACHMENT_EXTENSIONS)
+/** The formats the backend shows a model as images (attachment_tools._VISION_IMAGE_TYPES). */
+const IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp'])
 
 export function fileExtension(name) {
   const raw = String(name || '')
@@ -32,14 +14,21 @@ export function fileExtension(name) {
   return raw.slice(dot).toLowerCase()
 }
 
-export function isAllowedAttachmentName(name) {
-  return ALLOWED_EXT.has(fileExtension(name))
+function positiveInteger(value) {
+  return Number.isInteger(value) && value > 0 ? value : null
 }
 
-export function formatAttachmentBytes(bytes) {
+export function uploadLimitsFromApi(payload) {
+  return {
+    maxFiles: positiveInteger(payload?.max_files) ?? DEFAULT_MAX_ATTACHMENT_FILES,
+    maxBytes: positiveInteger(payload?.max_bytes) ?? DEFAULT_MAX_ATTACHMENT_BYTES,
+  }
+}
+
+export function formatAttachmentBytes(bytes, locale) {
   const n = Number(bytes)
   if (!Number.isFinite(n) || n < 0) return ''
-  if (n < 1024) return `${n} B`
+  if (n < 1024) return `${locale ? n.toLocaleString(locale) : n} B`
   const units = ['KB', 'MB', 'GB']
   let idx = -1
   let v = n
@@ -47,7 +36,11 @@ export function formatAttachmentBytes(bytes) {
     v /= 1024
     idx += 1
   }
-  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[idx]}`
+  const digits = v < 10 ? 1 : 0
+  const amount = locale
+    ? v.toLocaleString(locale, { minimumFractionDigits: digits, maximumFractionDigits: digits })
+    : digits ? v.toFixed(1) : Math.round(v)
+  return `${amount} ${units[idx]}`
 }
 
 export function attachmentFileKey(file) {
@@ -70,10 +63,6 @@ export function mergeAttachmentFiles(existing, incoming, limits = {}) {
       rejected.push({ file, reason: 'max_files' })
       continue
     }
-    if (!isAllowedAttachmentName(file.name)) {
-      rejected.push({ file, reason: 'file_type' })
-      continue
-    }
     if (file.size > maxBytes) {
       rejected.push({ file, reason: 'max_size' })
       continue
@@ -85,11 +74,11 @@ export function mergeAttachmentFiles(existing, incoming, limits = {}) {
 }
 
 export function isImageAttachment(file) {
-  return Boolean(file?.type && String(file.type).startsWith('image/'))
+  return isImageMime(file?.type)
 }
 
 export function isImageMime(mime) {
-  return Boolean(mime && String(mime).startsWith('image/'))
+  return IMAGE_MIME_TYPES.has(String(mime || '').toLowerCase())
 }
 
 /** True when chat send is allowed: non-empty text and/or at least one file. */
@@ -134,6 +123,14 @@ export function buildMessageSendFormData(content, files) {
   return formData
 }
 
+export function chatMessageRequest(projectId, runId, content, files) {
+  const query = runId ? `?${new URLSearchParams({ run_id: runId })}` : ''
+  const init = files?.length
+    ? { method: 'POST', body: buildMessageSendFormData(content, files) }
+    : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content }) }
+  return { path: `/projects/${projectId}/messages${query}`, init }
+}
+
 /**
  * Map message.attachments[] to chip props for UserMessage (and similar).
  * @returns {{ key: string, label: string, sizeBytes: *, mime: string, downloadUrl: string }[]}
@@ -152,27 +149,34 @@ export function userMessageAttachmentEntries(attachments) {
   })
 }
 
-/**
- * Paginate GET /projects/{id}/attachments until every user upload is listed.
- * @param {string} projectId
- * @param {(url: string) => Promise<Response>} fetchFn — typically apiFetch
- */
-export async function fetchAllProjectUserAttachments(projectId, fetchFn) {
-  if (!projectId || !fetchFn) return []
-  const all = []
-  let skip = 0
-  while (true) {
-    const res = await fetchFn(
-      `/projects/${projectId}/attachments?limit=${USER_ATTACHMENT_LIST_PAGE_SIZE}&skip=${skip}`,
-    )
-    if (!res.ok) {
-      throw new Error(`Failed to list attachments (${res.status})`)
-    }
-    const data = await res.json()
-    const page = Array.isArray(data?.attachments) ? data.attachments : []
-    all.push(...page)
-    if (!data?.truncated || page.length === 0) break
-    skip += USER_ATTACHMENT_LIST_PAGE_SIZE
+
+export const ATTACHMENT_SOURCE_AGENT = 'agent'
+/** Keep in sync with USER_ATTACHMENTS_FOLDER / AGENT_ATTACHMENTS_FOLDER in file_attachments.py. */
+export const USER_ATTACHMENTS_FOLDER = 'user_attachments'
+export const AGENT_ATTACHMENTS_FOLDER = 'agent_attachments'
+
+function attachmentFolder(item) {
+  return item?.source === ATTACHMENT_SOURCE_AGENT ? AGENT_ATTACHMENTS_FOLDER : USER_ATTACHMENTS_FOLDER
+}
+
+export function attachmentDisplayName(item) {
+  const pathTail = String(item?.path || '').split(/[/\\]/).pop()
+  return item?.filename || pathTail || `${attachmentFolder(item)}/${item?.id}`
+}
+
+// An upload keeps the name the user typed; an agent-chosen name is backend
+// text and is masked like an artifact path.
+export function attachmentRowLabel(item) {
+  const name = attachmentDisplayName(item)
+  return item?.source === ATTACHMENT_SOURCE_AGENT ? maskBrand(name) : name
+}
+
+export function splitAttachmentsBySource(items) {
+  const user = []
+  const agent = []
+  for (const item of items || []) {
+    if (item?.source === ATTACHMENT_SOURCE_AGENT) agent.push(item)
+    else user.push(item)
   }
-  return all
+  return { user, agent }
 }

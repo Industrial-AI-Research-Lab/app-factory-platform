@@ -1,39 +1,42 @@
+import { useTranslation } from '../../localization/useTranslation'
 import { memo } from 'react'
-import { Handle, Position } from 'reactflow'
+import { Handle, Position } from '@xyflow/react'
+import { maskBrand } from '../../utils/brand'
 
 function PhaseNode({ data, selected }) {
+  const t = useTranslation()
   return (
     <div
-      className={`min-w-[180px] bg-slate-800 border-2 rounded-lg shadow-lg cursor-pointer
-        ${selected ? 'border-blue-300 ring-2 ring-blue-400/40' : 'border-blue-500'}`}
+      className={`min-w-[180px] bg-paper border-2 rounded-lg shadow-lg cursor-pointer
+        ${selected ? 'border-node-phase-line ring-2 ring-ink' : 'border-node-phase-line'}`}
     >
       <Handle
         type="target"
         position={Position.Top}
-        className="!w-3 !h-3 !bg-blue-400 !border-blue-600"
+        className="!w-3 !h-3 !bg-node-phase !border-paper"
       />
-      <div className="px-3 py-1.5 bg-blue-900/40 border-b border-blue-700/50 rounded-t-lg">
-        <span className="text-blue-300 text-[10px] font-semibold uppercase tracking-wider">Phase</span>
+      <div className="px-3 py-1.5 bg-node-phase-fill border-b border-node-phase-line rounded-t-lg">
+        <span className="text-node-phase text-xs font-semibold uppercase tracking-wider">{t('workflowUi.node.type.phase')}</span>
       </div>
       <div className="px-3 py-2">
-        <div className="text-slate-200 text-sm font-medium truncate">
-          {data.phase_label || data.label || data.id || 'Phase'}
+        <div className="text-ink text-sm font-medium truncate">
+          {maskBrand(data.phase_label || data.label) || data.id || t('workflowUi.node.type.phase')}
         </div>
         {data.task_type && (
-          <div className="text-slate-400 text-xs mt-0.5 truncate">
-            task: {data.task_type}
+          <div className="text-ash text-xs mt-0.5 truncate">
+            {t('workflowUi.node.taskSummary', { task: maskBrand(data.task_type) })}
           </div>
         )}
         {data.agent_type && (
-          <div className="text-slate-500 text-xs truncate">
-            agent: {data.agent_type}
+          <div className="text-ash text-xs truncate">
+            {t('workflowUi.node.agentSummary', { agent: data.agent_type })}
           </div>
         )}
       </div>
       <Handle
         type="source"
         position={Position.Bottom}
-        className="!w-3 !h-3 !bg-blue-400 !border-blue-600"
+        className="!w-3 !h-3 !bg-node-phase !border-paper"
       />
     </div>
   )

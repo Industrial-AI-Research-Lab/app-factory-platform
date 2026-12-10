@@ -1,37 +1,40 @@
+import { useTranslation } from '../../localization/useTranslation'
 import { memo } from 'react'
-import { Handle, Position } from 'reactflow'
+import { Handle, Position } from '@xyflow/react'
+import { maskBrand } from '../../utils/brand'
 
 function A2aNode({ data, selected }) {
+  const t = useTranslation()
   const hasServer = !!data.server_id
   return (
     <div
-      className={`min-w-[180px] bg-slate-800 border-2 rounded-lg shadow-lg cursor-pointer
-        ${selected ? 'border-cyan-300 ring-2 ring-cyan-400/40' : 'border-cyan-500'}`}
+      className={`min-w-[180px] bg-paper border-2 rounded-lg shadow-lg cursor-pointer
+        ${selected ? 'border-node-a2a-line ring-2 ring-ink' : 'border-node-a2a-line'}`}
     >
       <Handle
         type="target"
         position={Position.Top}
-        className="!w-3 !h-3 !bg-cyan-400 !border-cyan-600"
+        className="!w-3 !h-3 !bg-node-a2a !border-paper"
       />
-      <div className="px-3 py-1.5 bg-cyan-900/40 border-b border-cyan-700/50 rounded-t-lg">
-        <span className="text-cyan-300 text-[10px] font-semibold uppercase tracking-wider">A2A Agent</span>
+      <div className="px-3 py-1.5 bg-node-a2a-fill border-b border-node-a2a-line rounded-t-lg">
+        <span className="text-node-a2a text-xs font-semibold uppercase tracking-wider">{t('workflowUi.node.type.a2a_agent')}</span>
       </div>
       <div className="px-3 py-2">
-        <div className="text-slate-200 text-sm font-medium truncate">
-          {data.label || data.id || 'A2A Agent'}
+        <div className="text-ink text-sm font-medium truncate">
+          {maskBrand(data.label) || data.id || t('workflowUi.node.type.a2a_agent')}
         </div>
         {hasServer ? (
-          <div className="text-slate-500 text-xs mt-0.5 truncate">
-            server: {String(data.server_id).slice(0, 8)}…
+          <div className="text-ash text-xs mt-0.5 truncate">
+            {t('workflowUi.node.server', { id: String(data.server_id).slice(0, 8) })}
           </div>
         ) : (
-          <div className="text-amber-400 text-xs mt-0.5 truncate">no server set</div>
+          <div className="text-warning text-xs mt-0.5 truncate">{t('workflowUi.node.noServer')}</div>
         )}
       </div>
       <Handle
         type="source"
         position={Position.Bottom}
-        className="!w-3 !h-3 !bg-cyan-400 !border-cyan-600"
+        className="!w-3 !h-3 !bg-node-a2a !border-paper"
       />
     </div>
   )

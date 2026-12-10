@@ -1,9 +1,17 @@
+import { useTranslation } from '../localization/useTranslation'
+import { useLocaleFormat } from '../localization/useLocaleFormat'
 import { useState } from 'react'
 import { CheckCircle, XCircle, Clock, Loader, ChevronDown, ChevronRight, AlertTriangle, ChevronsDownUp } from 'lucide-react'
-import { cleanAgentName } from '../utils/eventFacets'
+import { cleanAgentName, isFailureEvent } from '../utils/eventFacets'
+import { isIncompleteReplyNotice } from '../utils/incompleteReply'
 import EventPrimaryLine from './EventPrimaryLine'
+import { summarizeEvent } from './chat/eventHelpers'
+import { maskBrand, maskBrandJson } from '../utils/brand'
+import { eventDataForDisplay } from '../utils/toolResultDisplay'
 
 export default function EventCard({ event, index, allEvents = [], onRevertToLastUserAction }) {
+  const t = useTranslation()
+  const { formatDate } = useLocaleFormat()
   const [isExpanded, setIsExpanded] = useState(false)
 
   // Check if a phase has completed (for started events)
@@ -101,164 +109,104 @@ export default function EventCard({ event, index, allEvents = [], onRevertToLast
   const getEventStatus = (evt, idx) => {
     const type = evt?.type || ''
     const data = evt?.data || {}
+    if (isIncompleteReplyNotice(type, data)) {
+      return { icon: <AlertTriangle className="w-5 h-5" />, color: 'text-warning', bg: 'bg-warning-soft' }
+    }
     // context_compaction fold markers: purple only when a fold actually happened —
     // pre_send (proactive) or overflow (reactive backstop); muted slate when merely
     // evaluated/skipped or per-turn/-tool bookkeeping, so real compaction stands out.
     if (type === 'plugin.marker') {
       const isFold = data?.hook === 'pre_send' || data?.hook === 'overflow'
       if (isFold && data?.compacted === true) {
-        return { icon: <ChevronsDownUp className="w-5 h-5" />, color: 'text-purple-400', bg: 'bg-purple-900/20' }
+        return { icon: <ChevronsDownUp className="w-5 h-5" />, color: 'text-violet', bg: 'bg-violet-soft' }
       }
-      const dim = isFold ? 'text-slate-400' : 'text-slate-500'
-      return { icon: <ChevronsDownUp className="w-5 h-5" />, color: dim, bg: 'bg-slate-800' }
+      const dim = isFold ? 'text-ash' : 'text-ash'
+      return { icon: <ChevronsDownUp className="w-5 h-5" />, color: dim, bg: 'bg-paper' }
     }
     if (type === 'project_started') {
-      return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-green-400', bg: 'bg-green-900/20' }
+      return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-success', bg: 'bg-success-soft' }
     }
     if (type === 'approval_given') {
       const isApproved = data?.status === 'approved' || data?.approved === true
       if (isApproved) {
-        return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-green-400', bg: 'bg-green-900/20' }
+        return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-success', bg: 'bg-success-soft' }
       }
-      return { icon: <XCircle className="w-5 h-5" />, color: 'text-orange-400', bg: 'bg-orange-900/20' }
+      return { icon: <XCircle className="w-5 h-5" />, color: 'text-warning', bg: 'bg-warning-soft' }
     }
     if (type === 'approval_updated' || type.includes('requested') || type.includes('needed')) {
       const outcome = approvalOutcome(idx, data)
       if (outcome === 'approved') {
-        return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-green-400', bg: 'bg-green-900/20' }
+        return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-success', bg: 'bg-success-soft' }
       }
       if (outcome === 'rejected') {
-        return { icon: <XCircle className="w-5 h-5" />, color: 'text-orange-400', bg: 'bg-orange-900/20' }
+        return { icon: <XCircle className="w-5 h-5" />, color: 'text-warning', bg: 'bg-warning-soft' }
       }
-      return { icon: <AlertTriangle className="w-5 h-5" />, color: 'text-amber-400', bg: 'bg-amber-900/20' }
+      return { icon: <AlertTriangle className="w-5 h-5" />, color: 'text-warning', bg: 'bg-warning-soft' }
     }
     if (type === 'snapshot_created') {
-      return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-slate-400', bg: 'bg-slate-800' }
+      return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-ash', bg: 'bg-paper' }
     }
     if (type === 'container_created') {
-      return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-green-400', bg: 'bg-green-900/20' }
+      return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-success', bg: 'bg-success-soft' }
     }
     if (type.includes('completed') || type.includes('success') || type.includes('approved')) {
-      return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-green-400', bg: 'bg-green-900/20' }
+      return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-success', bg: 'bg-success-soft' }
     }
     if (type.includes('failed') || type.includes('error')) {
-      return { icon: <XCircle className="w-5 h-5" />, color: 'text-red-400', bg: 'bg-red-900/20' }
+      return { icon: <XCircle className="w-5 h-5" />, color: 'text-danger', bg: 'bg-danger-soft' }
     }
     if (type.includes('rejected')) {
-      return { icon: <XCircle className="w-5 h-5" />, color: 'text-orange-400', bg: 'bg-orange-900/20' }
+      return { icon: <XCircle className="w-5 h-5" />, color: 'text-warning', bg: 'bg-warning-soft' }
     }
     if (type === 'auction_best_bid') {
       try {
         const tail = Array.isArray(allEvents) ? allEvents.slice(Math.max(0, idx + 1)) : []
         const hasAuctionCompleted = tail.some(e => String(e?.type || '') === 'auction_completed')
         if (hasAuctionCompleted) {
-          return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-green-400', bg: 'bg-green-900/20' }
+          return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-success', bg: 'bg-success-soft' }
         }
       } catch {
       }
-      return { icon: <Clock className="w-5 h-5" />, color: 'text-slate-400', bg: 'bg-slate-800' }
+      return { icon: <Clock className="w-5 h-5" />, color: 'text-ash', bg: 'bg-paper' }
     }
     if (type === 'task_attempt') {
       const outcome = taskAttemptOutcome(idx, data)
       if (outcome === 'completed') {
-        return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-green-400', bg: 'bg-green-900/20' }
+        return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-success', bg: 'bg-success-soft' }
       }
       if (outcome === 'failed') {
-        return { icon: <XCircle className="w-5 h-5" />, color: 'text-red-400', bg: 'bg-red-900/20' }
+        return { icon: <XCircle className="w-5 h-5" />, color: 'text-danger', bg: 'bg-danger-soft' }
       }
       if (isMostRecentTaskAttempt) {
-        return { icon: <Loader className="w-5 h-5 animate-spin" />, color: 'text-blue-400', bg: 'bg-blue-900/20' }
+        return { icon: <Loader className="w-5 h-5 animate-spin" />, color: 'text-info', bg: 'bg-info-soft' }
       }
-      return { icon: <Clock className="w-5 h-5" />, color: 'text-slate-400', bg: 'bg-slate-800' }
+      return { icon: <Clock className="w-5 h-5" />, color: 'text-ash', bg: 'bg-paper' }
     }
     if (type.includes('started')) {
       // Check if this phase has completed
       if (isPhaseCompleted(type)) {
-        return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-green-400', bg: 'bg-green-900/20' }
+        return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-success', bg: 'bg-success-soft' }
       }
       if (isAuctionCompleted(type, idx)) {
-        return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-green-400', bg: 'bg-green-900/20' }
+        return { icon: <CheckCircle className="w-5 h-5" />, color: 'text-success', bg: 'bg-success-soft' }
       }
       // In the Events log, avoid spinning indicators for historical "started" events.
       // Only the most recent event should ever look "active".
       if (isMostRecent) {
-        return { icon: <Clock className="w-5 h-5" />, color: 'text-blue-400', bg: 'bg-blue-900/20' }
+        return { icon: <Clock className="w-5 h-5" />, color: 'text-info', bg: 'bg-info-soft' }
       }
-      return { icon: <Clock className="w-5 h-5" />, color: 'text-blue-400', bg: 'bg-blue-900/20' }
+      return { icon: <Clock className="w-5 h-5" />, color: 'text-info', bg: 'bg-info-soft' }
     }
-    return { icon: <Clock className="w-5 h-5" />, color: 'text-slate-400', bg: 'bg-slate-800' }
+    return { icon: <Clock className="w-5 h-5" />, color: 'text-ash', bg: 'bg-paper' }
   }
 
   // Extract key information from event data
   const getEventSummary = (type, data) => {
-    // Phase events
-    if (type.includes('phase.')) {
-      const phase = type.split('.')[1]
-      const status = type.split('.')[2] || ''
-      return `Phase: ${phase} ${status}`
-    }
-
-    // Approval events
-    if (type === 'approval_requested') {
-      const gate = data?.type || (data?.approval_id ? String(data.approval_id).split('_').pop() : 'unknown')
-      return `Approval needed: ${gate}`
-    }
-    if (type === 'approval_updated') {
-      const gate = data?.type || (data?.approval_id ? String(data.approval_id).split('_').pop() : 'unknown')
-      return `Approval updated: ${gate}`
-    }
-    if (type === 'approval_given') {
-      const isApproved = data.status === 'approved' || data.approved === true
-      const approvalType = data.type || (data.approval_id ? String(data.approval_id).split('_').pop() : 'unknown')
-      return `Approval ${isApproved ? 'approved' : 'rejected'}: ${approvalType}`
-    }
-
-    // Project events
-    if (type === 'project_started') {
-      return 'Project workflow started'
-    }
     if (type === 'project_completed') {
-      return 'Project completed successfully'
+      return t('projectsUi.eventSummary.projectCompleted')
     }
     if (type === 'project_failed') {
-      return `Project failed: ${data.error || 'Unknown error'}`
-    }
-
-    // Container events
-    if (type === 'container_created') {
-      const id = data.environment_id || data.container_id || data.env_id || data.id || data.name || 'ready'
-      return `Container created: ${id}`
-    }
-
-    // Tool executed events
-    if (type === 'tool_executed') {
-      const toolName = data?.tool || data?.name || 'tool'
-      return `Tool: ${toolName}`
-    }
-
-    // Streaming tool call events - show tool name
-    if (type === 'agent.streaming.tool_call.start') {
-      const toolName = data?.name || 'tool'
-      return `Tool call: ${toolName}`
-    }
-    if (type === 'agent.streaming.tool_call.executing') {
-      const toolName = data?.name || 'tool'
-      return `Executing: ${toolName}`
-    }
-    if (type === 'agent.streaming.tool_call.result') {
-      const toolName = data?.name || 'tool'
-      const status = data?.status || 'done'
-      return `Tool ${toolName}: ${status}`
-    }
-    if (type === 'agent.streaming.tool_call.error') {
-      const toolName = data?.name || 'tool'
-      const err = data?.error || data?.message || 'error'
-      return `Tool ${toolName}: ${String(err).slice(0, 120)}`
-    }
-    if (type === 'agent.streaming.error') {
-      const err = data?.error || data?.message || 'streaming error'
-      const r = data?.round != null ? ` round ${data.round}` : ''
-      return `Streaming error${r}: ${String(err).slice(0, 120)}`
+      return t('projectsUi.eventSummary.projectFailed', { error: data?.error || t('projectsUi.chatError.unknown') })
     }
 
     // Delegation events (AppFactory-154) — surface the reviewer/critic verdict inline
@@ -266,21 +214,23 @@ export default function EventCard({ event, index, allEvents = [], onRevertToLast
     if (type === 'agent.delegation.started') {
       const child = cleanAgentName(data?.child_agent)
       const r = data?.review
-      return r?.verdict ? `Delegate → ${child} · critic(pre): ${r.verdict}` : `Delegate → ${child}`
+      return r?.verdict
+        ? t('projectsUi.eventSummary.delegateReviewed', { child, verdict: r.verdict })
+        : t('projectsUi.eventSummary.delegate', { child })
     }
     if (type === 'agent.delegation.completed') {
       const child = cleanAgentName(data?.child_agent)
       const r = data?.review
       if (r?.verdict) {
-        const dir = r.directive ? ` → ${r.directive}` : ''
-        return `Delegation done: ${child} · critic: ${r.verdict}${dir}`
+        const directive = r.directive ? ' → ' + r.directive : ''
+        return t('projectsUi.eventSummary.delegationReviewed', { child, verdict: r.verdict, directive })
       }
-      return `Delegation done: ${child}`
+      return t('projectsUi.eventSummary.delegationComplete', { child })
     }
     if (type === 'agent.delegation.failed') {
       const child = cleanAgentName(data?.child_agent)
       const reason = data?.error || ''
-      return `Delegation rejected: ${child}${reason ? ' — ' + String(reason).slice(0, 100) : ''}`
+      return t('projectsUi.eventSummary.delegationFailed', { child, reason: reason ? ' — ' + String(reason).slice(0, 100) : '' })
     }
 
     // Context-compaction plugin (AppFactory-149/288). pre_send (proactive) and overflow
@@ -310,33 +260,22 @@ export default function EventCard({ event, index, allEvents = [], onRevertToLast
     }
 
     // Default
-    return type.replace(/_/g, ' ').replace(/\./g, ' → ')
+    return summarizeEvent({ type, data }, null, t)
   }
 
-  // Check if event has error
-  const hasError = (evt) => {
-    const data = evt?.data || {}
-    // A context_compaction marker's `error` is the overflow *trigger* that prompted a
-    // recovery fold — a successful fold carries it too — so it's context, not a failure.
-    // Real plugin failures arrive as a separate "plugin.error" event, never as a marker.
-    if (evt?.type === 'plugin.marker') return false
-    if (data?.error) return true
-    if (data?.status === 'failed') return true
-    try {
-      if (typeof data?.exit_code === 'number' && data.exit_code !== 0) return true
-    } catch {}
-    return false
-  }
+  // Same failure rule as Status facet / EventPrimaryLine (status:error and
+  // nested result.status=failed both count).
+  const hasError = (evt) => isFailureEvent(evt?.type, evt?.data)
 
   const status = getEventStatus(event, index)
-  const summary = getEventSummary(event.type, event.data)
+  const summary = maskBrand(getEventSummary(event.type, event.data))
   const isError = hasError(event)
 
   return (
-    <div className={`rounded-lg border ${isError ? 'border-red-700' : 'border-slate-700'} ${status.bg} overflow-hidden`}>
+    <div className={`rounded-lg border ${isError ? 'border-danger-line' : 'border-hairline'} ${status.bg} overflow-hidden`}>
       {/* Compact Header */}
       <div 
-        className="flex items-center gap-3 p-3 cursor-pointer hover:bg-slate-700/30 transition-colors"
+        className="flex items-center gap-3 p-3 cursor-pointer hover:bg-mist-soft transition-colors"
         onClick={() => setIsExpanded(!isExpanded)}
       >
         {/* Icon */}
@@ -350,16 +289,16 @@ export default function EventCard({ event, index, allEvents = [], onRevertToLast
             <EventPrimaryLine event={event} summary={summary} />
           </div>
           <div className="flex items-center gap-2 mt-0.5">
-            <span className="text-xs text-slate-500">#{index + 1}</span>
-            <span className="text-xs text-slate-500">•</span>
-            <span className="text-xs text-slate-400">
-              {event.timestamp?.toLocaleTimeString()}
+            <span className="text-xs text-ash">#{index + 1}</span>
+            <span className="text-xs text-ash">•</span>
+            <span className="text-xs text-ash">
+              {formatDate(event.timestamp, { timeStyle: 'medium' })}
             </span>
           </div>
         </div>
 
         {/* Expand button */}
-        <button className="text-slate-400 hover:text-slate-300 flex-shrink-0">
+        <button className="text-ash hover:text-ink flex-shrink-0">
           {isExpanded ? (
             <ChevronDown className="w-4 h-4" />
           ) : (
@@ -370,24 +309,24 @@ export default function EventCard({ event, index, allEvents = [], onRevertToLast
 
       {/* Expanded Details */}
       {isExpanded && (
-        <div className="border-t border-slate-700 bg-slate-900/50 p-4">
+        <div className="border-t border-hairline bg-canvas p-4">
           <div className="mb-2">
-            <span className="text-xs font-medium text-slate-400">Event Type:</span>
-            <span className="text-xs text-slate-300 ml-2 font-mono">{event.type}</span>
+            <span className="text-xs font-medium text-ash">{t('projectsUi.eventCard.eventType')}</span>
+            <span className="text-xs text-graphite ml-2 font-mono">{event.type}</span>
           </div>
           
           {/* Show error prominently if present */}
           {isError && event.data?.error && (
-            <div className="mb-3 p-3 bg-red-900/20 border border-red-700 rounded">
-              <div className="text-xs font-medium text-red-400 mb-1">Error:</div>
-              <div className="text-xs text-red-300 font-mono">{event.data.error}</div>
+            <div className="mb-3 p-3 bg-danger-soft border border-danger-line rounded">
+              <div className="text-xs font-medium text-danger mb-1">{t('projectsUi.eventCard.error')}</div>
+              <div className="text-xs text-danger font-mono">{maskBrand(event.data.error)}</div>
             </div>
           )}
 
           {/* Full data */}
-          <div className="text-xs font-medium text-slate-400 mb-1">Full Data:</div>
-          <pre className="text-xs text-slate-400 overflow-auto max-h-64 bg-slate-950 p-3 rounded">
-            {JSON.stringify(event.data, null, 2)}
+          <div className="text-xs font-medium text-ash mb-1">{t('projectsUi.eventCard.fullData')}</div>
+          <pre className="text-xs text-ash overflow-auto max-h-64 bg-mist-soft p-3 rounded">
+            {maskBrandJson(eventDataForDisplay(event.data))}
           </pre>
 
           {/* Optional quick action: revert to previous user action */}
@@ -395,9 +334,9 @@ export default function EventCard({ event, index, allEvents = [], onRevertToLast
             <div className="mt-3">
               <button
                 onClick={(e) => { e.stopPropagation(); onRevertToLastUserAction() }}
-                className="bg-yellow-700 hover:bg-yellow-600 text-white text-xs px-3 py-1.5 rounded"
+                className="bg-action hover:bg-action-hover text-action-fg text-xs px-3 py-1.5 rounded"
               >
-                Revert to previous user action
+                {t('projectsUi.eventCard.revertToPreviousUserAction')}
               </button>
             </div>
           )}

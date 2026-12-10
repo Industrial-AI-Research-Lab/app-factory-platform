@@ -1,26 +1,23 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import ReactFlow, { Background, Controls, MiniMap } from 'reactflow'
-import 'reactflow/dist/style.css'
-import { apiFetch } from '../../utils_api'
+import { useFlowLabels } from '../../localization/useFlowLabels'
+import { useTranslation } from '../../localization/useTranslation'
+import { useErrorMessage } from '../../localization/useErrorMessage'
+import { useLocaleFormat } from '../../localization/useLocaleFormat'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { ReactFlow, Background, Controls, MiniMap } from '@xyflow/react'
+import '../../theme/reactFlow.css'
+import { paletteCss } from '../../theme/palette'
+import { apiJson } from '../../utils_api'
 import AgentInvocationInspector from '../AgentInvocationInspector'
 import TraceNode from './TraceNode'
 import TraceDetailsPanel from './TraceDetailsPanel'
 import { findTraceMatches, formatInvocation, layoutTraceNodes, searchViewportZoom, TRACE_LEGEND, traceEdgeView, traceGraphForView, traceProjectChanged, traceRefreshDelay, traceRefreshKey } from './traceViewModel'
+import { maskBrand, maskBrandJson } from '../../utils/brand'
 
 const nodeTypes = { trace: TraceNode }
-const MINIMAP_COLORS = {
-  gray: '#9ca3af', slate: '#94a3b8', blue: '#60a5fa', emerald: '#34d399', violet: '#a78bfa',
-  amber: '#fbbf24', sky: '#38bdf8', orange: '#fb923c', rose: '#fb7185', cyan: '#22d3ee',
-  fuchsia: '#e879f9', purple: '#c084fc', teal: '#2dd4bf', pink: '#f472b6', indigo: '#818cf8',
-  yellow: '#facc15', lime: '#a3e635', stone: '#a8a29e', red: '#f87171', green: '#4ade80', zinc: '#a1a1aa',
-}
-const LEGEND_DOT_CLASSES = {
-  gray: 'bg-gray-400', slate: 'bg-slate-400', blue: 'bg-blue-400', emerald: 'bg-emerald-400', violet: 'bg-violet-400',
-  amber: 'bg-amber-400', sky: 'bg-sky-400', orange: 'bg-orange-400', rose: 'bg-rose-400', cyan: 'bg-cyan-400',
-  fuchsia: 'bg-fuchsia-400', purple: 'bg-purple-400', teal: 'bg-teal-400', pink: 'bg-pink-400', indigo: 'bg-indigo-400',
-  yellow: 'bg-yellow-400', lime: 'bg-lime-400', stone: 'bg-stone-400', red: 'bg-red-400', green: 'bg-green-400', zinc: 'bg-zinc-400',
-}
-const TRACE_FILTERS = [['agents', 'Agents'], ['llm', 'LLM'], ['tools', 'Tools'], ['checkpoints', 'Checkpoints']]
+const minimapNodeColor = node => paletteCss[`trace-${node.data?.palette}`] || paletteCss['trace-slate']
+const TRACE_FILTERS = [
+  ['agents', 'shell.agents'], ['llm', 'projectsUi.traceTab.llm'], ['tools', 'shell.tools'], ['checkpoints', 'projectsUi.traceTab.checkpoints'],
+]
 
 function defaultViewSettings(mode) {
   return {
@@ -35,6 +32,11 @@ function detailRounds(selected) {
 }
 
 export default function TraceTab({ projectId, events = [] }) {
+  const flowId = useId()
+  const flowLabels = useFlowLabels()
+  const t = useTranslation()
+  const errorMessage = useErrorMessage()
+  const { formatNumber } = useLocaleFormat()
   const [trace, setTrace] = useState(null)
   const [requestError, setRequestError] = useState(null)
   const [selected, setSelected] = useState(null)
@@ -43,6 +45,7 @@ export default function TraceTab({ projectId, events = [] }) {
   const [payloadLoading, setPayloadLoading] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchIndex, setSearchIndex] = useState(0)
+  const [measurements, setMeasurements] = useState(() => new Map())
   const requestSequence = useRef(0)
   const activeController = useRef(null)
   const initialLoadStarted = useRef(false)
@@ -52,11 +55,7 @@ export default function TraceTab({ projectId, events = [] }) {
   const flowInstance = useRef(null)
   const flowContainer = useRef(null)
 
-  const fetchTrace = useCallback(async (query = '', options = {}) => {
-    const response = await apiFetch(`/projects/${projectId}/execution-trace${query}`, options)
-    if (!response.ok) throw new Error(`Trace request failed (${response.status})`)
-    return response.json()
-  }, [projectId])
+  const fetchTrace = useCallback((query = '', options = {}) => apiJson(`/projects/${projectId}/execution-trace${query}`, options), [projectId])
 
   const loadTrace = useCallback(async ({ initial = false, revision = '' } = {}) => {
     activeController.current?.abort()
@@ -77,9 +76,9 @@ export default function TraceTab({ projectId, events = [] }) {
     } catch (error) {
       if (error?.name === 'AbortError' || sequence !== requestSequence.current) return
       if (initial) {
-        setTrace({ completeness: { status: 'partial', warnings: ['Trace request unavailable'] }, nodes: [], edges: [], stats: {} })
+        setTrace({ nodes: [], edges: [], stats: {} })
       }
-      setRequestError(error.message)
+      setRequestError(error)
     }
   }, [fetchTrace])
 
@@ -98,6 +97,7 @@ export default function TraceTab({ projectId, events = [] }) {
     lastRefreshRevision.current = ''
     lastTraceRequestAt.current = null
     setTrace(null)
+    setMeasurements(new Map())
     setSelected(null)
     setRequestError(null)
     setPayloadLoading(false)
@@ -119,6 +119,10 @@ export default function TraceTab({ projectId, events = [] }) {
       activeController.current?.abort()
       initialLoadStarted.current = false
     }
+    // Intentionally initial-load-only: the initialLoadStarted ref guard means
+    // adding liveRevision here would re-arm the effect and re-trigger the
+    // initial load whenever it changes, not just once at mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadTrace])
 
   useEffect(() => {
@@ -142,18 +146,29 @@ export default function TraceTab({ projectId, events = [] }) {
   const activeMatch = searchMatches[searchIndex] || null
   const searchMatchIds = useMemo(() => new Set(searchMatches.map(node => node.id)), [searchMatches])
   const activeMatchId = activeMatch?.id || null
+  const measureNodes = useCallback(changes => {
+    const measured = changes.filter(change => change.type === 'dimensions' && change.dimensions)
+    if (!measured.length) return
+    setMeasurements(current => {
+      const next = new Map(current)
+      for (const { id, dimensions } of measured) next.set(id, dimensions)
+      return next
+    })
+  }, [])
   const visibleNodes = useMemo(() => laidOutNodes.map(node => ({
     ...node,
+    measured: measurements.get(node.id),
     data: {
       ...node.data,
       searchMatch: searchMatchIds.has(node.id),
       searchActive: node.id === activeMatchId,
     },
-  })), [laidOutNodes, searchMatchIds, activeMatchId])
+  })), [laidOutNodes, measurements, searchMatchIds, activeMatchId])
   const visibleEdges = useMemo(() => {
-    const ids = new Set(visibleNodes.map(node => node.id))
-    return visibleTrace.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target)).map(traceEdgeView)
-  }, [visibleTrace.edges, visibleNodes])
+    const ids = new Set(laidOutNodes.map(node => node.id))
+    return visibleTrace.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target))
+      .map(edge => traceEdgeView(edge, t))
+  }, [visibleTrace.edges, laidOutNodes, t])
   const rounds = useMemo(() => detailRounds(selected), [selected])
   const firstCallId = rounds[0]?.callId
   const runs = useMemo(() => (trace?.nodes || []).filter(node => node.type === 'run').sort((left, right) => {
@@ -185,7 +200,7 @@ export default function TraceTab({ projectId, events = [] }) {
     window.requestAnimationFrame(() => {
       const instance = flowInstance.current
       if (!instance?.setCenter) return
-      const nodeView = instance.getNode?.(node.id)
+      const nodeView = instance.getNode(node.id)
       const position = nodeView?.positionAbsolute || nodeView?.position || { x: 0, y: 0 }
       const width = flowContainer.current?.clientWidth || 1000
       const height = flowContainer.current?.clientHeight || 600
@@ -193,11 +208,11 @@ export default function TraceTab({ projectId, events = [] }) {
       const nodeHeight = nodeView?.height || nodeView?.measured?.height || 90
       const center = { x: position.x + nodeWidth / 2, y: position.y + nodeHeight / 2 }
       instance.setCenter(center.x, center.y, {
-        zoom: searchViewportZoom(width, height, instance.getNodes?.() || visibleNodes, center),
+        zoom: searchViewportZoom(width, height, instance.getNodes(), center),
         duration: 300,
       })
     })
-  }, [visibleNodes])
+  }, [])
 
   const moveSearch = useCallback(delta => {
     setSelected(null)
@@ -221,78 +236,86 @@ export default function TraceTab({ projectId, events = [] }) {
       const fresh = await fetchTrace(`?include_payloads=true&payload_node_id=${encodeURIComponent(selected.id)}`)
       const updated = fresh.nodes?.find(node => node.id === selected.id)
       if (updated) setSelected(updated)
+    } catch (error) {
+      setRequestError(error)
     } finally {
       setPayloadLoading(false)
     }
   }
 
-  if (!trace) return <div className="p-6 text-slate-400">Loading trace…</div>
+  if (!trace) return <div className="p-6 text-ash">{t('projectsUi.traceTab.loadingTrace')}</div>
 
-  return <div className="relative h-[calc(100vh-250px)] min-h-[560px] bg-slate-900 rounded-lg border border-slate-700 flex flex-col overflow-hidden">
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2 border-b border-slate-700 text-xs text-slate-200">
-      <button className={`px-2 py-1 rounded ${traceMode === 'short' ? 'bg-cyan-700 hover:bg-cyan-600' : 'bg-slate-700 hover:bg-slate-600'}`} onClick={toggleTraceMode}>{traceMode === 'short' ? 'Full trace' : 'Short trace'}</button>
-      <div className="relative flex items-center gap-1" role="search">
-        <input aria-label="Search trace nodes" placeholder="Search trace nodes" value={searchQuery} onChange={event => { setSelected(null); setSearchQuery(event.target.value); setSearchIndex(0) }} onKeyDown={event => {
+  return <div className="relative h-[calc(100vh-250px)] min-h-[560px] bg-canvas rounded-lg border border-hairline flex flex-col overflow-hidden">
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2 border-b border-hairline text-xs text-ink">
+      <button className={`px-2 py-1 rounded ${traceMode === 'short' ? 'bg-ink text-ink-fg hover:bg-ink-hover' : 'bg-paper border border-control-line hover:bg-mist-soft'}`} onClick={toggleTraceMode}>{traceMode === 'short' ? t('projectsUi.traceTab.fullTrace') : t('projectsUi.traceTab.shortTrace')}</button>
+      <div className="relative flex min-w-0 max-w-full items-center gap-1" role="search">
+        <input aria-label={t('projectsUi.traceTab.searchTraceNodes')} placeholder={t('projectsUi.traceTab.searchTraceNodes')} value={searchQuery} onChange={event => { setSelected(null); setSearchQuery(event.target.value); setSearchIndex(0) }} onKeyDown={event => {
           if (event.key === 'Enter') { event.preventDefault(); moveSearch(event.shiftKey ? -1 : 1) }
-        }} className="w-52 rounded border border-slate-600 bg-slate-800 px-2 py-1 text-xs text-slate-100 placeholder:text-slate-500" />
+        }} className="w-52 min-w-0 rounded border border-control-line bg-paper px-2 py-1 text-xs text-ink placeholder:text-ash" />
         {searchQuery.trim() && <div className="flex items-center gap-1">
-          <span className="min-w-10 text-center text-[10px] text-slate-400">{searchMatches.length ? `${searchIndex + 1}/${searchMatches.length}` : '0/0'}</span>
-          <button type="button" aria-label="Previous trace match" title="Previous trace match" disabled={!searchMatches.length} onClick={() => moveSearch(-1)} className="rounded bg-slate-700 px-1.5 py-1 text-slate-200 disabled:cursor-not-allowed disabled:opacity-40">‹</button>
-          <button type="button" aria-label="Next trace match" title="Next trace match" disabled={!searchMatches.length} onClick={() => moveSearch(1)} className="rounded bg-slate-700 px-1.5 py-1 text-slate-200 disabled:cursor-not-allowed disabled:opacity-40">›</button>
+          <span className="min-w-10 text-center text-xs text-ash">{formatNumber(searchMatches.length ? searchIndex + 1 : 0)}/{formatNumber(searchMatches.length)}</span>
+          <button type="button" aria-label={t('projectsUi.traceTab.previousTraceMatch')} title={t('projectsUi.traceTab.previousTraceMatch')} disabled={!searchMatches.length} onClick={() => moveSearch(-1)} className="rounded bg-paper border border-hairline px-1.5 py-1 text-ink disabled:cursor-not-allowed disabled:opacity-40">‹</button>
+          <button type="button" aria-label={t('projectsUi.traceTab.nextTraceMatch')} title={t('projectsUi.traceTab.nextTraceMatch')} disabled={!searchMatches.length} onClick={() => moveSearch(1)} className="rounded bg-paper border border-hairline px-1.5 py-1 text-ink disabled:cursor-not-allowed disabled:opacity-40">›</button>
         </div>}
-        {searchQuery.trim() && <div role="listbox" aria-label="Trace search matches" className="absolute left-0 top-8 z-30 max-h-64 w-80 overflow-auto rounded border border-slate-600 bg-slate-800 p-1 shadow-xl">
-          {searchMatches.length ? searchMatches.map((match, index) => <button key={match.id} type="button" role="option" aria-selected={index === searchIndex} onClick={() => { setSelected(null); setSearchIndex(index); focusSearchMatch(match) }} className={`block w-full rounded px-2 py-1.5 text-left text-xs ${index === searchIndex ? 'bg-cyan-800/70 text-cyan-100' : 'text-slate-300 hover:bg-slate-700'}`}>
-            <span className="block truncate font-medium">{formatInvocation(match)}</span>
-            <span className="block truncate font-mono text-[10px] text-slate-500">{match.details?.task_id || match.details?.tool_call_id || match.run_id || match.id}</span>
-          </button>) : <div className="px-2 py-2 text-xs text-slate-500">No matches</div>}
+        {searchQuery.trim() && <div role="listbox" aria-label={t('projectsUi.traceTab.traceSearchMatches')} className="absolute left-0 top-8 z-30 max-h-64 w-80 max-w-[calc(100vw-5rem)] overflow-auto rounded border border-hairline bg-paper p-1 shadow-xl shadow-shadow/20">
+          {searchMatches.length ? searchMatches.map((match, index) => <button key={match.id} type="button" role="option" aria-selected={index === searchIndex} onClick={() => { setSelected(null); setSearchIndex(index); focusSearchMatch(match) }} className={`block w-full rounded px-2 py-1.5 text-left text-xs ${index === searchIndex ? 'bg-info-soft text-info' : 'text-graphite hover:bg-mist-soft'}`}>
+            <span className="block truncate font-medium">{formatInvocation(match, t)}</span>
+            <span className="block truncate font-mono text-xs text-ash">{match.details?.task_id || match.details?.tool_call_id || match.run_id || match.id}</span>
+          </button>) : <div className="px-2 py-2 text-xs text-ash">{t('projectsUi.traceTab.noMatches')}</div>}
         </div>}
       </div>
-      <label className="flex items-center gap-1 text-slate-300">Run
-        <select className="rounded border border-slate-600 bg-slate-800 px-1.5 py-1 text-xs text-slate-100" value={activeSettings.runId} onChange={event => updateSettings(settings => ({ ...settings, runId: event.target.value, collapsedIds: [] }))}>
-          <option value="">All runs</option>
-          {runs.map(run => <option key={run.id} value={run.run_id || run.id}>{run.title || 'Run'} · {run.run_id || run.id}</option>)}
+      <label className="flex min-w-0 max-w-full items-center gap-1 text-graphite">{t('projectsUi.runsPanel.run')}
+        <select className="min-w-0 rounded border border-control-line bg-paper px-1.5 py-1 text-xs text-ink" value={activeSettings.runId} onChange={event => updateSettings(settings => ({ ...settings, runId: event.target.value, collapsedIds: [] }))}>
+          <option value="">{t('projectsUi.traceTab.allRuns')}</option>
+          {runs.map(run => <option key={run.id} value={run.run_id || run.id}>{maskBrand(run.title) || t('projectsUi.runsPanel.run')} · {run.run_id || run.id}</option>)}
         </select>
       </label>
-      <div className="flex flex-wrap items-center gap-1" aria-label="Trace type filters">
-        {TRACE_FILTERS.map(([filter, label]) => <button key={filter} type="button" aria-pressed={activeSettings.enabled[filter] !== false} onClick={() => updateSettings(settings => ({ ...settings, enabled: { ...settings.enabled, [filter]: settings.enabled[filter] === false }, collapsedIds: [] }))} className={`rounded px-2 py-1 ${activeSettings.enabled[filter] !== false ? 'bg-slate-700 hover:bg-slate-600 text-slate-100' : 'bg-slate-800 text-slate-500 line-through'}`}>{label}</button>)}
+      <div className="flex flex-wrap items-center gap-1" aria-label={t('projectsUi.traceTab.traceTypeFilters')}>
+        {TRACE_FILTERS.map(([filter, key]) => <button key={filter} type="button" aria-pressed={activeSettings.enabled[filter] !== false} onClick={() => updateSettings(settings => ({ ...settings, enabled: { ...settings.enabled, [filter]: settings.enabled[filter] === false }, collapsedIds: [] }))} className={`rounded px-2 py-1 ${activeSettings.enabled[filter] !== false ? 'bg-paper border border-hairline hover:bg-mist-soft text-ink' : 'bg-paper text-ash line-through'}`}>{t(key)}</button>)}
       </div>
       <div className="flex items-center gap-1">
-        <button type="button" className="rounded bg-slate-700 px-2 py-1 hover:bg-slate-600" onClick={() => updateSettings(settings => ({ ...settings, collapsedIds: [] }))}>Expand all</button>
-        <button type="button" className="rounded bg-slate-700 px-2 py-1 hover:bg-slate-600" onClick={() => updateSettings(settings => ({ ...settings, collapsedIds: collapsibleIds }))}>Collapse all</button>
+        <button type="button" className="rounded bg-paper border border-hairline px-2 py-1 hover:bg-mist-soft" onClick={() => updateSettings(settings => ({ ...settings, collapsedIds: [] }))}>{t('projectsUi.traceTab.expandAll')}</button>
+        <button type="button" className="rounded bg-paper border border-hairline px-2 py-1 hover:bg-mist-soft" onClick={() => updateSettings(settings => ({ ...settings, collapsedIds: collapsibleIds }))}>{t('projectsUi.traceTab.collapseAll')}</button>
       </div>
       <div className="ml-auto flex items-center gap-2">
-        <span className="font-mono text-slate-300">runs {trace.stats?.runs ?? 0} · tasks {trace.stats?.tasks ?? 0} · agents {trace.stats?.agents ?? 0} · LLM {trace.stats?.llm_calls ?? 0} · tools {trace.stats?.tools ?? 0} · HITL {trace.stats?.approvals ?? 0}</span>
+        <span className="font-mono text-graphite">{t('projectsUi.traceTab.stats', {
+          runs: trace.stats?.runs ?? 0, tasks: trace.stats?.tasks ?? 0, agents: trace.stats?.agents ?? 0,
+          llm: trace.stats?.llm_calls ?? 0, tools: trace.stats?.tools ?? 0, approvals: trace.stats?.approvals ?? 0,
+        })}</span>
       </div>
     </div>
-    <div className="flex flex-wrap gap-x-3 gap-y-1 px-3 py-1.5 text-[10px] text-slate-300 border-b border-slate-800" aria-label="Trace legend">
-      {TRACE_LEGEND.map(([label, palette]) => <span className="inline-flex items-center gap-1" key={label}><i className={`h-2 w-2 rounded-full ${LEGEND_DOT_CLASSES[palette]}`} />{label}</span>)}
-      <span className="ml-auto text-slate-500">solid = structured · dashed = temporal/legacy</span>
+    <div className="flex flex-wrap gap-x-3 gap-y-1 px-3 py-1.5 text-xs text-graphite border-b border-hairline" aria-label={t('projectsUi.traceTab.traceLegend')}>
+      {TRACE_LEGEND.map(([label, palette]) => <span className="inline-flex items-center gap-1" key={palette}><i className="h-2 w-2 rounded-full" style={{ backgroundColor: paletteCss[`trace-${palette}`] }} />{t(`projectsUi.traceTab.legend.${palette}`, { defaultValue: label })}</span>)}
+      <span className="ml-auto text-ash">{t('projectsUi.traceTab.solidStructuredDashedTemporalLegacy')}</span>
     </div>
-    {trace.completeness?.status === 'partial' && <div className="px-3 py-2 text-amber-300 text-xs border-b border-amber-800">Partial trace: {(trace.completeness.warnings || []).join(', ')}</div>}
-    {requestError && <div className="px-3 py-2 text-rose-300 text-xs border-b border-rose-800">{requestError}</div>}
+    {trace.completeness?.status === 'partial' && <div className="px-3 py-2 text-warning text-xs border-b border-warning-line">{t('projectsUi.traceTab.partialTrace')}{' '}{maskBrand((trace.completeness.warnings || []).join(', '))}</div>}
+    {requestError && <div role="alert" className="px-3 py-2 text-danger text-xs border-b border-danger-line">
+      {errorMessage(requestError, 'projectsUi.traceTab.loadFailed')}
+      {requestError.message && <details><summary>{t('common.technicalDetails')}</summary>{maskBrand(requestError.message)}</details>}
+    </div>}
     <div ref={flowContainer} className="flex-1 min-h-0 relative">
-      <ReactFlow style={{ width: '100%', height: '100%' }} nodeTypes={nodeTypes} nodes={visibleNodes} edges={visibleEdges} minZoom={0.5} maxZoom={16} fitView fitViewOptions={{ padding: 0.2, minZoom: 0.25, maxZoom: 1.5 }} onInit={instance => { flowInstance.current = instance; if (activeMatch) focusSearchMatch(activeMatch) }} onNodeClick={(_, node) => setSelected(node.data.trace)}>
-        <MiniMap nodeColor={node => MINIMAP_COLORS[node.data?.palette] || MINIMAP_COLORS.slate} />
+      <ReactFlow id={flowId} ariaLabelConfig={flowLabels} style={{ width: '100%', height: '100%' }} nodeTypes={nodeTypes} nodes={visibleNodes} edges={visibleEdges} onNodesChange={measureNodes} minZoom={0.5} maxZoom={16} fitView fitViewOptions={{ padding: 0.2, minZoom: 0.25, maxZoom: 1.5 }} onInit={instance => { flowInstance.current = instance; if (activeMatch) focusSearchMatch(activeMatch) }} onNodeClick={(_, node) => setSelected(node.data.trace)}>
+        <MiniMap nodeColor={minimapNodeColor} />
         <Controls />
         <Background />
       </ReactFlow>
-      {visibleNodes.length === 0 && <div className="absolute inset-0 flex items-center justify-center text-slate-400 text-sm">No meaningful execution nodes available for the selected filters.</div>}
+      {visibleNodes.length === 0 && <div className="absolute inset-0 flex items-center justify-center text-ash text-sm">{t('projectsUi.traceTab.noMeaningfulExecutionNodesAvailableForTheSelectedFilters')}</div>}
     </div>
-    {selected && <aside className="absolute z-20 right-0 top-0 h-full w-96 bg-slate-800 border-l border-slate-600 p-4 overflow-auto shadow-2xl">
-      <button className="float-right text-slate-300 hover:text-white" onClick={() => setSelected(null)} aria-label="Close details">×</button>
-      <h3 className="text-slate-100 font-semibold pr-8">{selected.title}</h3>
+    {selected && <aside className="absolute z-20 right-0 top-0 h-full w-full max-w-sm bg-paper border-l border-hairline p-4 overflow-auto shadow-2xl shadow-shadow/20">
+      <button className="float-right text-graphite hover:text-ink" onClick={() => setSelected(null)} aria-label={t('projectsUi.traceTab.closeDetails')}>×</button>
+      <h3 className="text-ink font-semibold pr-8">{maskBrand(selected.title)}</h3>
       {selected.type === 'input' && selected.details?.prompt && <section className="mt-4">
-        <h4 className="text-xs font-semibold uppercase tracking-wide text-orange-300">User prompt</h4>
-        <pre className="mt-2 max-h-[55vh] overflow-auto whitespace-pre-wrap break-words rounded border border-slate-600 bg-slate-900/70 p-3 text-sm leading-relaxed text-slate-200">{selected.details.prompt}</pre>
+        <h4 className="text-xs font-semibold uppercase tracking-wide text-warning">{t('projectsUi.traceTab.userPrompt')}</h4>
+        <pre className="mt-2 max-h-[55vh] overflow-auto whitespace-pre-wrap break-words rounded border border-hairline bg-canvas p-3 text-sm leading-relaxed text-ink">{maskBrand(selected.details.prompt)}</pre>
       </section>}
       <TraceDetailsPanel selected={selected} payloadLoading={payloadLoading} onLoadPayload={loadSelectedPayload} />
-      {selected.type === 'output' && <button className="mt-3 px-2 py-1 rounded bg-blue-700 hover:bg-blue-600 text-xs" disabled={payloadLoading || !selected.details?.payload_available} onClick={loadSelectedPayload}>{payloadLoading ? 'Loading…' : 'Load payload'}</button>}
+      {selected.type === 'output' && <button className="mt-3 px-2 py-1 rounded bg-action text-action-fg hover:bg-action-hover text-xs" disabled={payloadLoading || !selected.details?.payload_available} onClick={loadSelectedPayload}>{payloadLoading ? t('projectsUi.shared.loading') : t('projectsUi.traceDetailsPanel.loadPayload')}</button>}
       {(selected.type === 'agent_attempt' && firstCallId) && <AgentInvocationInspector callId={firstCallId} rounds={rounds} onClose={() => setSelected(null)} />}
       {selected.type === 'llm_call' && selected.details?.call_id && <AgentInvocationInspector callId={selected.details.call_id} rounds={[{ callId: selected.details.call_id, turnIndex: selected.details.turn_index }]} onClose={() => setSelected(null)} />}
-      {['result', 'output'].includes(selected.type) && (selected.details?.output_source || selected.details?.result_source) === 'not_recorded' && <p className="mt-3 text-xs text-slate-400">{selected.type === 'output' ? 'Output' : 'Result'} was not recorded by the available execution history.</p>}
-      {['result', 'output'].includes(selected.type) && selected.details?.artifact_path && <p className="mt-3 text-xs text-slate-300">Artifact: <span className="font-mono">{selected.details.artifact_path}</span></p>}
-      {['result', 'output'].includes(selected.type) && selected.details?.deployment_url && <a className="mt-3 inline-block text-xs text-sky-300 hover:text-sky-200 underline" href={selected.details.deployment_url} target="_blank" rel="noreferrer">Open deployment</a>}
-      {!['tool', 'tool_call', 'tool_result', 'result'].includes(selected.type) && <pre className="text-xs text-slate-300 whitespace-pre-wrap mt-3">{JSON.stringify(selected.details || {}, null, 2)}</pre>}
+      {['result', 'output'].includes(selected.type) && (selected.details?.output_source || selected.details?.result_source) === 'not_recorded' && <p className="mt-3 text-xs text-ash">{t(selected.type === 'output' ? 'projectsUi.traceTab.noOutput' : 'projectsUi.traceTab.noResult')}</p>}
+      {['result', 'output'].includes(selected.type) && selected.details?.artifact_path && <p className="mt-3 text-xs text-graphite">{t('projectsUi.traceTab.artifact')}{' '}<span className="font-mono">{maskBrand(selected.details.artifact_path)}</span></p>}
+      {['result', 'output'].includes(selected.type) && selected.details?.deployment_url && <a className="mt-3 inline-block text-xs text-info hover:text-info/80 underline" href={selected.details.deployment_url} target="_blank" rel="noreferrer">{t('projectsUi.approvalCardV2.openDeployment')}</a>}
+      {!['tool', 'tool_call', 'tool_result', 'result'].includes(selected.type) && <pre className="text-xs text-graphite whitespace-pre-wrap mt-3">{maskBrandJson(selected.details || {})}</pre>}
     </aside>}
   </div>
 }

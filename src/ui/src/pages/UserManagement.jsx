@@ -1,325 +1,260 @@
-import { useEffect, useState, useCallback } from 'react'
-import { Plus, Trash2, RefreshCw, X, KeyRound, ToggleLeft, ToggleRight } from 'lucide-react'
-import TopNavLinks from '../components/TopNavLinks'
-import CreateUserModal from '../components/user/CreateUserModal'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AlertTriangle, Plus, RefreshCw, Search, Users } from 'lucide-react'
+import { Button, EmptyState, LoadingState, PageHeader, Panel } from '../components/ui'
+import DeleteUserDialog from '../components/user/DeleteUserDialog'
+import NewUserSheet from '../components/user/NewUserSheet'
+import ResetPasswordDialog from '../components/user/ResetPasswordDialog'
+import UserCards from '../components/user/UserCards'
+import UserDetailsSheet from '../components/user/UserDetailsSheet'
+import UserFilters, { DEFAULT_VIEW } from '../components/user/UserFilters'
+import { creatableRoles, filterUsers, sortUsers, tenantLabels, userId } from '../components/user/users'
 import { useAuth } from '../hooks/useAuth.jsx'
-import { apiFetch } from '../utils_api'
+import { maskBrand } from '../utils/brand'
+import { apiFetch, readApiError } from '../utils_api'
+import { notify } from '../utils_notify'
+import { useTranslation } from '../localization/useTranslation'
+import { useActionTranslation } from '../localization/useActionTranslation'
+import { adminApiDetail } from '../localization/adminEntityCopy'
 
-const ROLES = ['viewer', 'developer', 'tenant_admin', 'root']
+const JSON_HEADERS = { 'Content-Type': 'application/json' }
 
 export default function UserManagement() {
-  const { user: currentUser, hasRole } = useAuth()
+  const t = useTranslation()
+  const actionT = useActionTranslation()
+  const { user: viewer, hasRole } = useAuth()
   const isRoot = hasRole('root')
   const [users, setUsers] = useState([])
   const [tenants, setTenants] = useState([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState(null)
-  const [saving, setSaving] = useState({})
+  const [phase, setPhase] = useState('loading')
+  const [loadError, setLoadError] = useState(null)
+  const [refreshing, setRefreshing] = useState(false)
+  const [view, setView] = useState(DEFAULT_VIEW)
+  const [selectedId, setSelectedId] = useState(null)
+  const [creating, setCreating] = useState(false)
+  const [resetTarget, setResetTarget] = useState(null)
+  const [deleteTarget, setDeleteTarget] = useState(null)
+  const [focusId, setFocusId] = useState(null)
+  const [formKey, setFormKey] = useState(0)
+  const loadedRef = useRef(false)
+  const createButton = useRef(null)
 
-  // Modal state
-  const [showCreate, setShowCreate] = useState(false)
-  const [showResetPw, setShowResetPw] = useState(null) // user id
-  const [createForm, setCreateForm] = useState(emptyCreate())
-  const [resetPwForm, setResetPwForm] = useState('')
-
-  function emptyCreate() {
-    return { email: '', name: '', password: '', role: 'developer', tenant_id: '', enabled: true }
-  }
-
-  const openCreateModal = () => {
-    const next = emptyCreate()
-    if (isRoot) {
-      next.tenant_id = ''
-    } else {
-      next.tenant_id = currentUser?.tenant_id || ''
-    }
-    setCreateForm(next)
-    setShowCreate(true)
-  }
-
-  const fetchUsers = useCallback(async () => {
-    setLoading(true)
-    setError(null)
+  const loadUsers = useCallback(async () => {
+    setRefreshing(true)
     try {
       const res = await apiFetch('/auth/users')
-      if (!res.ok) { const e = await res.json(); throw new Error(e.detail || 'Failed to fetch users') }
-      const data = await res.json()
-      setUsers(data)
-    } catch (err) {
-      setError(err.message)
+      if (!res.ok) throw await readApiError(res, actionT('adminUi.userLoadFailed'))
+      setUsers(await res.json())
+      loadedRef.current = true
+      setPhase('ready')
+    } catch (error) {
+      if (loadedRef.current) {
+        notify({ title: actionT('adminUi.usersNotRefreshed'), message: adminApiDetail(actionT, error), variant: 'error' })
+      } else {
+        setLoadError(error)
+        setPhase('failed')
+      }
     } finally {
-      setLoading(false)
+      setRefreshing(false)
     }
-  }, [])
+  }, [actionT])
 
-  useEffect(() => { fetchUsers() }, [fetchUsers])
+  useEffect(() => {
+    loadUsers()
+  }, [loadUsers])
+
   useEffect(() => {
     let cancelled = false
     const fetchTenants = async () => {
-      if (!isRoot) { setTenants([]); return }
+      if (!isRoot) {
+        setTenants([])
+        return
+      }
       try {
         const res = await apiFetch('/tenants/')
         if (!res.ok) return
         const data = await res.json()
         if (!cancelled) setTenants(data || [])
-      } catch {}
+      } catch {
+        // Without the list, root can still create users in their own tenant.
+      }
     }
     fetchTenants()
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+    }
   }, [isRoot])
 
-  const toggleEnabled = async (u) => {
-    const id = u.id || u._id
-    if (id === currentUser?.user_id) { alert('Cannot disable yourself'); return }
-    setSaving(prev => ({ ...prev, [id]: true }))
-    try {
-      const res = await apiFetch(`/auth/users/${id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: !u.enabled }),
-      })
-      if (!res.ok) { const e = await res.json(); throw new Error(e.detail || 'Update failed') }
-      const updated = await res.json()
-      setUsers(prev => prev.map(x => (x.id || x._id) === id ? updated : x))
-    } catch (err) {
-      alert(`Toggle failed: ${err.message}`)
-    } finally {
-      setSaving(prev => ({ ...prev, [id]: false }))
-    }
+  // Runs after the deleted card is gone; the closing sheet's own focus return points at that removed card.
+  useEffect(() => {
+    if (!focusId) return
+    const target = focusId === 'create' ? createButton.current : document.querySelector(`[data-user-id="${CSS.escape(focusId)}"]`)
+    target?.focus()
+    setFocusId(null)
+  }, [focusId, users])
+
+  const shown = useMemo(() => sortUsers(filterUsers(users, view), view.sort), [users, view])
+  const tenantNames = useMemo(() => (isRoot ? tenantLabels(tenants) : undefined), [isRoot, tenants])
+  const selected = users.find((user) => userId(user) === selectedId) ?? null
+
+  const saveUser = async (changes) => {
+    const id = selectedId
+    const res = await apiFetch(`/auth/users/${id}`, { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify(changes) })
+    if (!res.ok) throw await readApiError(res, actionT('adminUi.userSaveFailed'))
+    const updated = await res.json()
+    setUsers((current) => current.map((item) => (userId(item) === id ? updated : item)))
+    setSelectedId(null)
+    notify({ title: t('adminUi.changesSaved'), message: maskBrand(updated.email), variant: 'success' })
   }
 
-  const changeRole = async (u, newRole) => {
-    const id = u.id || u._id
-    setSaving(prev => ({ ...prev, [id]: true }))
-    try {
-      const res = await apiFetch(`/auth/users/${id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ role: newRole }),
-      })
-      if (!res.ok) { const e = await res.json(); throw new Error(e.detail || 'Update failed') }
-      const updated = await res.json()
-      setUsers(prev => prev.map(x => (x.id || x._id) === id ? updated : x))
-    } catch (err) {
-      alert(`Role change failed: ${err.message}`)
-    } finally {
-      setSaving(prev => ({ ...prev, [id]: false }))
-    }
-  }
-
-  const createUser = async () => {
-    const payload = { ...createForm }
+  const createUser = async (form) => {
+    const payload = { name: form.name.trim(), email: form.email.trim(), password: form.password, role: form.role, enabled: form.enabled }
     if (isRoot) {
-      const selectedTenantId = (payload.tenant_id || '').trim()
-      if (selectedTenantId) {
-        payload.tenant_id = selectedTenantId
-      } else {
-        delete payload.tenant_id
-      }
+      const tenantId = form.tenant_id.trim()
+      if (tenantId) payload.tenant_id = tenantId
     } else {
-      const actorTenantId = (currentUser?.tenant_id || '').trim()
-      if (!actorTenantId) {
-        alert('Your account is not bound to a tenant')
-        return
-      }
-      payload.tenant_id = actorTenantId
+      const ownTenant = (viewer?.tenant_id || '').trim()
+      if (!ownTenant) throw new Error(t('adminUi.accountWithoutTenant'))
+      payload.tenant_id = ownTenant
     }
-
-    setSaving(prev => ({ ...prev, modal: true }))
-    try {
-      const res = await apiFetch('/auth/users', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      })
-      if (!res.ok) { const e = await res.json(); throw new Error(e.detail || 'Create failed') }
-      setShowCreate(false)
-      setCreateForm(emptyCreate())
-      fetchUsers()
-    } catch (err) {
-      alert(`Create failed: ${err.message}`)
-    } finally {
-      setSaving(prev => ({ ...prev, modal: false }))
-    }
+    const res = await apiFetch('/auth/users', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(payload) })
+    if (!res.ok) throw await readApiError(res, actionT('adminUi.userCreateFailed'))
+    setCreating(false)
+    notify({ title: t('adminUi.userCreated'), message: maskBrand(payload.email), variant: 'success' })
+    loadUsers()
   }
 
-  const deleteUser = async (u) => {
-    const id = u.id || u._id
-    if (id === currentUser?.user_id) { alert('Cannot delete yourself'); return }
-    if (!confirm(`Delete user "${u.name}" (${u.email})?`)) return
+  const resetPassword = async (password) => {
+    const res = await apiFetch(`/auth/users/${userId(resetTarget)}/reset-password`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ new_password: password }),
+    })
+    if (!res.ok) throw await readApiError(res, actionT('adminUi.passwordResetFailed'))
+    notify({ title: t('adminUi.passwordReset'), message: t('adminUi.signsInWithTheNewPassword', { value1: maskBrand(resetTarget.email) }), variant: 'success' })
+    setResetTarget(null)
+  }
+
+  const deleteUser = async () => {
+    const user = deleteTarget
+    const id = userId(user)
+    setDeleteTarget(null)
     try {
       const res = await apiFetch(`/auth/users/${id}`, { method: 'DELETE' })
-      if (!res.ok && res.status !== 204) { const e = await res.json(); throw new Error(e.detail || 'Delete failed') }
-      setUsers(prev => prev.filter(x => (x.id || x._id) !== id))
-    } catch (err) {
-      alert(`Delete failed: ${err.message}`)
+      if (!res.ok) throw await readApiError(res, actionT('adminUi.userDeleteFailed'))
+      const index = shown.findIndex((item) => userId(item) === id)
+      const neighbour = shown[index + 1] ?? shown[index - 1]
+      setUsers((current) => current.filter((item) => userId(item) !== id))
+      setSelectedId(null)
+      setFocusId(neighbour ? userId(neighbour) : 'create')
+      notify({ title: t('adminUi.userDeleted'), message: maskBrand(user.email), variant: 'success' })
+    } catch (error) {
+      notify({ title: t('adminUi.userNotDeleted'), message: adminApiDetail(t, error), variant: 'error' })
     }
   }
 
-  const resetPassword = async () => {
-    if (!resetPwForm || resetPwForm.length < 8) { alert('Password must be at least 8 characters'); return }
-    setSaving(prev => ({ ...prev, resetPw: true }))
-    try {
-      const res = await apiFetch(`/auth/users/${showResetPw}/reset-password`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ new_password: resetPwForm }),
-      })
-      if (!res.ok) { const e = await res.json(); throw new Error(e.detail || 'Reset failed') }
-      alert('Password reset successfully')
-      setShowResetPw(null)
-      setResetPwForm('')
-    } catch (err) {
-      alert(`Reset failed: ${err.message}`)
-    } finally {
-      setSaving(prev => ({ ...prev, resetPw: false }))
-    }
+  const openCreate = () => {
+    setFormKey((key) => key + 1)
+    setCreating(true)
   }
 
-  // Filter available roles based on current user's role
-  const availableRoles = ROLES.filter(r => {
-    if (currentUser?.role === 'root') return true
-    const levels = { viewer: 0, developer: 1, tenant_admin: 2, root: 3 }
-    return levels[r] <= (levels[currentUser?.role] || 0)
-  })
+  const openReset = (user) => {
+    setFormKey((key) => key + 1)
+    setResetTarget(user)
+  }
+
+  const retry = () => {
+    setPhase('loading')
+    loadUsers()
+  }
 
   return (
-    <div className="min-h-screen bg-slate-900 text-white">
-      <header className="bg-slate-800 border-b border-slate-700 px-4 py-2 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <span className="text-lg font-semibold">AppFactory</span>
-          <span className="text-slate-500">/</span>
-          <span className="text-sm text-slate-300">User Management</span>
-        </div>
-        <TopNavLinks />
-      </header>
-
-      <main className="max-w-5xl mx-auto px-4 py-6">
-        <div className="flex items-center justify-between mb-4">
-          <h1 className="text-xl font-bold">Users</h1>
-          <div className="flex gap-2">
-            <button onClick={fetchUsers} className="px-3 py-1.5 text-xs bg-slate-700 hover:bg-slate-600 rounded flex items-center gap-1">
-              <RefreshCw className="w-3.5 h-3.5" /> Refresh
-            </button>
-            <button onClick={openCreateModal} className="px-3 py-1.5 text-xs bg-blue-600 hover:bg-blue-500 rounded flex items-center gap-1">
-              <Plus className="w-3.5 h-3.5" /> New User
-            </button>
-          </div>
-        </div>
-
-        {error && <div className="bg-red-900/50 border border-red-700 text-red-200 px-4 py-2 rounded mb-4 text-sm">{error}</div>}
-        {loading && <div className="text-slate-400 text-sm">Loading...</div>}
-
-        {/* Table */}
-        <div className="bg-slate-800 border border-slate-700 rounded-lg overflow-hidden">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-xs text-slate-400 border-b border-slate-700">
-                <th className="text-left px-4 py-2">Email</th>
-                <th className="text-left px-4 py-2">Name</th>
-                <th className="text-left px-4 py-2">Role</th>
-                <th className="text-left px-4 py-2">Tenant</th>
-                <th className="text-center px-4 py-2">Enabled</th>
-                <th className="text-left px-4 py-2">Last Login</th>
-                <th className="text-right px-4 py-2">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {users.map(u => {
-                const id = u.id || u._id
-                const isSelf = id === currentUser?.user_id
-                return (
-                  <tr key={id} className={`border-b border-slate-700/50 hover:bg-slate-750 ${isSelf ? 'bg-slate-800/80' : ''}`}>
-                    <td className="px-4 py-2">
-                      {u.email}
-                      {isSelf && <span className="ml-1 text-xs text-blue-400">(you)</span>}
-                    </td>
-                    <td className="px-4 py-2">{u.name}</td>
-                    <td className="px-4 py-2">
-                      <select
-                        value={u.role}
-                        onChange={e => changeRole(u, e.target.value)}
-                        disabled={saving[id] || isSelf}
-                        className="bg-slate-700 border border-slate-600 rounded px-2 py-0.5 text-xs disabled:opacity-50"
-                      >
-                        {availableRoles.map(r => <option key={r} value={r}>{r}</option>)}
-                      </select>
-                    </td>
-                    <td className="px-4 py-2 text-xs text-slate-400">{u.tenant_id || '—'}</td>
-                    <td className="px-4 py-2 text-center">
-                      <button onClick={() => toggleEnabled(u)} disabled={saving[id] || isSelf} className="inline-flex items-center disabled:opacity-50">
-                        {u.enabled
-                          ? <ToggleRight className="w-5 h-5 text-green-400" />
-                          : <ToggleLeft className="w-5 h-5 text-slate-500" />}
-                      </button>
-                    </td>
-                    <td className="px-4 py-2 text-xs text-slate-400">
-                      {u.last_login ? new Date(u.last_login).toLocaleString() : 'Never'}
-                    </td>
-                    <td className="px-4 py-2 text-right">
-                      <div className="flex items-center justify-end gap-1">
-                        <button
-                          onClick={() => { setShowResetPw(id); setResetPwForm('') }}
-                          className="px-2 py-1 text-xs text-slate-300 hover:text-white"
-                          title="Reset password"
-                        >
-                          <KeyRound className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => deleteUser(u)}
-                          disabled={isSelf}
-                          className="px-2 py-1 text-xs text-red-400 hover:text-red-300 disabled:opacity-30"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                )
-              })}
-              {!loading && users.length === 0 && (
-                <tr><td colSpan={7} className="px-4 py-8 text-center text-slate-500">No users found.</td></tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </main>
-
-      <CreateUserModal
-        show={showCreate}
-        onClose={() => setShowCreate(false)}
-        createForm={createForm}
-        setCreateForm={setCreateForm}
-        availableRoles={availableRoles}
-        isRoot={isRoot}
-        tenants={tenants}
-        saving={saving.modal}
-        onCreate={createUser}
+    <div className="min-h-screen bg-canvas">
+      <PageHeader
+        className="bg-paper"
+        title={t('adminUi.users')}
+        description={t('adminUi.manageUsersAndTheirAccessRights')}
+        toolbar={
+          <>
+            <Button ref={createButton} onClick={openCreate}>
+              <Plus aria-hidden="true" />
+              {t('adminUi.createUser')}
+            </Button>
+            <Button variant="secondary" onClick={loadUsers} disabled={refreshing}>
+              <RefreshCw aria-hidden="true" className={refreshing ? 'animate-spin motion-reduce:animate-none' : undefined} />
+              {t('adminUi.refresh')}
+            </Button>
+          </>
+        }
       />
 
-      {/* Reset Password Modal */}
-      {showResetPw && (
-        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50">
-          <div className="bg-slate-800 border border-slate-700 rounded-lg w-full max-w-sm p-6">
-            <div className="flex items-center justify-between mb-4">
-              <h2 className="text-lg font-semibold">Reset Password</h2>
-              <button onClick={() => setShowResetPw(null)}><X className="w-5 h-5 text-slate-400 hover:text-white" /></button>
-            </div>
-            <label className="block">
-              <span className="text-xs text-slate-400">New Password (min 8 chars)</span>
-              <input type="password" value={resetPwForm} onChange={e => setResetPwForm(e.target.value)}
-                className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1" />
-            </label>
-            <div className="flex justify-end gap-2 mt-5">
-              <button onClick={() => setShowResetPw(null)} className="px-4 py-2 text-xs bg-slate-700 hover:bg-slate-600 rounded">Cancel</button>
-              <button onClick={resetPassword} disabled={saving.resetPw}
-                className="px-4 py-2 text-xs bg-orange-600 hover:bg-orange-500 rounded flex items-center gap-1 disabled:opacity-50">
-                <KeyRound className="w-3.5 h-3.5" /> {saving.resetPw ? 'Resetting...' : 'Reset'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <div className="flex flex-col gap-3 px-4 py-6 sm:px-8">
+        {phase === 'loading' ? (
+          <Panel flush>
+            <LoadingState label={t('adminUi.loadingUsers')} />
+          </Panel>
+        ) : phase === 'failed' ? (
+          <Panel flush>
+            <EmptyState
+              icon={AlertTriangle}
+              title={t('adminUi.usersDidnTLoad')}
+              description={adminApiDetail(t, loadError)}
+              action={
+                <Button variant="secondary" onClick={retry}>
+                  {t('adminUi.tryAgain')}
+                </Button>
+              }
+            />
+          </Panel>
+        ) : users.length === 0 ? (
+          <Panel flush>
+            <EmptyState icon={Users} title={t('adminUi.noUsersYet')} description={t('adminUi.addTheFirstOneWithCreateUser')} />
+          </Panel>
+        ) : (
+          <>
+            <UserFilters value={view} onChange={setView} tenants={isRoot ? tenants : null} />
+            {shown.length === 0 ? (
+              <Panel flush>
+                <EmptyState
+                  icon={Search}
+                  title={t('adminUi.noUsersMatch')}
+                  description={t('adminUi.tryAnotherNameEmailOrIdOr')}
+                  action={
+                    <Button variant="secondary" onClick={() => setView(DEFAULT_VIEW)}>
+                      {t('adminUi.clearSearchAndFilters')}
+                    </Button>
+                  }
+                />
+              </Panel>
+            ) : (
+              <UserCards users={shown} viewer={viewer} tenantNames={tenantNames} selectedId={selectedId} onOpen={(user) => setSelectedId(userId(user))} />
+            )}
+          </>
+        )}
+      </div>
+
+      <UserDetailsSheet
+        key={`details-${selectedId ?? 'none'}`}
+        user={selected}
+        viewer={viewer}
+        isRoot={isRoot}
+        tenants={tenants}
+        onClose={() => setSelectedId(null)}
+        onSave={saveUser}
+        onResetPassword={openReset}
+        onDelete={setDeleteTarget}
+      />
+      <NewUserSheet
+        key={`new-${formKey}`}
+        open={creating}
+        onClose={() => setCreating(false)}
+        roles={creatableRoles(viewer?.role)}
+        isRoot={isRoot}
+        tenants={tenants}
+        ownTenant={viewer?.tenant_id}
+        onCreate={createUser}
+      />
+      <ResetPasswordDialog key={`reset-${formKey}`} user={resetTarget} onClose={() => setResetTarget(null)} onReset={resetPassword} />
+      <DeleteUserDialog user={deleteTarget} onClose={() => setDeleteTarget(null)} onConfirm={deleteUser} />
     </div>
   )
 }

@@ -68,7 +68,24 @@ def _canonical_reasoning_effort(
     """Map a legacy effort to the nearest explicit model contract value."""
     normalized_effort = effort.strip() or None if isinstance(effort, str) else effort
     reasoning = config.reasoning
-    if not config.supports(ModelCapability.REASONING) or not reasoning.effort_configurable:
+    selectable = (
+        config.supports(ModelCapability.REASONING) and reasoning.effort_configurable
+    )
+    allowed = reasoning.allowed_efforts() if selectable else ()
+    if normalized_effort in allowed:
+        return normalized_effort
+    # The agent's connection catalog may accept a level models_cache does not list.
+    if isinstance(normalized_effort, str):
+        raise _migration_error(
+            code="unconfirmed_reasoning_effort",
+            message=(
+                f"Reasoning effort '{normalized_effort}' is not listed for model "
+                f"'{model}' in models_cache; the agent is left unchanged"
+            ),
+            field_name="reasoning_effort",
+            model=model,
+        )
+    if not selectable:
         if reasoning.mandatory:
             raise _migration_error(
                 code="reasoning_effort_required",
@@ -78,9 +95,6 @@ def _canonical_reasoning_effort(
             )
         return None
 
-    allowed = reasoning.allowed_efforts()
-    if normalized_effort in allowed:
-        return normalized_effort
     if reasoning.default_effort in allowed:
         return reasoning.default_effort
     if reasoning.mandatory:

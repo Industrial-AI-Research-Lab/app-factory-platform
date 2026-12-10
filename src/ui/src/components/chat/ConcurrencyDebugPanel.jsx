@@ -1,3 +1,4 @@
+import { useTranslation } from '../../localization/useTranslation'
 /**
  * ConcurrencyDebugPanel
  *
@@ -28,11 +29,12 @@
  */
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { AlertTriangle, Copy, ChevronDown, ChevronRight, Activity } from 'lucide-react'
+import { maskBrand, maskBrandJson } from '../../utils/brand'
 
 function formatAgentName(agentId) {
   if (!agentId) return 'unknown'
   const base = agentId.split('@')[0].replace(/_\d+$/, '')
-  return base.split('_').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ')
+  return maskBrand(base.split('_').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' '))
 }
 
 // Parse the backend "<float>-<seq>" timestamp; fall back to client-side time.
@@ -62,6 +64,7 @@ const STREAMING_TYPES = new Set([
 ])
 
 export default function ConcurrencyDebugPanel({ recentEvents = [], projectId }) {
+  const t = useTranslation()
   // agentStates: agent_id -> {
   //   status: 'thinking' | 'idle',
   //   firstDeltaAt, lastDeltaAt, deltaCount, charCount,
@@ -251,7 +254,7 @@ export default function ConcurrencyDebugPanel({ recentEvents = [], projectId }) 
           data: e?.type?.endsWith('.delta') ? undefined : e?.data,
         })),
     }
-    const json = JSON.stringify(bundle, null, 2)
+    const json = maskBrandJson(bundle)
     try {
       await navigator.clipboard.writeText(json)
     } catch {
@@ -264,9 +267,9 @@ export default function ConcurrencyDebugPanel({ recentEvents = [], projectId }) 
   }
 
   const containerCls = hasUnexpected
-    ? 'border-red-500/60 bg-red-950/30'
-    : 'border-slate-600/60 bg-slate-900/40'
-  const iconCls = hasUnexpected ? 'text-red-400' : 'text-slate-400'
+    ? 'border-danger-line bg-danger-soft'
+    : 'border-hairline bg-mist-soft'
+  const iconCls = hasUnexpected ? 'text-danger' : 'text-ash'
   const HeaderIcon = hasUnexpected ? AlertTriangle : Activity
 
   // Header label: red banner only fires when we're seeing actual orphans /
@@ -283,7 +286,7 @@ export default function ConcurrencyDebugPanel({ recentEvents = [], projectId }) 
     }
     return `Stream debug — ${activeAgents.length} active`
   })()
-  const headerTextCls = hasUnexpected ? 'text-red-300' : 'text-slate-300'
+  const headerTextCls = hasUnexpected ? 'text-danger' : 'text-graphite'
 
   return (
     <div className={`my-2 border rounded-lg ${containerCls} text-xs`}>
@@ -304,11 +307,11 @@ export default function ConcurrencyDebugPanel({ recentEvents = [], projectId }) 
             tabIndex={0}
             onClick={(ev) => { ev.stopPropagation(); copyBundle() }}
             onKeyDown={(ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.stopPropagation(); copyBundle() } }}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 border border-slate-600 text-slate-200 hover:bg-slate-700 cursor-pointer"
-            title="Copy diagnostic bundle (JSON) to clipboard"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-mist border border-hairline text-ink hover:bg-mist-soft cursor-pointer"
+            title={t('projectsUi.concurrencyDebugPanel.copyDiagnosticBundleJsonToClipboard')}
           >
             <Copy className="w-3 h-3" />
-            <span>Copy bundle</span>
+            <span>{t('projectsUi.concurrencyDebugPanel.copyBundle')}</span>
           </span>
           {expanded ? <ChevronDown className={`w-4 h-4 ${iconCls}`} /> : <ChevronRight className={`w-4 h-4 ${iconCls}`} />}
         </div>
@@ -318,19 +321,19 @@ export default function ConcurrencyDebugPanel({ recentEvents = [], projectId }) 
         <div className="px-3 pb-3 space-y-2">
           {activeAgents.length > 0 && (
             <div>
-              <div className="text-slate-400 mb-1">Active streams</div>
+              <div className="text-ash mb-1">{t('projectsUi.concurrencyDebugPanel.activeStreams')}</div>
               <div className="space-y-1">
                 {activeAgents.map(a => (
-                  <div key={a.agent_id} className="font-mono text-slate-200 flex items-center gap-3">
-                    <span className={activeIsUnexpected ? 'text-red-300' : 'text-emerald-300'}>●</span>
+                  <div key={a.agent_id} className="font-mono text-ink flex items-center gap-3">
+                    <span className={activeIsUnexpected ? 'text-danger' : 'text-success'}>●</span>
                     <span>{formatAgentName(a.agent_id)}</span>
-                    <span className="text-slate-500">phase={String(a.phase ?? 'null')}</span>
-                    <span className="text-slate-500">deltas={a.deltaCount ?? 0}</span>
-                    <span className="text-slate-500">chars={a.charCount ?? 0}</span>
+                    <span className="text-ash">phase={maskBrand(String(a.phase ?? 'null'))}</span>
+                    <span className="text-ash">deltas={a.deltaCount ?? 0}</span>
+                    <span className="text-ash">chars={a.charCount ?? 0}</span>
                     {a.firstDeltaAt && (
-                      <span className="text-slate-500">elapsed={((Date.now() - a.firstDeltaAt) / 1000).toFixed(1)}s</span>
+                      <span className="text-ash">elapsed={((Date.now() - a.firstDeltaAt) / 1000).toFixed(1)}s</span>
                     )}
-                    <span className="text-slate-600">{a.agent_id}</span>
+                    <span className="text-ash">{maskBrand(a.agent_id)}</span>
                   </div>
                 ))}
               </div>
@@ -339,20 +342,20 @@ export default function ConcurrencyDebugPanel({ recentEvents = [], projectId }) 
 
           {backendWarnings.length > 0 && (
             <div>
-              <div className={`mb-1 ${unexpectedBackendWarnings.length ? 'text-red-300' : 'text-slate-400'}`}>
+              <div className={`mb-1 ${unexpectedBackendWarnings.length ? 'text-danger' : 'text-ash'}`}>
                 Backend concurrency events ({backendWarnings.length}
                 {unexpectedBackendWarnings.length > 0 ? `, ${unexpectedBackendWarnings.length} unexpected` : ''})
               </div>
               <div className="space-y-1 max-h-32 overflow-y-auto">
                 {backendWarnings.slice(-10).map((w, i) => (
-                  <div key={i} className="font-mono text-slate-300">
-                    <span className={`mr-2 px-1 rounded text-[10px] ${w.expected ? 'bg-slate-700 text-slate-300' : 'bg-red-900 text-red-200'}`}>
-                      {w.expected ? 'expected' : 'unexpected'}
+                  <div key={i} className="font-mono text-graphite">
+                    <span className={`mr-2 px-1 rounded text-xs ${w.expected ? 'bg-mist text-graphite' : 'bg-danger-soft text-danger'}`}>
+                      {w.expected ? t('projectsUi.concurrencyDebugPanel.expected') : t('projectsUi.concurrencyDebugPanel.unexpected')}
                     </span>
-                    <span className="text-slate-500">{w.at}</span>{' '}
+                    <span className="text-ash">{w.at}</span>{' '}
                     <span>active_count={w.data?.active_count}</span>{' '}
-                    <span>new={formatAgentName(w.data?.new_stream?.agent_id)} ({w.data?.new_stream?.phase ?? 'null'})</span>{' '}
-                    <span className="text-slate-500">existing={(w.data?.existing_streams || []).map(s => `${formatAgentName(s.agent_id)}/${s.phase ?? 'null'}`).join(', ')}</span>
+                    <span>new={formatAgentName(w.data?.new_stream?.agent_id)} ({maskBrand(String(w.data?.new_stream?.phase ?? 'null'))})</span>{' '}
+                    <span className="text-ash">existing={maskBrand((w.data?.existing_streams || []).map(s => `${formatAgentName(s.agent_id)}/${s.phase ?? 'null'}`).join(', '))}</span>
                   </div>
                 ))}
               </div>
@@ -361,28 +364,27 @@ export default function ConcurrencyDebugPanel({ recentEvents = [], projectId }) 
 
           {incidents.length > 0 && (
             <div>
-              <div className={`mb-1 ${unexpectedIncidents.length ? 'text-red-300' : 'text-slate-400'}`}>
+              <div className={`mb-1 ${unexpectedIncidents.length ? 'text-danger' : 'text-ash'}`}>
                 UI-detected overlap incidents ({incidents.length}
                 {unexpectedIncidents.length > 0 ? `, ${unexpectedIncidents.length} unexpected` : ''})
               </div>
               <div className="space-y-1 max-h-32 overflow-y-auto">
                 {incidents.slice(-10).map((inc, i) => (
-                  <div key={i} className="font-mono text-slate-300">
-                    <span className={`mr-2 px-1 rounded text-[10px] ${inc.expected ? 'bg-slate-700 text-slate-300' : 'bg-red-900 text-red-200'}`}>
-                      {inc.expected ? 'expected' : 'unexpected'}
+                  <div key={i} className="font-mono text-graphite">
+                    <span className={`mr-2 px-1 rounded text-xs ${inc.expected ? 'bg-mist text-graphite' : 'bg-danger-soft text-danger'}`}>
+                      {inc.expected ? t('projectsUi.concurrencyDebugPanel.expected') : t('projectsUi.concurrencyDebugPanel.unexpected')}
                     </span>
-                    <span className="text-slate-500">{inc.at}</span>{' '}
-                    <span>agents={inc.active_agents.map(a => `${formatAgentName(a.agent_id)}/${a.phase ?? 'null'}`).join(', ')}</span>{' '}
-                    <span className="text-slate-500">triggered_by={formatAgentName(inc.triggered_by?.agent_id)}</span>
+                    <span className="text-ash">{inc.at}</span>{' '}
+                    <span>agents={maskBrand(inc.active_agents.map(a => `${formatAgentName(a.agent_id)}/${a.phase ?? 'null'}`).join(', '))}</span>{' '}
+                    <span className="text-ash">triggered_by={formatAgentName(inc.triggered_by?.agent_id)}</span>
                   </div>
                 ))}
               </div>
             </div>
           )}
 
-          <div className="text-[10px] text-slate-500 italic">
-            Hit "Copy bundle" while the issue is visible, then paste the JSON back to the developer.
-            Bundle includes UI state, last 200 streaming-event headers, backend warnings, and detected incidents.
+          <div className="text-xs text-ash italic">
+            {t('projectsUi.concurrencyDebugPanel.hitCopyBundleWhileTheIssueIsVisibleThenPaste')}
           </div>
         </div>
       )}

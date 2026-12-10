@@ -10,11 +10,18 @@ import os
 import math
 
 from api.deps import get_storage
+from api.auth.tenant_context import TenantContext, get_tenant_context
 from llm.model_catalog import (
     apply_system_price_limit,
     build_catalog_page,
     normalize_openrouter_model,
+    model_reasoning_support,
 )
+from llm.catalog_settings import openrouter_catalog_enabled
+from llm.model_pricing import resolve_price
+from llm.bifrost_endpoint import connection_catalog_source_is_current
+from llm.connection_profile import reset_connection_profile, set_connection_profile
+from llm.connection_resolver import ConnectionResolutionError, resolve_connection_profile
 
 router = APIRouter(tags=["settings"], dependencies=[Depends(require_auth)])
 logger = logging.getLogger(__name__)
@@ -42,6 +49,7 @@ ALLOWED_QUERY_PARAMS = {
     "sort_dir",
     "offset",
     "limit",
+    "tenant_id",
 }
 
 
@@ -69,6 +77,7 @@ def _build_models_response(
     )
     response = {
         **page,
+        "source": source,
         "updated_at": _updated_at_iso(updated_at),
         "cached": cached,
         "stale": stale,
@@ -97,6 +106,126 @@ def _build_models_response(
     return response
 
 
+async def _tenant_connection_models(storage, tenant_id: str) -> list[dict] | None:
+    store = getattr(storage, "tenant_llm_connection_store", None)
+    if store is None:
+        return None
+    connections = await store.list_connections(tenant_id, enabled=True)
+    if not connections:
+        return None
+    models: dict[str, dict] = {}
+    has_active_catalog = any(
+        connection.get("active_catalog_generation") is not None
+        and connection_catalog_source_is_current(connection)
+        for connection in connections
+    )
+    reference_enabled = openrouter_catalog_enabled()
+    for connection in connections:
+        if connection.get("catalog_stale") or not connection_catalog_source_is_current(connection):
+            continue
+        for row in await store.get_active_catalog(tenant_id, connection["slug"]):
+            canonical_id = row.get("canonical_model_id")
+            if not canonical_id or row.get("match_method") == "unmatched" or canonical_id in models:
+                continue
+            manual = connection.get("manual_prices", {}).get(row.get("native_model_id"), {})
+            input_price = resolve_price(
+                manual_price=manual.get("input"),
+                provider_price=row.get("provider_input_price"),
+                openrouter_ref_price=row.get("openrouter_ref_input_price"),
+                openrouter_reference_enabled=reference_enabled,
+            )
+            output_price = resolve_price(
+                manual_price=manual.get("output"),
+                provider_price=row.get("provider_output_price"),
+                openrouter_ref_price=row.get("openrouter_ref_output_price"),
+                openrouter_reference_enabled=reference_enabled,
+            )
+            raw_capabilities = row.get("capabilities")
+            supported_parameters = (
+                raw_capabilities if isinstance(raw_capabilities, list)
+                else [name for name, supported in raw_capabilities.items() if supported is True]
+                if isinstance(raw_capabilities, dict) else []
+            )
+            model = {
+                "id": canonical_id,
+                "native_model_id": row.get("native_model_id"),
+                "name": row.get("name") or canonical_id,
+                "provider": canonical_id.split("/", 1)[0],
+                "connection_slug": connection["slug"],
+                "context_length": row.get("context_length"),
+                "input_price": input_price.amount,
+                "output_price": output_price.amount,
+                "input_price_source": input_price.source,
+                "output_price_source": output_price.source,
+                "supported_parameters": supported_parameters,
+                "capabilities": raw_capabilities,
+                "reasoning": row.get("reasoning"),
+                "is_reasoning": model_reasoning_support(row),
+            }
+            models[canonical_id] = model
+    return list(models.values()) if has_active_catalog else None
+
+
+async def _system_connection_models(storage) -> list[dict] | None:
+    store = getattr(storage, "tenant_llm_connection_store", None)
+    status_doc = await storage.db.system_info.find_one({"_id": "llm_system_catalog"})
+    generation = status_doc.get("active_catalog_generation") if status_doc else None
+    if not store or not generation:
+        return None
+    if status_doc.get("catalog_stale"):
+        return []
+    rows = await store.get_catalog_generation("__system__", "system", generation)
+    models = []
+    reference_enabled = openrouter_catalog_enabled()
+    for row in rows:
+        canonical_id = row.get("canonical_model_id")
+        if not canonical_id or row.get("match_method") == "unmatched":
+            continue
+        input_price = resolve_price(
+            provider_price=row.get("provider_input_price"),
+            openrouter_ref_price=row.get("openrouter_ref_input_price"),
+            openrouter_reference_enabled=reference_enabled,
+        )
+        output_price = resolve_price(
+            provider_price=row.get("provider_output_price"),
+            openrouter_ref_price=row.get("openrouter_ref_output_price"),
+            openrouter_reference_enabled=reference_enabled,
+        )
+        raw_capabilities = row.get("capabilities")
+        supported_parameters = (
+            raw_capabilities if isinstance(raw_capabilities, list)
+            else [name for name, supported in raw_capabilities.items() if supported is True]
+            if isinstance(raw_capabilities, dict) else []
+        )
+        models.append({
+            "id": canonical_id,
+            "native_model_id": row.get("native_model_id"),
+            "name": row.get("name") or canonical_id,
+            "provider": canonical_id.split("/", 1)[0],
+            "connection_slug": "system",
+            "context_length": row.get("context_length"),
+            "input_price": input_price.amount,
+            "output_price": output_price.amount,
+            "input_price_source": input_price.source,
+            "output_price_source": output_price.source,
+            "supported_parameters": supported_parameters,
+            "capabilities": raw_capabilities,
+            "reasoning": row.get("reasoning"),
+            "is_reasoning": model_reasoning_support(row),
+        })
+    return models
+
+
+async def _refresh_system_catalog(storage) -> dict:
+    from llm.system_catalog_sync import sync_system_catalog
+
+    try:
+        return await sync_system_catalog(storage)
+    except Exception as exc:
+        logger.warning("[LLM_CATALOG] tenant=__system__ action=refresh status=error type=%s", type(exc).__name__)
+        return {"status": "error"}
+
+
 @router.get("/api/settings/models")
 async def list_models(
     request: Request,
@@ -114,7 +243,19 @@ async def list_models(
     sort_dir: str = "asc",
     offset: Optional[str] = Query(default=None),
     limit: Optional[str] = Query(default=None),
+    tenant_id: Optional[str] = Query(default=None),
+    tenant_ctx: TenantContext = Depends(get_tenant_context),
 ):
+    if force_refresh and not tenant_ctx.is_root:
+        logger.warning(
+            "[MODELS] tenant_id=%s role=%s action=refresh — root role required",
+            tenant_ctx.tenant_id,
+            tenant_ctx.role,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Only root can refresh the OpenRouter reference catalog",
+        )
     unknown = set(request.query_params.keys()) - ALLOWED_QUERY_PARAMS
     if unknown:
         raise HTTPException(
@@ -233,6 +374,17 @@ async def list_models(
         logger.error("[MODELS] source=none — storage is not initialized")
         raise HTTPException(status_code=500, detail="Storage not initialized")
 
+    catalog_tenant_id = tenant_ctx.tenant_id
+    if tenant_id is not None:
+        catalog_tenant_id = tenant_id.strip()
+        if not catalog_tenant_id:
+            raise HTTPException(status_code=422, detail="tenant_id must be non-empty")
+        if catalog_tenant_id != tenant_ctx.tenant_id and not tenant_ctx.is_root:
+            raise HTTPException(
+                status_code=403,
+                detail="Only root can list models for another tenant",
+            )
+
     query = {
         "q": q,
         "provider": provider,
@@ -249,7 +401,26 @@ async def list_models(
         "limit": limit_int,
     }
 
-    cache_doc = await storage.db.system_info.find_one({"_id": "models_cache"})
+    tenant_models = await _tenant_connection_models(storage, catalog_tenant_id)
+    if tenant_models is not None:
+        return _build_models_response(
+            tenant_models, query=query, updated_at=None, cached=True, stale=False,
+            source="tenant_connections",
+        )
+    system_models = await _system_connection_models(storage)
+    if system_models is not None:
+        return _build_models_response(
+            system_models, query=query, updated_at=None, cached=True, stale=False,
+            source="system_connection",
+        )
+
+    reference_enabled = openrouter_catalog_enabled()
+    cache_doc = await storage.db.system_info.find_one({"_id": "models_cache"}) if reference_enabled else None
+    if not reference_enabled:
+        return _build_models_response(
+            [], query=query, updated_at=None, cached=False, stale=False,
+            source="disabled", message="OpenRouter reference catalog is disabled.",
+        )
     cache_valid = False
     if cache_doc:
         last_updated = cache_doc.get("updated_at")
@@ -302,6 +473,7 @@ async def list_models(
             },
             upsert=True,
         )
+        system_catalog = await _refresh_system_catalog(storage)
         return _build_models_response(
             models,
             query=query,
@@ -309,6 +481,7 @@ async def list_models(
             cached=False,
             stale=False,
             source="openrouter",
+            message=f"System connection catalog: {system_catalog.get('status')}",
         )
     except Exception as e:
         logger.exception(
@@ -329,7 +502,7 @@ async def list_models(
 
 
 @router.post(
-    "/api/settings/models/refresh", dependencies=[Depends(require_role("tenant_admin"))]
+    "/api/settings/models/refresh", dependencies=[Depends(require_role("root"))]
 )
 async def refresh_models(force: bool = False):
     """
@@ -341,6 +514,8 @@ async def refresh_models(force: bool = False):
     storage = get_storage()
     if not storage:
         raise HTTPException(status_code=500, detail="Storage not initialized")
+    if not openrouter_catalog_enabled():
+        raise HTTPException(status_code=503, detail={"code": "catalog_disabled", "message": "OpenRouter reference catalog is disabled"})
 
     # Check if we're within rate limit (skip if force=true)
     if not force:
@@ -401,6 +576,7 @@ async def refresh_models(force: bool = False):
             "max_price_filter": MAX_PRICE_PER_MILLION
             if MAX_PRICE_PER_MILLION < 100
             else None,
+            "system_catalog": await _refresh_system_catalog(storage),
         }
     except Exception as e:
         logger.exception(
@@ -410,11 +586,41 @@ async def refresh_models(force: bool = False):
         raise HTTPException(status_code=502, detail=f"Failed to fetch models: {e}")
 
 
+@router.get("/api/settings/system-llm-catalog", dependencies=[Depends(require_role("tenant_admin"))])
+async def get_system_llm_catalog_status():
+    storage = get_storage()
+    if not storage:
+        raise HTTPException(status_code=500, detail="Storage not initialized")
+    status_doc = await storage.db.system_info.find_one({"_id": "llm_system_catalog"}) or {}
+    return {
+        "catalog_status": status_doc.get("catalog_status", "idle"),
+        "catalog_error": status_doc.get("catalog_error"),
+        "catalog_stale": status_doc.get("catalog_stale", False),
+        "catalog_updated_at": _updated_at_iso(status_doc.get("catalog_updated_at")),
+        "catalog_model_count": status_doc.get("catalog_model_count", 0),
+        "active_catalog_generation": status_doc.get("active_catalog_generation"),
+    }
+
+
+@router.post("/api/settings/system-llm-catalog/refresh", dependencies=[Depends(require_role("tenant_admin"))])
+async def refresh_system_llm_catalog():
+    storage = get_storage()
+    if not storage:
+        raise HTTPException(status_code=500, detail="Storage not initialized")
+    result = await _refresh_system_catalog(storage)
+    if result.get("status") != "ready":
+        raise HTTPException(status_code=502, detail={"code": "catalog_sync_failed", "result": result})
+    return result
+
+
 # Keep this route last among GET /api/settings/models/* — the :path converter
 # swallows any sub-path, so a GET route declared below it would never be reached
 # and would silently answer "model not found" instead.
 @router.get("/api/settings/models/{model_id:path}")
-async def get_model_by_id(model_id: str):
+async def get_model_by_id(
+    model_id: str,
+    tenant_ctx: TenantContext = Depends(get_tenant_context),
+):
     """Return one visible catalog model by its catalog or legacy bare ID."""
     from llm.agent_model_params import (
         ModelConfigResolutionError,
@@ -429,6 +635,27 @@ async def get_model_by_id(model_id: str):
             model_id,
         )
         raise HTTPException(status_code=500, detail="Storage not initialized")
+
+    tenant_models = await _tenant_connection_models(storage, tenant_ctx.tenant_id)
+    if tenant_models is not None:
+        model = next(
+            (item for item in tenant_models if model_id in (item["id"], item.get("native_model_id"))),
+            None,
+        )
+        visible = apply_system_price_limit([model] if model else [], MAX_PRICE_PER_MILLION)
+        if not visible:
+            raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
+        return visible[0]
+    system_models = await _system_connection_models(storage)
+    if system_models is not None:
+        model = next(
+            (item for item in system_models if model_id in (item["id"], item.get("native_model_id"))),
+            None,
+        )
+        visible = apply_system_price_limit([model] if model else [], MAX_PRICE_PER_MILLION)
+        if not visible:
+            raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
+        return visible[0]
 
     # Most agent configs store a bare model name ("gpt-5-mini") while the catalog
     # is keyed by the full id ("openai/gpt-5-mini"). Resolve through the same
@@ -476,6 +703,17 @@ async def get_model_by_id(model_id: str):
     return visible[0]
 
 
+@router.get("/api/settings/upload-limits")
+async def get_upload_limits():
+    from storage.file_upload_validation import load_limits
+
+    limits = load_limits()
+    return {
+        "max_files": limits.max_files,
+        "max_bytes": limits.max_bytes,
+    }
+
+
 @router.get("/api/settings/default-model")
 async def get_default_model():
     """Get the default model setting."""
@@ -497,7 +735,7 @@ async def get_default_model():
 
 
 @router.put(
-    "/api/settings/default-model", dependencies=[Depends(require_role("tenant_admin"))]
+    "/api/settings/default-model", dependencies=[Depends(require_role("root"))]
 )
 async def set_default_model(model_id: str, model_name: Optional[str] = None):
     """Set the default model for new projects."""
@@ -529,7 +767,12 @@ async def set_default_model(model_id: str, model_name: Optional[str] = None):
 @router.post(
     "/api/settings/test-model", dependencies=[Depends(require_role("tenant_admin"))]
 )
-async def test_model(model_id: str, reasoning: bool = False, effort: str = "medium"):
+async def test_model(
+    model_id: str,
+    reasoning: bool = False,
+    effort: str = "medium",
+    tenant_ctx: TenantContext = Depends(get_tenant_context),
+):
     """Test a model by sending a simple message and measuring latency.
 
     Args:
@@ -540,7 +783,15 @@ async def test_model(model_id: str, reasoning: bool = False, effort: str = "medi
     import time
     from llm.client import LLMClient
 
-    llm = LLMClient(model_config_storage=get_storage())
+    storage = get_storage()
+    try:
+        profile, native_model_id, _ = await resolve_connection_profile(
+            storage, tenant_ctx.tenant_id, model_id=model_id
+        )
+    except ConnectionResolutionError as exc:
+        raise HTTPException(status_code=422, detail={"code": exc.code, "message": exc.message}) from exc
+    llm = LLMClient(model_config_storage=storage)
+    profile_token = set_connection_profile(profile)
     start_time = time.time()
 
     try:
@@ -555,7 +806,7 @@ async def test_model(model_id: str, reasoning: bool = False, effort: str = "medi
                     "content": "Say 'Hello! Model test successful.' in exactly those words.",
                 },
             ],
-            model=model_id,
+            model=native_model_id or model_id,
             temperature=0,
             max_tokens=100 if reasoning else 50,
             reasoning_effort=effort if reasoning else None,
@@ -592,6 +843,9 @@ async def test_model(model_id: str, reasoning: bool = False, effort: str = "medi
             "error": str(e),
             "latency_ms": latency_ms,
         }
+    finally:
+        reset_connection_profile(profile_token)
+        await llm.close()
 
 
 @router.get("/api/settings/model-config/{model_id:path}")

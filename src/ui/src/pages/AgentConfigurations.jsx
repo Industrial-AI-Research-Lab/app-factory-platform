@@ -1,10 +1,10 @@
-import { useEffect, useState, useCallback, useRef } from 'react'
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react'
+import { maskBrand } from '../utils/brand'
 import { Link } from 'react-router-dom'
 import { Plus, Save, Trash2, RefreshCw, ChevronDown, ChevronRight, RotateCcw, ExternalLink, Copy } from 'lucide-react'
-import TopNavLinks from '../components/TopNavLinks'
 import ChipInput from '../components/ChipInput'
 import InlineImportJson from '../components/InlineImportJson'
-import { apiFetch, formatApiDetail } from '../utils_api'
+import { apiFetch, readApiError } from '../utils_api'
 import useAuth from '../hooks/useAuth'
 import usePreselectEntity from '../hooks/usePreselectEntity'
 import { SYSTEM_TENANT_ID, buildDelegationTargetSuggestions } from './agentDelegationTargets'
@@ -20,17 +20,40 @@ import {
   updateAgentNameByKey,
 } from './agentConfigurationState'
 import {
+  AGENT_CATEGORY_UNASSIGNED,
+  activeAgentCategoryFilter,
+  agentCategoryFilterOptions,
+  agentCategorySuggestions,
+  buildAgentListRows,
+  omitUnchangedCategory,
+  savedListFields,
+} from './agentCategories'
+import {
   entityDescriptionsForForm,
   entityDescriptionsForSave,
   entityShortDescription,
   SHORT_DESCRIPTION_MAX_LEN,
 } from '../utils/entity_descriptions'
+import { useTranslation } from '../localization/useTranslation'
+import { useLocaleFormat } from '../localization/useLocaleFormat'
+import { adminApiDetail, agentCardName, agentDeletePrompt, agentReloadedNotice, agentUsageText } from '../localization/adminEntityCopy'
 
 const AGENT_CLASSES = ['GenericAgent']
-const AGENT_TYPES = [
-  'generic', 'requirements_gatherer', 'requirements_validator', 'planner',
-  'coding', 'qa', 'integration', 'critic', 'requirements_finalizer', 'orchestrator',
-]
+const AGENT_TYPE_LABELS = {
+  generic: 'adminUi.agentTypeGeneric',
+  requirements_gatherer: 'adminUi.agentTypeGatherer',
+  requirements_validator: 'adminUi.agentTypeValidator',
+  planner: 'adminUi.agentTypePlanner',
+  coding: 'adminUi.agentTypeCoding',
+  qa: 'adminUi.agentTypeQa',
+  integration: 'adminUi.agentTypeIntegration',
+  critic: 'adminUi.agentTypeCritic',
+  requirements_finalizer: 'adminUi.agentTypeFinalizer',
+  orchestrator: 'adminUi.agentTypeOrchestrator',
+}
+const AGENT_TYPES = Object.keys(AGENT_TYPE_LABELS)
+
+const agentTypeLabel = (t, type) => Object.hasOwn(AGENT_TYPE_LABELS, type) ? t(AGENT_TYPE_LABELS[type]) : maskBrand(type)
 
 /** MCP public ids use ``server.tool`` (see mcp_tool_ids.parse_mcp_public_tool_id). */
 const isMcpPublicToolId = (tid) => {
@@ -55,6 +78,7 @@ const emptyAgent = () => ({
   description: '',
   short_description: '',
   long_description: '',
+  category: '',
   agent_class: 'GenericAgent',
   model: 'gpt-5-mini',
   temperature: null,
@@ -79,6 +103,8 @@ const emptyAgent = () => ({
 // AgentConfigurations
 // ─────────────────────────────────────────────────────────────────────────────
 export default function AgentConfigurations() {
+  const t = useTranslation()
+  const { formatNumber } = useLocaleFormat()
   const { user: currentUser } = useAuth()
   const isRoot = currentUser?.role === 'root'
   const [agents, setAgents] = useState([])
@@ -91,6 +117,10 @@ export default function AgentConfigurations() {
   const [error, setError] = useState(null)
   const [saving, setSaving] = useState({})
   const [expandedIds, setExpandedIds] = useState(new Set())
+  const [fetchedCategories, setFetchedCategories] = useState([])
+  const [searchQuery, setSearchQuery] = useState('')
+  const [categoryFilter, setCategoryFilter] = useState('')
+  const [collapsedCategories, setCollapsedCategories] = useState(new Set())
   const agentFetchGenerationRef = useRef(0)
   const agentStateGenerationRef = useRef(0)
   const activeAgentWritesRef = useRef(0)
@@ -102,17 +132,20 @@ export default function AgentConfigurations() {
     setError(null)
     try {
       // Модели больше не грузим здесь — каждый ModelPicker делает это сам
-      const [agentsRes, toolsRes, mcpToolsRes, wfRes, a2aRes] = await Promise.all([
+      const [agentsRes, toolsRes, mcpToolsRes, wfRes, a2aRes, categoriesRes] = await Promise.all([
         apiFetch('/configurations/agents/'),
         apiFetch('/configurations/tools/'),
         apiFetch('/configurations/mcp-tools/'),
-        apiFetch('/configurations/workflows/'),
+        // Root's default workflow list holds only __root__; phase suggestions need every tenant's.
+        apiFetch(isRoot ? '/configurations/workflows/?all_tenants=true' : '/configurations/workflows/'),
         apiFetch('/configurations/a2a/?include_disabled=false'),
+        apiFetch('/configurations/agents/categories'),
       ])
       const agentsData = await agentsRes.json()
       const builtinTools = toolsRes.ok ? await toolsRes.json() : []
       const mcpToolDocs = mcpToolsRes.ok ? await mcpToolsRes.json() : []
       const a2aData = a2aRes.ok ? await a2aRes.json() : []
+      const categoriesData = categoriesRes.ok ? await categoriesRes.json() : {}
       // Builtin allow-lists store and the runtime matches the wire `name`
       // (tools.yaml slug) — `_id` is opaque storage identity since the
       // UUIDv7 migration. MCP docs below are different: their serializer
@@ -141,11 +174,15 @@ export default function AgentConfigurations() {
             allowed_mcp_tools = [...new Set([...allowed_mcp_tools, ...strayMcp])]
           }
         }
-        return {
+        const formAgent = {
           ...a,
           ...entityDescriptionsForForm(a),
           allowed_tools,
           allowed_mcp_tools,
+        }
+        return {
+          ...formAgent,
+          ...savedListFields(formAgent),
           _isNew: false,
           _dirty: false,
           _editRevision: 0,
@@ -164,6 +201,7 @@ export default function AgentConfigurations() {
       setTools(builtinIds)
       setMcpTools(mcpIds)
       setA2aServers(Array.isArray(a2aData) ? a2aData : [])
+      setFetchedCategories(Array.isArray(categoriesData.items) ? categoriesData.items : [])
       // Workflows are fetched here only for phase suggestions; usage comes from agents API.
       const phaseSet = new Set()
       for (const wf of wfData) {
@@ -182,9 +220,35 @@ export default function AgentConfigurations() {
         setLoading(false)
       }
     }
-  }, [])
+  }, [isRoot])
 
   useEffect(() => { fetchAll() }, [fetchAll, currentUser?.tenant_id, currentUser?.role])
+
+  const categoryFilterOptions = useMemo(() => agentCategoryFilterOptions(agents), [agents])
+  const activeCategoryFilter = activeAgentCategoryFilter(categoryFilterOptions, categoryFilter)
+  // A filter whose category vanished must be dropped, not just hidden: kept, it would
+  // re-engage on its own the moment an agent is saved under that category again.
+  if (categoryFilter !== activeCategoryFilter) setCategoryFilter('')
+  const categorySuggestions = useMemo(
+    () => agentCategorySuggestions(agents, fetchedCategories),
+    [agents, fetchedCategories],
+  )
+  const listRows = useMemo(
+    () => buildAgentListRows(agents, {
+      search: searchQuery,
+      category: activeCategoryFilter,
+      collapsed: collapsedCategories,
+    }),
+    [agents, searchQuery, activeCategoryFilter, collapsedCategories],
+  )
+
+  const toggleCategoryCollapsed = (key) => {
+    setCollapsedCategories(prev => {
+      const next = new Set(prev)
+      next.has(key) ? next.delete(key) : next.add(key)
+      return next
+    })
+  }
 
   const toggleExpand = (id) => {
     setExpandedIds(prev => {
@@ -238,18 +302,20 @@ export default function AgentConfigurations() {
     agentStateGenerationRef.current += 1
     setSaving(prev => ({ ...prev, [agentKey]: true }))
     try {
-      const body = {
+      const body = omitUnchangedCategory({
         ...agent,
         ...entityDescriptionsForSave(agent),
         allowed_tools: [...(agent.allowed_tools || [])],
         allowed_mcp_tools: [...(agent.allowed_mcp_tools || [])],
-      }
+      }, agent)
       delete body._isNew
       delete body._dirty
       delete body._expanded
       delete body._key
       delete body._editRevision
       delete body._autoId
+      delete body._savedCategory
+      delete body._savedSearchValues
       delete body.workflow_usage
       delete body.workflow_usage_count
 
@@ -276,15 +342,12 @@ export default function AgentConfigurations() {
       }
 
       if (!res.ok) {
-        const err = await res.json()
-        throw new Error(formatApiDetail(err.detail || err))
+        throw await readApiError(res)
       }
 
       const saved = await res.json()
-      const normalizedSaved = {
-        ...saved,
-        ...entityDescriptionsForForm(saved),
-      }
+      const formSaved = { ...saved, ...entityDescriptionsForForm(saved) }
+      const normalizedSaved = { ...formSaved, ...savedListFields(formSaved) }
       setAgents(prev => reconcileSavedAgentByKey(
         prev,
         agentKey,
@@ -302,7 +365,7 @@ export default function AgentConfigurations() {
         } catch (_) { /* reload is best-effort */ }
       }
     } catch (err) {
-      alert(`Save failed: ${err.message}`)
+      alert(t('adminUi.saveFailed', { value1: adminApiDetail(t, err) }))
     } finally {
       activeAgentWritesRef.current -= 1
       agentStateGenerationRef.current += 1
@@ -320,13 +383,7 @@ export default function AgentConfigurations() {
       return
     }
     const usedIn = (agent.workflow_usage || []).map(workflowUsageLabel).filter(Boolean)
-    const usageCount = typeof agent.workflow_usage_count === 'number'
-      ? agent.workflow_usage_count
-      : usedIn.length
-    const usageWarning = usageCount > 0
-      ? `\n\n⚠️ This agent is used in ${usageCount} workflow(s): ${usedIn.join(', ')}`
-      : ''
-    if (!confirm(`Delete agent "${agent.name || agent.id}"?${usageWarning}`)) return
+    if (!confirm(agentDeletePrompt(t, agent, usedIn))) return
     const deleteStatusKey = `delete:${agentKey}`
     activeAgentWritesRef.current += 1
     agentStateGenerationRef.current += 1
@@ -337,12 +394,11 @@ export default function AgentConfigurations() {
         { method: 'DELETE' },
       )
       if (!res.ok && res.status !== 204) {
-        const err = await res.json()
-        throw new Error(err.detail || 'Delete failed')
+        throw await readApiError(res)
       }
       setAgents(prev => removeAgentByKey(prev, agentKey))
     } catch (err) {
-      alert(`Delete failed: ${err.message}`)
+      alert(t('adminUi.deleteFailed', { value1: adminApiDetail(t, err) }))
     } finally {
       activeAgentWritesRef.current -= 1
       agentStateGenerationRef.current += 1
@@ -362,13 +418,12 @@ export default function AgentConfigurations() {
         { method: 'POST' },
       )
       if (!res.ok) {
-        const err = await res.json()
-        throw new Error(err.detail || 'Reload failed')
+        throw await readApiError(res)
       }
       const data = await res.json()
-      alert(`Agent "${agent.id}" reloaded (replaced=${data.replaced})`)
+      alert(agentReloadedNotice(t, agent, data.replaced))
     } catch (err) {
-      alert(`Reload failed: ${err.message}`)
+      alert(t('adminUi.reloadFailed', { value1: adminApiDetail(t, err) }))
     } finally {
       setSaving(prev => ({ ...prev, [reloadStatusKey]: false }))
     }
@@ -400,38 +455,63 @@ export default function AgentConfigurations() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-900 text-white">
-      {/* Header */}
-      <header className="bg-slate-800 border-b border-slate-700 px-4 py-2 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <span className="text-lg font-semibold">AppFactory</span>
-          <span className="text-slate-500">/</span>
-          <span className="text-sm text-slate-300">Agent Configurations</span>
-        </div>
-        <TopNavLinks />
-      </header>
+    <div className="min-h-screen bg-canvas text-ink">
 
       <main className="max-w-5xl mx-auto px-4 py-6">
         {/* Toolbar */}
         <div className="flex items-center justify-between mb-4">
-          <h1 className="text-xl font-bold">Agents</h1>
+          <h1 className="text-xl font-bold">{t('adminUi.agents')}</h1>
           <div className="flex gap-2">
-            <button onClick={fetchAll} className="px-3 py-1.5 text-xs bg-slate-700 hover:bg-slate-600 rounded flex items-center gap-1">
-              <RefreshCw className="w-3.5 h-3.5" /> Refresh
+            <button onClick={fetchAll} className="px-3 py-1.5 text-xs bg-paper border border-hairline hover:bg-mist-soft rounded flex items-center gap-1">
+              <RefreshCw className="w-3.5 h-3.5" /> {t('adminUi.refresh')}
             </button>
             <InlineImportJson kind="agents" onImported={fetchAll} />
-            <button onClick={addAgent} className="px-3 py-1.5 text-xs bg-blue-600 hover:bg-blue-500 rounded flex items-center gap-1">
-              <Plus className="w-3.5 h-3.5" /> New Agent
+            <button onClick={addAgent} className="px-3 py-1.5 text-xs bg-action text-action-fg hover:bg-action-hover rounded flex items-center gap-1">
+              <Plus className="w-3.5 h-3.5" /> {t('adminUi.newAgent')}
             </button>
           </div>
         </div>
 
-        {error && <div className="bg-red-900/50 border border-red-700 text-red-200 px-4 py-2 rounded mb-4 text-sm">{error}</div>}
-        {loading && <div className="text-slate-400 text-sm">Loading...</div>}
+        {agents.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 mb-4">
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              placeholder={t('adminUi.searchAgents')}
+              className="flex-1 min-w-[12rem] bg-paper border border-control-line rounded px-2 py-1.5 text-sm"
+            />
+            <select
+              value={activeCategoryFilter}
+              onChange={e => setCategoryFilter(e.target.value)}
+              className="bg-paper border border-control-line rounded px-2 py-1.5 text-sm"
+            >
+              <option value="">{t('adminUi.allCategories')}</option>
+              {categoryFilterOptions.map(o => <option key={o.value} value={o.value}>{o.value === AGENT_CATEGORY_UNASSIGNED ? t('adminUi.uncategorized') : o.label}</option>)}
+            </select>
+          </div>
+        )}
+
+        {error && <div className="bg-danger-soft border border-danger-line text-danger px-4 py-2 rounded mb-4 text-sm">{maskBrand(error)}</div>}
+        {loading && <div className="text-ash text-sm">{t('adminUi.loading')}</div>}
 
         {/* Agent cards */}
         <div className="space-y-3">
-          {agents.map((agent) => {
+          {listRows.map((row) => {
+            if (row.kind === 'group') {
+              return (
+                <button
+                  key={`group:${row.key}`}
+                  onClick={() => toggleCategoryCollapsed(row.key)}
+                  className="w-full flex items-center gap-2 pt-2 text-left text-sm font-semibold text-graphite hover:text-ink"
+                >
+                  {row.collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                  {row.key === AGENT_CATEGORY_UNASSIGNED ? t('adminUi.uncategorized') : row.label}
+                  <span className="text-xs font-normal text-ash">{formatNumber(row.count)}</span>
+                </button>
+              )
+            }
+            const { agent } = row
             const agentStateKey = getAgentStateKey(agent)
             const savePending = Boolean(saving[agentStateKey])
             const deletePending = Boolean(saving[`delete:${agentStateKey}`])
@@ -453,47 +533,47 @@ export default function AgentConfigurations() {
               <div
                 key={agentStateKey}
                 data-preselect={agent.name || undefined}
-                className={`bg-slate-800 border rounded-lg overflow-hidden ${highlightedAgent && agent.name === highlightedAgent ? 'border-blue-500 ring-2 ring-blue-500/60' : 'border-slate-700'}`}
+                className={`bg-paper border rounded-lg overflow-hidden ${highlightedAgent && agent.name === highlightedAgent ? 'border-info-line ring-2 ring-ink/60' : 'border-hairline'}`}
               >
                 {/* Card header */}
                 <button
                   onClick={() => !agent._isNew && toggleExpand(agent.id)}
-                  className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-slate-750"
+                  className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-mist-soft"
                 >
                   <div className="flex items-center gap-3">
-                    {isExpanded ? <ChevronDown className="w-4 h-4 text-slate-400" /> : <ChevronRight className="w-4 h-4 text-slate-400" />}
-                    <span className="font-medium">{agent.display_name || agent.name || agent.id || '(new agent)'}</span>
+                    {isExpanded ? <ChevronDown className="w-4 h-4 text-ash" /> : <ChevronRight className="w-4 h-4 text-ash" />}
+                    <span className="font-medium">{agentCardName(t, agent)}</span>
                     {entityShortDescription(agent) && (
-                      <span className="text-xs text-slate-500 truncate max-w-xs">{entityShortDescription(agent)}</span>
+                      <span className="text-xs text-ash truncate max-w-xs">{maskBrand(entityShortDescription(agent))}</span>
                     )}
-                    <span className="text-xs text-slate-500">{agent.type}</span>
-                    {agent._dirty && <span className="text-xs text-yellow-400">unsaved</span>}
+                    <span className="text-xs text-ash">{agentTypeLabel(t, agent.type)}</span>
+                    {agent._dirty && <span className="text-xs text-warning">{t('adminUi.unsaved')}</span>}
                   </div>
                   <div className="flex items-center gap-2">
                     {workflowUsageCount > 0 && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700 text-slate-400" title={`Used in: ${workflowUsageNames.join(', ')}`}>
-                        {workflowUsageCount} workflow{workflowUsageCount > 1 ? 's' : ''}
+                      <span className="text-xs px-1.5 py-0.5 rounded bg-mist text-ash" title={agentUsageText(t, workflowUsageNames)}>
+                        {t('adminUi.workflowCount', { count: workflowUsageCount })}
                       </span>
                     )}
-                    <span className={`text-xs px-2 py-0.5 rounded ${agent.enabled ? 'bg-green-900/50 text-green-400' : 'bg-red-900/50 text-red-400'}`}>
-                      {agent.enabled ? 'enabled' : 'disabled'}
+                    <span className={`text-xs px-2 py-0.5 rounded ${agent.enabled ? 'bg-success-soft text-success' : 'bg-danger-soft text-danger'}`}>
+                      {agent.enabled ? t('adminUi.enabledState') : t('adminUi.disabledState')}
                     </span>
-                    <span className="text-xs text-slate-500">{agent.agent_class}</span>
+                    <span className="text-xs text-ash">{agent.agent_class}</span>
                   </div>
                 </button>
 
                 {/* Expanded form */}
                 {isExpanded && (
-                  <div className="px-4 pb-4 border-t border-slate-700 pt-3">
+                  <div className="px-4 pb-4 border-t border-hairline pt-3">
                     {/* Name (first field, full width for new agents) */}
                     {agent._isNew && (
                       <div className="mb-3">
-                        <Field label="Name">
+                        <Field label={t('adminUi.a2AConfigurations.name')}>
                           <input
                             type="text" value={agent.display_name || agent.name}
                             onChange={e => updateName(agentStateKey, e.target.value)}
-                            placeholder="e.g. Chat Agent"
-                            className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm"
+                            placeholder={t('adminUi.eGChatAgent')}
+                            className="w-full bg-paper border border-control-line rounded px-2 py-1.5 text-sm"
                             autoFocus
                           />
                         </Field>
@@ -501,45 +581,57 @@ export default function AgentConfigurations() {
                     )}
 
                     <div className="grid grid-cols-2 gap-3">
-                      <Field label="ID" disabled={!agent._isNew}>
+                      <Field label={t('adminUi.identifier')} disabled={!agent._isNew}>
                         <input
                           type="text" value={agent.id} disabled={!agent._isNew}
                           onChange={e => updateField(agentStateKey, 'id', e.target.value)}
-                          placeholder="auto-filled from name"
-                          className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm disabled:opacity-50"
+                          placeholder={t('adminUi.autoFilledFromName')}
+                          className="w-full bg-paper border border-control-line rounded px-2 py-1.5 text-sm disabled:bg-mist-soft disabled:text-ash"
                         />
                       </Field>
 
                       {/* Type (role category for auction matching) — always editable */}
-                      <Field label="Type (role)">
+                      <Field label={t('adminUi.typeRole')}>
                         <select
                           value={agent.type}
                           onChange={e => updateField(agentStateKey, 'type', e.target.value)}
-                          className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm"
+                          className="w-full bg-paper border border-control-line rounded px-2 py-1.5 text-sm"
                         >
-                          <option value="">-- select role --</option>
-                          {AGENT_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+                          <option value="">{t('adminUi.selectRole')}</option>
+                          {AGENT_TYPES.map(type => <option key={type} value={type}>{agentTypeLabel(t, type)}</option>)}
                         </select>
-                        <span className="text-[10px] text-slate-500 mt-1 block">Auction eligibility — agents bid on tasks matching their role</span>
+                        <span className="text-xs text-ash mt-1 block">{t('adminUi.auctionEligibilityAgentsBidOnTasksMatching')}</span>
+                      </Field>
+
+                      <Field label={t('adminUi.category')}>
+                        <input
+                          type="text" value={agent.category || ''}
+                          onChange={e => updateField(agentStateKey, 'category', e.target.value)}
+                          list="agent-category-suggestions"
+                          maxLength={64}
+                          placeholder={t('adminUi.noCategory')}
+                          className="w-full bg-paper border border-control-line rounded px-2 py-1.5 text-sm"
+                        />
+                        <span className="text-xs text-ash mt-1 block">{t('adminUi.groupsTheAgentListOnlyWorkflowsAnd')}</span>
                       </Field>
 
                       {/* Name (inline for existing agents) */}
                       {!agent._isNew && (
-                        <Field label="Name">
+                        <Field label={t('adminUi.a2AConfigurations.name')}>
                           <input
                             type="text" value={agent.display_name || agent.name}
                             onChange={e => updateField(agentStateKey, 'display_name', e.target.value)}
-                            className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm"
+                            className="w-full bg-paper border border-control-line rounded px-2 py-1.5 text-sm"
                           />
                         </Field>
                       )}
 
                       {/* Agent Class */}
-                      <Field label="Agent Class">
+                      <Field label={t('adminUi.agentClass')}>
                         <select
                           value={agent.agent_class}
                           onChange={e => updateField(agentStateKey, 'agent_class', e.target.value)}
-                          className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm"
+                          className="w-full bg-paper border border-control-line rounded px-2 py-1.5 text-sm"
                         >
                           {AGENT_CLASSES.map(c => <option key={c} value={c}>{c}</option>)}
                         </select>
@@ -554,208 +646,208 @@ export default function AgentConfigurations() {
                       />
 
                       {/* Step Limit */}
-                      <Field label="Step Limit">
+                      <Field label={t('adminUi.stepLimit')}>
                         <input
                           type="number" min="1" max="100"
                           value={agent.step_limit ?? ''}
                           onChange={e => updateField(agentStateKey, 'step_limit', e.target.value ? parseInt(e.target.value) : null)}
-                          placeholder="(unlimited)"
-                          className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm"
+                          placeholder={t('adminUi.unlimited')}
+                          className="w-full bg-paper border border-control-line rounded px-2 py-1.5 text-sm"
                         />
                       </Field>
 
                       {/* Enabled */}
-                      <Field label="Enabled">
+                      <Field label={t('adminUi.enabled')}>
                         <label className="flex items-center gap-2 cursor-pointer">
                           <input
                             type="checkbox" checked={agent.enabled}
                             onChange={e => updateField(agentStateKey, 'enabled', e.target.checked)}
-                            className="accent-blue-500"
+                            className="accent-ink"
                           />
-                          <span className="text-sm">{agent.enabled ? 'Yes' : 'No'}</span>
+                          <span className="text-sm">{agent.enabled ? t('adminUi.yes') : t('adminUi.no')}</span>
                         </label>
                       </Field>
 
                       {/* Output Save Key */}
-                      <Field label="Output Save Key">
+                      <Field label={t('adminUi.outputSaveKey')}>
                         <input
                           type="text" value={agent.output_save_key || ''}
                           onChange={e => updateField(agentStateKey, 'output_save_key', e.target.value || null)}
-                          placeholder="(optional)"
-                          className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm"
+                          placeholder={t('adminUi.optionalField')}
+                          className="w-full bg-paper border border-control-line rounded px-2 py-1.5 text-sm"
                         />
                       </Field>
                     </div>
 
                     {/* Descriptions */}
                     <div className="mt-3 grid grid-cols-1 gap-3">
-                      <Field label="Short description">
+                      <Field label={t('adminUi.shortDescription')}>
                         <input
                           type="text"
                           maxLength={SHORT_DESCRIPTION_MAX_LEN}
                           value={agent.short_description ?? ''}
                           onChange={e => updateField(agentStateKey, 'short_description', e.target.value)}
-                          placeholder="Card / list text"
-                          className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm"
+                          placeholder={t('adminUi.cardListText')}
+                          className="w-full bg-paper border border-control-line rounded px-2 py-1.5 text-sm"
                         />
                       </Field>
-                      <Field label="Long description">
+                      <Field label={t('adminUi.longDescription')}>
                         <textarea
                           value={agent.long_description ?? ''}
                           onChange={e => updateField(agentStateKey, 'long_description', e.target.value)}
-                          placeholder="Detailed description"
+                          placeholder={t('adminUi.detailedDescription')}
                           rows={3}
-                          className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm resize-y"
+                          className="w-full bg-paper border border-control-line rounded px-2 py-1.5 text-sm resize-y"
                         />
                       </Field>
                     </div>
 
                     {/* System Prompt */}
                     <div className="mt-3">
-                      <Field label="System Prompt">
+                      <Field label={t('adminUi.systemPrompt')}>
                         <textarea
                           value={agent.system_prompt}
                           onChange={e => updateField(agentStateKey, 'system_prompt', e.target.value)}
                           rows={5}
-                          className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm font-mono resize-y"
+                          className="w-full bg-paper border border-control-line rounded px-2 py-1.5 text-sm font-mono resize-y"
                         />
                       </Field>
                     </div>
 
                     {/* Allowed Phases */}
                     <div className="mt-3">
-                      <Field label="Allowed Phases">
+                      <Field label={t('adminUi.allowedPhases')}>
                         <ChipInput
                           values={agent.allowed_phases || []}
                           onChange={v => updateField(agentStateKey, 'allowed_phases', v)}
                           suggestions={phases}
-                          placeholder="Type phase name and press Enter..."
+                          placeholder={t('adminUi.typePhaseNameAndPressEnter')}
                         />
                         <Link
                           to="/workflow-builder"
                           target="_blank"
-                          className="inline-flex items-center gap-1 mt-1.5 text-xs text-blue-400 hover:text-blue-300 transition-colors"
+                          className="inline-flex items-center gap-1 mt-1.5 text-xs text-info hover:text-info/80 transition-colors"
                         >
                           <ExternalLink className="w-3 h-3" />
-                          Manage workflows
+                          {t('adminUi.manageWorkflows')}
                         </Link>
                       </Field>
                     </div>
 
                     {/* Allowed Tools (built-in) */}
                     <div className="mt-3">
-                      <Field label="Allowed Tools">
+                      <Field label={t('adminUi.allowedTools')}>
                         <ChipInput
                           values={agent.allowed_tools || []}
                           onChange={v => updateField(agentStateKey, 'allowed_tools', v)}
                           suggestions={tools}
-                          placeholder="Built-in tools (create, read, grep, …)"
+                          placeholder={t('adminUi.builtInToolsCreateReadGrep')}
                         />
                         <Link
                           to="/configurations/tools"
                           target="_blank"
-                          className="inline-flex items-center gap-1 mt-1.5 text-xs text-blue-400 hover:text-blue-300 transition-colors"
+                          className="inline-flex items-center gap-1 mt-1.5 text-xs text-info hover:text-info/80 transition-colors"
                         >
                           <ExternalLink className="w-3 h-3" />
-                          Manage tools
+                          {t('adminUi.manageTools')}
                         </Link>
                       </Field>
                     </div>
 
                     {/* Allowed MCP Tools */}
                     <div className="mt-3">
-                      <Field label="Allowed MCP Tools">
+                      <Field label={t('adminUi.allowedMcpTools')}>
                         <ChipInput
                           values={agent.allowed_mcp_tools || []}
                           onChange={v => updateField(agentStateKey, 'allowed_mcp_tools', v)}
                           suggestions={mcpTools}
-                          placeholder="MCP tool ids (server.tool_name)"
+                          placeholder={t('adminUi.mcpToolIdsServerToolName')}
                           chipClassName={(val) => {
                             const dangling = new Set(agent.dangling_references || [])
                             if (dangling.has(val)) {
-                              return 'bg-amber-600/30 border-amber-500/60 text-amber-100'
+                              return 'bg-warning-soft border-warning-line text-warning'
                             }
                             return isMcpPublicToolId(val)
-                              ? 'bg-purple-600/40 border-purple-500/50 text-purple-200'
+                              ? 'bg-violet-soft border-violet-line text-violet'
                               : undefined
                           }}
                         />
-                        <p className="mt-1 text-[11px] text-slate-500">
-                          Amber chips are dangling references from the API; refs are kept and may work after setup.
+                        <p className="mt-1 text-xs text-ash">
+                          {t('adminUi.amberChipsAreDanglingReferencesFromThe')}
                         </p>
                         <Link
                           to="/configurations/mcp-tools"
                           target="_blank"
-                          className="inline-flex items-center gap-1 mt-1.5 text-xs text-purple-400 hover:text-purple-300 transition-colors"
+                          className="inline-flex items-center gap-1 mt-1.5 text-xs text-violet hover:underline"
                         >
                           <ExternalLink className="w-3 h-3" />
-                          Manage MCP tools
+                          {t('adminUi.manageMcpTools')}
                         </Link>
                       </Field>
                     </div>
 
                     {/* Allowed Delegation Targets */}
                     <div className="mt-3">
-                      <Field label="Allowed Delegation Targets">
+                      <Field label={t('adminUi.allowedDelegationTargets')}>
                         <ChipInput
                           values={agent.allowed_delegation_targets || []}
                           onChange={v => updateField(agentStateKey, 'allowed_delegation_targets', v)}
                           suggestions={delegationTargetSuggestions}
-                          placeholder="Type target agent id, or * for same-tenant/system agents..."
+                          placeholder={t('adminUi.typeTargetAgentIdOrForSame')}
                         />
-                        <p className="mt-1 text-[11px] text-slate-500">
-                          Used only when allowed_tools includes delegate_to_agent. Empty disables delegation targets. Cross-tenant targets are blocked.
+                        <p className="mt-1 text-xs text-ash">
+                          {t('adminUi.usedOnlyWhenAllowedToolsIncludesDelegate')}
                         </p>
                       </Field>
                     </div>
 
                     {/* Workflow usage info */}
                     {!agent._isNew && workflowUsageCount > 0 && (
-                      <div className="mt-3 p-2.5 bg-slate-700/40 border border-slate-600/50 rounded">
-                        <span className="text-xs text-slate-400">Used in workflows: </span>
+                      <div className="mt-3 p-2.5 bg-mist-soft border border-hairline rounded">
+                        <span className="text-xs text-ash">{t('adminUi.usedInWorkflows')} </span>
                         {workflowUsageNames.map((wfName, i) => (
                           <span key={wfName}>
-                            {i > 0 && <span className="text-slate-600">, </span>}
-                            <span className="text-xs text-blue-300">{wfName}</span>
+                            {i > 0 && <span className="text-ash">, </span>}
+                            <span className="text-xs text-info">{maskBrand(wfName)}</span>
                           </span>
                         ))}
                       </div>
                     )}
 
                     {/* Actions */}
-                    <div className="mt-4 flex items-center gap-2 border-t border-slate-700 pt-3">
+                    <div className="mt-4 flex items-center gap-2 border-t border-hairline pt-3">
                       <button
                         onClick={() => saveAgent(agentStateKey)}
                         disabled={operationPending}
-                        className="px-3 py-1.5 text-xs bg-blue-600 hover:bg-blue-500 rounded flex items-center gap-1 disabled:opacity-50"
+                        className="px-3 py-1.5 text-xs bg-action text-action-fg hover:bg-action-hover rounded flex items-center gap-1 disabled:opacity-50"
                       >
                         <Save className="w-3.5 h-3.5" />
-                        {savePending ? 'Saving...' : agent._isNew ? 'Create' : 'Save'}
+                        {savePending ? t('adminUi.saving') : agent._isNew ? t('adminUi.create') : t('adminUi.save')}
                       </button>
                       {!agent._isNew && (
                         <button
                           onClick={() => reloadAgent(agentStateKey)}
                           disabled={operationPending}
-                          className="px-3 py-1.5 text-xs bg-slate-600 hover:bg-slate-500 rounded flex items-center gap-1 disabled:opacity-50"
+                          className="px-3 py-1.5 text-xs bg-paper border border-hairline hover:bg-mist rounded flex items-center gap-1 disabled:opacity-50"
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
-                          {reloadPending ? 'Reloading...' : 'Hot Reload'}
+                          {reloadPending ? t('adminUi.reloading') : t('adminUi.hotReload')}
                         </button>
                       )}
                       <button
                         onClick={() => cloneAgent(agentStateKey)}
                         disabled={operationPending}
-                        className="px-3 py-1.5 text-xs bg-slate-600 hover:bg-slate-500 rounded flex items-center gap-1 disabled:opacity-50"
+                        className="px-3 py-1.5 text-xs bg-paper border border-hairline hover:bg-mist rounded flex items-center gap-1 disabled:opacity-50"
                       >
-                        <Copy className="w-3.5 h-3.5" /> Clone
+                        <Copy className="w-3.5 h-3.5" /> {t('adminUi.clone')}
                       </button>
                       <button
                         onClick={() => deleteAgent(agentStateKey)}
                         disabled={operationPending}
-                        className="px-3 py-1.5 text-xs bg-red-700 hover:bg-red-600 rounded flex items-center gap-1 ml-auto disabled:opacity-50"
+                        className="px-3 py-1.5 text-xs bg-danger-fill text-danger-fg hover:bg-danger-fill-hover rounded flex items-center gap-1 ml-auto disabled:bg-mist disabled:text-ash"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
-                        {deletePending ? 'Deleting...' : 'Delete'}
+                        {deletePending ? t('adminUi.deleting') : t('adminUi.delete')}
                       </button>
                     </div>
                   </div>
@@ -765,10 +857,17 @@ export default function AgentConfigurations() {
           })}
         </div>
 
+        <datalist id="agent-category-suggestions">
+          {categorySuggestions.map(c => <option key={c} value={c} />)}
+        </datalist>
+
         {!loading && agents.length === 0 && (
-          <div className="text-center text-slate-500 py-12">
-            No agents configured. Click <strong>+ New Agent</strong> to create one.
+          <div className="text-center text-ash py-12">
+            {t('adminUi.noAgentsConfiguredClick')} <strong>{t('adminUi.addAgentAction')}</strong> {t('adminUi.toCreateOne')}
           </div>
+        )}
+        {!loading && agents.length > 0 && listRows.length === 0 && (
+          <div className="text-center text-ash py-12">{t('adminUi.noAgentsMatchTheSearchOrCategory')}</div>
         )}
       </main>
     </div>
@@ -778,7 +877,7 @@ export default function AgentConfigurations() {
 function Field({ label, disabled, children }) {
   return (
     <div className={`block ${disabled ? 'opacity-60' : ''}`}>
-      <span className="text-xs text-slate-400 mb-1 block">{label}</span>
+      <span className="text-xs text-ash mb-1 block">{label}</span>
       {children}
     </div>
   )

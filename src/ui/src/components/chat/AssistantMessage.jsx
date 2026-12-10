@@ -1,3 +1,5 @@
+import { useLocaleFormat } from '../../localization/useLocaleFormat'
+import { useTranslation } from '../../localization/useTranslation'
 /**
  * AssistantMessage Component
  * 
@@ -7,6 +9,7 @@
 import { useMemo, useState } from 'react'
 import { Bot, Search, ChevronDown } from 'lucide-react'
 import AgentInvocationInspector from '../AgentInvocationInspector'
+import WorkflowStage from './WorkflowStage.jsx'
 import RequirementsCard from './cards/RequirementsCard'
 import PlanningCard from './cards/PlanningCard'
 import CodeOutputCard from './cards/CodeOutputCard'
@@ -16,28 +19,19 @@ import ResearchReviewDisplay from './ResearchReviewDisplay'
 import ResearchStageCard from './research/ResearchStageCard'
 import { researchStageOf } from './research/researchStage'
 import { truncatePreviewText } from './cards/previewUtils'
+import { maskBrand } from '../../utils/brand'
 import {
   detectCardType,
   parseStructuredContent,
   shouldRenderAsCodeFallback,
 } from './cards/messageCardDetection'
 
-export default function AssistantMessage({ message, projectId }) {
-  const timestamp = message.created_at 
-    ? new Date(message.created_at).toLocaleTimeString() 
-    : null
-
+export function AssistantMessageContent({ message, projectId }) {
+  const t = useTranslation()
   const agentId = message.data?.agent_id
   const phase = message.data?.phase
   const phaseNormalized = String(phase || '').toLowerCase()
   const content = message.content
-
-  // Captured LLM invocations for this agent's text output, attached by
-  // ChatInterface. One per tool round (turnIndex 0-based) — agents that stream
-  // text without a thinking block are otherwise unreachable from the Inspector.
-  const captures = message._captures || []
-  const [inspectorCallId, setInspectorCallId] = useState(null)
-  const [roundMenuOpen, setRoundMenuOpen] = useState(false)
 
   const researchStage = useMemo(() => researchStageOf(message), [message])
   const cardType = useMemo(() => detectCardType(content), [content])
@@ -105,12 +99,12 @@ export default function AssistantMessage({ message, projectId }) {
     if (shouldRenderCode) {
       return (
         <div className="space-y-2">
-          <pre className="text-xs text-slate-200 bg-slate-900/80 border border-slate-700 rounded-lg p-3 overflow-x-auto whitespace-pre-wrap break-words">
-            {preview.text}
+          <pre className="text-xs text-ink bg-canvas border border-hairline rounded-lg p-3 overflow-x-auto whitespace-pre-wrap break-words">
+            {maskBrand(preview.text)}
           </pre>
           {preview.isTruncated && (
-            <p className="text-[11px] text-slate-400">
-              Preview truncated to 20,000 characters.
+            <p className="text-xs text-ash">
+              {t('projectsUi.assistantMessage.previewTruncatedTo20000Characters')}
             </p>
           )}
         </div>
@@ -139,35 +133,56 @@ export default function AssistantMessage({ message, projectId }) {
 
     return (
       <div className="space-y-2">
-        <div className="text-slate-200 whitespace-pre-wrap break-words">
-          {preview.text}
+        <div className="text-ink whitespace-pre-wrap break-words">
+          {maskBrand(preview.text)}
         </div>
         {preview.isTruncated && (
-          <p className="text-[11px] text-slate-400">
-            Preview truncated to 20,000 characters.
+          <p className="text-xs text-ash">
+            {t('projectsUi.assistantMessage.previewTruncatedTo20000Characters')}
           </p>
         )}
       </div>
     )
   }
 
+  return renderContent()
+}
+
+export default function AssistantMessage({ message, projectId }) {
+  const failed = message.status === 'failed' || message.data?.status === 'failed' || parseStructuredContent(message.content)?.task_report?.outcome === 'failed'
+  const { formatDate } = useLocaleFormat()
+  const t = useTranslation()
+  const timestamp = message.created_at
+    ? formatDate(message.created_at, { timeStyle: 'medium' })
+    : null
+
+  const agentId = message.data?.agent_id
+  const phase = message.data?.phase
+
+  // Captured LLM invocations for this agent's text output, attached by
+  // ChatInterface. One per tool round (turnIndex 0-based) — agents that stream
+  // text without a thinking block are otherwise unreachable from the Inspector.
+  const captures = message._captures || []
+  const [inspectorCallId, setInspectorCallId] = useState(null)
+  const [roundMenuOpen, setRoundMenuOpen] = useState(false)
+
   return (
     <div className="flex gap-3">
-      <div className="flex-shrink-0 w-8 h-8 rounded-full bg-gradient-to-br from-purple-600 to-indigo-600 flex items-center justify-center">
-        <Bot className="w-4 h-4 text-white" />
+      <div className="flex-shrink-0 w-8 h-8 rounded-full bg-violet-soft flex items-center justify-center">
+        <Bot className="w-4 h-4 text-violet" />
       </div>
       <div className="flex-1 min-w-0">
         <div className="flex flex-wrap items-center gap-2 mb-1 min-w-0">
-          <span className="text-sm font-medium text-purple-300 break-all">
-            {agentId || 'Assistant'}
+          <span className="text-sm font-medium text-violet break-all">
+            {maskBrand(agentId) || t('projectsUi.assistantMessage.assistant')}
           </span>
           {phase && (
-            <span className="text-xs px-1.5 py-0.5 rounded bg-slate-700 text-slate-400">
-              {phase}
+            <span className="text-xs px-1.5 py-0.5 rounded bg-mist text-ash">
+              {maskBrand(phase)}
             </span>
           )}
           {timestamp && (
-            <span className="text-xs text-slate-500">{timestamp}</span>
+            <span className="text-xs text-ash">{timestamp}</span>
           )}
           {captures.length > 0 && (
             <div className="relative">
@@ -176,13 +191,13 @@ export default function AssistantMessage({ message, projectId }) {
                   if (captures.length === 1) setInspectorCallId(captures[0].callId)
                   else setRoundMenuOpen((o) => !o)
                 }}
-                className="inline-flex items-center gap-1 px-2 py-0.5 text-xs rounded border border-slate-600/60 text-slate-300 hover:bg-slate-700/50 hover:text-slate-100"
-                title="Open Inspector: effective prompt, tools, and raw response"
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-xs rounded border border-hairline text-graphite hover:bg-mist-soft hover:text-ink"
+                title={t('projectsUi.assistantMessage.openInspectorEffectivePromptToolsAndRawResponse')}
               >
-                <Search className="w-3 h-3" /> Inspector
+                <Search className="w-3 h-3" />{' '}{t('projectsUi.assistantMessage.inspector')}
                 {captures.length > 1 && (
                   <>
-                    <span className="text-slate-500">({captures.length})</span>
+                    <span className="text-ash">({captures.length})</span>
                     <ChevronDown className="w-3 h-3" />
                   </>
                 )}
@@ -190,7 +205,7 @@ export default function AssistantMessage({ message, projectId }) {
               {roundMenuOpen && captures.length > 1 && (
                 <>
                   <div className="fixed inset-0 z-10" onClick={() => setRoundMenuOpen(false)} />
-                  <div className="absolute z-20 left-0 mt-1 min-w-[150px] rounded-md border border-slate-700 bg-slate-900 shadow-lg py-1">
+                  <div className="absolute z-20 left-0 mt-1 min-w-[150px] rounded-md border border-hairline bg-paper shadow-lg py-1">
                   {(() => {
                     // Disambiguate retries. A delegated sub-agent that is re-run
                     // after a reject starts a FRESH conversation at turn_index 0,
@@ -205,7 +220,7 @@ export default function AssistantMessage({ message, projectId }) {
                     })
                     const seen = {}
                     return captures.map((cap, i) => {
-                      const t = cap.turnIndex ?? i
+                      const turnIndex = cap.turnIndex ?? i
                       const key = cap.turnIndex ?? -1
                       seen[key] = (seen[key] || 0) + 1
                       const isRetry = (perTurn[key] || 0) > 1
@@ -214,15 +229,15 @@ export default function AssistantMessage({ message, projectId }) {
                         <button
                           key={cap.callId}
                           onClick={() => { setInspectorCallId(cap.callId); setRoundMenuOpen(false) }}
-                          className="flex w-full items-center justify-between gap-3 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-700/60 hover:text-slate-100"
-                          title={ts ? ts.toLocaleString() : undefined}
+                          className="flex w-full items-center justify-between gap-3 px-3 py-1.5 text-xs text-graphite hover:bg-mist-soft hover:text-ink"
+                          title={ts ? formatDate(ts) : undefined}
                         >
                           <span>
-                            Round {t + 1}
-                            {isRetry && <span className="text-amber-300/80"> · try {seen[key]}</span>}
+                            {t('projectsUi.assistant.roundNumber', { round: turnIndex + 1 })}
+                            {isRetry && <span className="text-warning"> · {t('projectsUi.assistant.tryNumber', { attempt: seen[key] })}</span>}
                           </span>
                           {cap.stopReason && (
-                            <span className="text-slate-500 truncate max-w-[80px]" title={cap.stopReason}>
+                            <span className="text-ash truncate max-w-[80px]" title={cap.stopReason}>
                               {cap.stopReason}
                             </span>
                           )}
@@ -236,7 +251,8 @@ export default function AssistantMessage({ message, projectId }) {
             </div>
           )}
         </div>
-        {renderContent()}
+        <WorkflowStage data={message.data} failed={failed} />
+        <AssistantMessageContent message={message} projectId={projectId} />
         {inspectorCallId && (
           <AgentInvocationInspector callId={inspectorCallId} rounds={captures} onClose={() => setInspectorCallId(null)} />
         )}

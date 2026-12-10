@@ -9,7 +9,6 @@ from .artifacts import (
     MAX_FILES_HARD_LIMIT,
     should_include_file,
     has_conflict_markers,
-    get_repositories_root,
 )
 
 __all__ = [
@@ -22,5 +21,4 @@ __all__ = [
     "MAX_FILES_HARD_LIMIT",
     "should_include_file",
     "has_conflict_markers",
-    "get_repositories_root",
 ]

@@ -6,7 +6,6 @@ from api.auth.tenant_context import TenantContext, get_tenant_context
 from api.auth.tenant_guard import load_authorized_project
 from typing import Optional
 from pydantic import BaseModel
-import asyncio
 import logging
 import os
 
@@ -15,6 +14,7 @@ from fastapi.encoders import jsonable_encoder
 from api.deps import get_orchestrator, get_event_emitter, get_storage, get_container_manager
 from config.migration_registry import MigrationError, MigrationFailed, RegistryError
 from config.migration_runner import Migrator
+from sandbox.session import CheckpointNotInSandbox, TaskChangesUnavailable
 
 router = APIRouter(tags=["admin"], dependencies=[Depends(require_role("tenant_admin"))])
 
@@ -147,7 +147,6 @@ async def get_container_logs_history(
     limit: int = 200,
     tenant_ctx: TenantContext = Depends(get_tenant_context),
 ):
-    """Return persisted container-use log snapshots for a project."""
     storage, _ = await load_authorized_project(project_id, tenant_ctx)
     try:
         rows = await storage.get_container_logs(project_id, limit=limit)
@@ -176,35 +175,41 @@ async def task_changed_files(
         snaps = await orchestrator.list_snapshots(project_id, limit=500)
         start_commit = None
         end_commit = None
+        saved_changes = None
         for s in snaps:
             if s.get("event_id") == task_id:
                 if s.get("type") == "task_start" and s.get("git_commit"):
                     start_commit = s.get("git_commit")
                 if s.get("type") == "task_completed" and s.get("git_commit"):
                     end_commit = s.get("git_commit")
+                    saved_changes = (s.get("meta") or {}).get("workspace_changes")
         
         if not start_commit:
             raise HTTPException(status_code=404, detail="No task_start snapshot found for task")
         
-        repo_name = f"AppFactory-{project_id}"
-        try:
-            status = await container_manager.get_container_status(project_id)
-            repo_path = (status or {}).get("repo_path")
-            if repo_path:
-                from pathlib import Path as _Path
-                repo_name = _Path(repo_path).name
-        except Exception:
-            pass
-        
-        changed = await asyncio.to_thread(
-            container_manager.repo_manager.list_changed_files,
-            repo_name,
-            start_commit,
-            end_commit,
-        )
+        if (
+            isinstance(saved_changes, dict)
+            and saved_changes.get("from_commit") == start_commit
+            and saved_changes.get("to_commit") == end_commit
+            and isinstance(saved_changes.get("files"), list)
+        ):
+            changed = saved_changes["files"]
+        else:
+            changed = await container_manager.list_workspace_changes(
+                project_id, start_commit, end_commit
+            )
         return {"task_id": task_id, "from_commit": start_commit, "to_commit": end_commit or "HEAD", "files": changed}
     except HTTPException:
         raise
+    except CheckpointNotInSandbox:
+        raise HTTPException(
+            status_code=409, detail={"code": "checkpoint_not_in_sandbox", "task_id": task_id}
+        )
+    except TaskChangesUnavailable as e:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "task_changes_unavailable", "task_id": task_id, "message": str(e)},
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

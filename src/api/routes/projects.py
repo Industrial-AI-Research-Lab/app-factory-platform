@@ -6,13 +6,21 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from api.auth.middleware import require_auth
 from pydantic import BaseModel
 from llm.agent_model_params import AgentModelParamsValidationError
-from typing import Any, List, Literal, Optional
+from storage.project_slots import TenantProjectLimitError
+from typing import Any, Literal, Optional
 import logging
 import os
 
 from api.auth.tenant_context import TenantContext, get_tenant_context
 from api.auth.tenant_guard import verify_project_tenant
-from api.auth.tenant_key_resolver import resolve_tenant_llm_key
+from api.services.project_diagnostics.chat import is_diagnostic_chat
+from llm.connection_profile import (
+    reset_connection_profile,
+    reset_connection_routing_context,
+    set_connection_profile,
+    set_connection_routing_context,
+)
+from llm.connection_resolver import ConnectionResolutionError, resolve_connection_profile
 from api.deps import (
     get_orchestrator,
     get_storage,
@@ -22,10 +30,10 @@ from api.deps import (
     get_artifact_store,
     get_message_store,
 )
+from orchestration.sandbox_lifecycle import project_sandbox_work
 from schemas.project_listing import PROJECT_LIST_DEFAULT_SORT, PROJECT_LIST_SORT_FIELDS
-from telemetry.tracer import create_task_with_context
 from api.routes.file_attachments import (
-    load_public_user_attachments,
+    load_public_attachments_by_source,
     parse_create_payload,
     prepare_send_files,
     resolve_send_content,
@@ -33,7 +41,16 @@ from api.routes.file_attachments import (
 )
 from api.routes.file_attachment_events import emit_attachment_uploaded
 from api.routes.project_creator import attach_creators, project_creator
-from api.routes.project_launch import project_launch_fields
+from api.routes.project_launch import (
+    project_launch_fields,
+    resolve_launch_model,
+    save_and_launch_workflow,
+    verify_workflow_tenant,
+)
+from api.services.workflow_references import project_refs_for_workflow_id
+from config.configuration_resolution import SYSTEM_TENANT_ID
+from orchestration.project_workflow import resolve_project_workflow
+from storage.attachment_source import ATTACHMENT_SOURCE_AGENT, ATTACHMENT_SOURCE_USER
 
 router = APIRouter(prefix="/api/projects", tags=["projects"], dependencies=[Depends(require_auth)])
 
@@ -50,17 +67,22 @@ def _legacy_context_artifacts(context: Optional[dict[str, Any]]) -> list[dict[st
 
 async def _load_user_attachments_for_project(
     storage, db_project: dict | None, project_id: str
-) -> tuple[list[dict], bool]:
+) -> dict[str, Any]:
     tenant_id = str((db_project or {}).get("tenant_id") or "")
     try:
-        return await load_public_user_attachments(
+        rows, truncated = await load_public_attachments_by_source(
             storage=storage,
             tenant_id=tenant_id,
             project_id=project_id,
         )
     except Exception:
         logging.warning("[ATTACH] list failed project=%s - Artifacts folder omitted", project_id)
-        return [], False
+        rows, truncated = [], {ATTACHMENT_SOURCE_USER: False, ATTACHMENT_SOURCE_AGENT: False}
+    return {
+        "user_attachments": rows,
+        "user_attachments_truncated": any(truncated.values()),
+        "user_attachments_truncated_by_source": truncated,
+    }
 
 
 async def _revert_files_only_create_prompt(
@@ -146,7 +168,7 @@ class ProjectCreate(BaseModel):
     # None = "not chosen" → start_project resolves run config's value, else human.
     approval_mode: Optional[Literal["human", "auto"]] = None
     model_id: Optional[str] = None  # Base fallback model when run configuration lacks a value
-    workflow_id: Optional[str] = None  # Which workflow to run (defaults to "default_build")
+    workflow_id: Optional[str] = None
     run_config_id: Optional[str] = None
     force_model: Optional[bool] = False  # When True, model_id wins over run_config entries for every subsystem
     reasoning: Optional[ReasoningConfig] = None  # When `enabled`, `effort` overrides per-agent reasoning_effort
@@ -183,6 +205,8 @@ async def get_project_metadata(
     created_to: Optional[datetime] = Query(None),
     updated_from: Optional[datetime] = Query(None),
     updated_to: Optional[datetime] = Query(None),
+    finished: Optional[bool] = Query(None),
+    runs_workflow: Optional[str] = Query(None),
     tenant_ctx: TenantContext = Depends(get_tenant_context),
 ):
     """Return tenant-scoped project facets without project documents."""
@@ -202,7 +226,13 @@ async def get_project_metadata(
         created_to=created_to,
         updated_from=updated_from,
         updated_to=updated_to,
+        finished=finished,
+        workflow_refs=await _runs_workflow_filter(storage, runs_workflow),
     )
+
+
+async def _runs_workflow_filter(storage, runs_workflow: Optional[str]):
+    return await project_refs_for_workflow_id(storage, runs_workflow) if runs_workflow else None
 
 
 @router.post("", response_model=ProjectResponse)
@@ -227,31 +257,22 @@ async def create_project(
             update={"user_prompt": resolve_send_content(project.user_prompt, files)}
         )
 
-    # Tenant guard for execution. A project runs entirely under the caller's
-    # tenant: agent pool, MCP tool resolution (tool_registry._tool_matches_tenant)
-    # and data are all scoped to it. Starting another tenant's workflow clones
-    # the agents by _id (get_agent_configuration is not tenant-scoped) but then
-    # dies mid-run when tenant-scoped MCP tools resolve to nothing ("No tool
-    # schemas available for tool-enabled agent"). Reject up front so no run is
-    # wasted. __system__ / unscoped workflows stay shared. Unlike workflow READ
-    # visibility (which lets root see every tenant), this binds root too: to run
-    # a tenant's workflow you must act under that tenant.
-    if project.workflow_id and storage:
-        wf = await storage.get_workflow_definition(
-            project.workflow_id,
-            tenant_id=str(tenant_ctx.tenant_id),
+    workflow_id = (project.workflow_id or "").strip()
+    if not workflow_id:
+        raise HTTPException(
+            status_code=422,
+            detail="Choose a workflow to run. If there is none yet, create one in the Workflow Builder.",
         )
-        wf_tenant = wf.get("tenant_id") if wf else None
-        if wf and wf_tenant not in (tenant_ctx.tenant_id, "__system__", None):
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    f"Workflow '{project.workflow_id}' belongs to tenant "
-                    f"'{wf_tenant}'. You are acting in tenant "
-                    f"'{tenant_ctx.tenant_id}'. Sign in as a user of tenant "
-                    f"'{wf_tenant}' to run it."
-                ),
-            )
+    project = project.model_copy(update={"workflow_id": workflow_id})
+    if storage:
+        # Looked up exactly as the engine will run it: a name the tenant lacks falls back
+        # to __system__, so a by-name launch must not pass this check as "unknown".
+        wf = await resolve_project_workflow(
+            storage, workflow_id, str(tenant_ctx.tenant_id or "")
+        )
+        verify_workflow_tenant(
+            wf, workflow_id, tenant_ctx.tenant_id, is_root=tenant_ctx.is_root
+        )
 
     try:
         logging.info("[SMOKE] create_project.begin prompt_len=%d", len(project.user_prompt or ""))
@@ -265,56 +286,112 @@ async def create_project(
             print(f"?? POST /api/projects headers: origin={origin} referer={referer} host={host}")
             print(
                 f"?? Container settings: enabled={(container_manager.enabled if container_manager else None)} "
-                f"cli_path={(container_manager.cli_path if container_manager else None)} "
                 f"DOCKER_HOST={os.getenv('DOCKER_HOST')}"
             )
         except Exception:
             pass
         
+        tenant_id = tenant_ctx.tenant_id
+        if not tenant_id:
+            raise HTTPException(status_code=401, detail="Tenant context is required")
+        try:
+            profile, native_model_id, fallback_models = await resolve_connection_profile(
+                storage,
+                tenant_id,
+                model_id=project.model_id,
+                explicit_bifrost_key=request.headers.get("x-bf-vk"),
+            )
+        except ConnectionResolutionError as exc:
+            raise HTTPException(status_code=422, detail={"code": exc.code, "message": exc.message}) from exc
+        _, model_override, _, force_model_resolved = await resolve_launch_model(
+            storage,
+            tenant_id,
+            request.headers.get("x-bf-vk"),
+            project.model_id,
+            project.run_config_id,
+            project.force_model,
+        )
         override_key = request.headers.get("x-bf-vk")
-        model_override = project.model_id
-        fallback_models_override: Optional[List[str]] = None
-
-        # If no explicit header override, resolve from tenant_settings
-        if not override_key:
-            tenant_id = tenant_ctx.tenant_id
-            if not tenant_id:
-                raise HTTPException(status_code=401, detail="Tenant context is required")
-            tenant_key, tenant_model, fallback_models_override = await resolve_tenant_llm_key(storage, tenant_id)
-            if tenant_key:
-                override_key = tenant_key
-            if not model_override and tenant_model:
-                model_override = tenant_model
-
-        # Lenient resolution: when both model_id and run_config_id are sent
-        # without an explicit force_model flag, the model wins. The unified
-        # picker in the UI sends only one, but direct API callers and old
-        # clients sending both should get a predictable, force-equivalent path.
-        force_model_resolved = bool(project.force_model)
-        if model_override and project.run_config_id and not force_model_resolved:
-            force_model_resolved = True
+        fallback_models_override = list(fallback_models) if fallback_models is not None else None
 
         reasoning_effort = _resolve_reasoning_effort(project.reasoning)
 
-        project_id = await orchestrator.start_project(
-            project.user_prompt,
-            approval_mode=project.approval_mode,
-            api_key_override=override_key,
-            model_override=model_override,
-            fallback_models_override=fallback_models_override,
-            force_model=force_model_resolved,
-            workflow_id=project.workflow_id,
-            tenant_id=tenant_ctx.tenant_id,
-            run_config_id=project.run_config_id,
-            reasoning_effort=reasoning_effort,
-            temperature=project.temperature,
-            created_by=tenant_ctx.user_id,
+        profile_token = set_connection_profile(profile)
+        pinned_model_id = model_override or project.model_id
+        connection_identity = {
+            "slug": profile.slug if pinned_model_id and native_model_id else None,
+            "version": profile.version if pinned_model_id and native_model_id else None,
+            "model_id": pinned_model_id,
+            "native_model_id": native_model_id,
+        }
+        routing_token = set_connection_routing_context(
+            storage,
+            tenant_id,
+            request.headers.get("x-bf-vk"),
+            pinned_connection_slug=profile.slug,
+            pinned_model_id=pinned_model_id,
+            pinned_native_model_id=native_model_id,
         )
+
+        run_config_id = project.run_config_id
+        run_config_store = getattr(storage, "run_config_store", None)
+        if (
+            run_config_id
+            and run_config_store is not None
+            and hasattr(run_config_store, "canonical_project_run_config_id")
+        ):
+            try:
+                run_config_id = await run_config_store.canonical_project_run_config_id(
+                    run_config_id
+                )
+            except LookupError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            # Unlike workflows, run configs are inherited from __system__.
+            # Canonical remaps shadowing overrides to the system twin; standalone
+            # foreign UUIDs stay foreign and must 403.
+            pinned = await run_config_store._get_doc(run_config_id)
+            pinned_owner = (
+                str(pinned.get("tenant_id") or "").strip() if pinned else ""
+            )
+            if pinned_owner and pinned_owner not in (
+                str(tenant_ctx.tenant_id),
+                SYSTEM_TENANT_ID,
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        f"Run configuration '{run_config_id}' belongs to tenant "
+                        f"'{pinned_owner}'. You are acting in tenant "
+                        f"'{tenant_ctx.tenant_id}'."
+                    ),
+                )
+
+        try:
+            project_id = await orchestrator.start_project(
+                project.user_prompt,
+                approval_mode=project.approval_mode,
+                api_key_override=override_key,
+                explicit_bifrost_key=request.headers.get("x-bf-vk"),
+                model_override=model_override,
+                fallback_models_override=fallback_models_override,
+                force_model=force_model_resolved,
+                workflow_id=project.workflow_id,
+                tenant_id=tenant_ctx.tenant_id,
+                run_config_id=run_config_id,
+                reasoning_effort=reasoning_effort,
+                temperature=project.temperature,
+                created_by=tenant_ctx.user_id,
+                llm_connection_identity=connection_identity,
+            )
+        finally:
+            reset_connection_routing_context(routing_token)
+            reset_connection_profile(profile_token)
         
         logging.info("[SMOKE] create_project.end project_id=%s", project_id)
         print(f"? Project created: id={project_id}")
         
         project_data = orchestrator.active_projects[project_id]
+        project_data["llm_connection_identity"] = connection_identity
         project_title = project_data.get("title", "Untitled Project")
         
         # Save project immediately (tenant_id stamped from request context if available)
@@ -329,7 +406,8 @@ async def create_project(
             "reasoning_effort": project_data.get("reasoning_effort"),
             "temperature": project_data.get("temperature"),
             "workflow_id": project_data.get("workflow_id"),
-            "run_config_id": project.run_config_id,
+            "run_config_id": project_data.get("run_config_id"),
+            "llm_connection_identity": connection_identity,
             "created_at": project_data["created_at"],
             "metadata": {"phase": "requirements"},
         }
@@ -337,95 +415,73 @@ async def create_project(
         tenant_id = tenant_ctx.tenant_id
         if tenant_id:
             save_data["tenant_id"] = tenant_id
-        await storage.save_project(project_id, save_data, actor_id=tenant_ctx.user_id)
 
-        if files:
-            initial = None
-            message_store = get_message_store()
-            if message_store:
-                try:
-                    user_msgs = await message_store.get_messages(
-                        project_id, limit=1, only_types=["user"]
-                    )
-                    initial = user_msgs[0] if user_msgs else None
-                except Exception:
-                    initial = None
-            try:
-                docs = await save_message_attachments(
-                    storage=storage,
-                    tenant_id=str(tenant_ctx.tenant_id or ""),
-                    project_id=project_id,
-                    files=files,
-                    message_id=(initial or {}).get("id"),
-                    message_sequence=(initial or {}).get("sequence"),
-                    run_id=project_data.get("run_id"),
-                    created_by=tenant_ctx.user_id,
-                )
-                for doc in docs:
-                    await emit_attachment_uploaded(
-                        project_id=project_id,
-                        tenant_id=str(tenant_ctx.tenant_id or ""),
-                        doc=doc,
-                        run_id=project_data.get("run_id"),
-                        message_id=(initial or {}).get("id"),
-                    )
-            except HTTPException as exc:
-                # R2: never delete the project; mirror send_message rollback on fail.
-                if message_store and initial and initial.get("id"):
-                    await message_store.delete_message_in_project(
-                        project_id, initial["id"]
-                    )
-                    logging.warning(
-                        "[ATTACH] create rolled back message=%s project=%s",
-                        initial["id"],
-                        project_id,
-                    )
-                if files and project.user_prompt != original_user_prompt:
-                    await _revert_files_only_create_prompt(
-                        orchestrator=orchestrator,
-                        storage=storage,
-                        project_id=project_id,
-                        original_user_prompt=original_user_prompt,
-                        actor_id=tenant_ctx.user_id,
-                    )
-                logging.warning(
-                    "[ATTACH] create files failed project=%s - project kept, workflow not started",
-                    project_id,
-                )
-                raise HTTPException(
-                    status_code=exc.status_code,
-                    detail={"error": exc.detail, "project_id": project_id},
-                ) from exc
-        
-        # Start workflow in background
-        async def run_workflow_with_error_handling():
-            try:
-                await orchestrator.run_workflow(project_id)
-            except Exception as e:
-                import traceback
-                error_details = traceback.format_exc()
-                print(f"? WORKFLOW ERROR for {project_id}:\n{error_details}")
-                raise
-        
-        t = create_task_with_context(run_workflow_with_error_handling())
-        try:
-            orchestrator.register_workflow_task(project_id, t)
-        except Exception as exc:
-            logging.warning(
-                "[PROJECTS] project_id=%s register_workflow_task failed: %s",
-                project_id,
-                exc,
+        message_store = get_message_store()
+
+        async def _attach(initial):
+            docs = await save_message_attachments(
+                storage=storage,
+                tenant_id=str(tenant_ctx.tenant_id or ""),
+                project_id=project_id,
+                files=files,
+                message_id=(initial or {}).get("id"),
+                message_sequence=(initial or {}).get("sequence"),
+                run_id=project_data.get("run_id"),
+                created_by=tenant_ctx.user_id,
             )
-            t.cancel()
-        
+            for doc in docs:
+                await emit_attachment_uploaded(
+                    project_id=project_id,
+                    tenant_id=str(tenant_ctx.tenant_id or ""),
+                    doc=doc,
+                    run_id=project_data.get("run_id"),
+                    message_id=(initial or {}).get("id"),
+                )
+
+        async def _revert_prompt_on_attach_failure():
+            if project.user_prompt != original_user_prompt:
+                await _revert_files_only_create_prompt(
+                    orchestrator=orchestrator,
+                    storage=storage,
+                    project_id=project_id,
+                    original_user_prompt=original_user_prompt,
+                    actor_id=tenant_ctx.user_id,
+                )
+
+        launch_routing_token = set_connection_routing_context(
+            storage,
+            tenant_id,
+            request.headers.get("x-bf-vk"),
+            pinned_connection_slug=connection_identity["slug"],
+            pinned_model_id=connection_identity["model_id"],
+            pinned_native_model_id=connection_identity["native_model_id"],
+        )
+        try:
+            await save_and_launch_workflow(
+                storage=storage,
+                orchestrator=orchestrator,
+                tenant_ctx=tenant_ctx,
+                message_store=message_store,
+                project_id=project_id,
+                save_data=save_data,
+                attach_files=_attach if files else None,
+                on_attach_failure=_revert_prompt_on_attach_failure if files else None,
+            )
+        finally:
+            reset_connection_routing_context(launch_routing_token)
+
         return ProjectResponse(
             project_id=project_id,
             status="started",
             user_prompt=project.user_prompt,
             title=project_title
         )
+    except TenantProjectLimitError as exc:
+        raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
     except AgentModelParamsValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.to_detail()) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except HTTPException:
         raise
     except Exception as e:
@@ -454,11 +510,11 @@ async def get_project(
 
     db_project = await storage.load_project(project_id)
     await verify_project_tenant(db_project, tenant_ctx)
+    assistant_available = await is_diagnostic_chat(storage, db_project)
     creator = await project_creator(storage, db_project)
     launch = await project_launch_fields(storage, db_project)
-    user_attachments, user_attachments_truncated = await _load_user_attachments_for_project(
-        storage, db_project, project_id
-    )
+    attachment_fields = await _load_user_attachments_for_project(storage, db_project, project_id)
+    deploy_state = await storage.get_deploy_state(project_id)
 
     # Page-load is the primary trigger for workflow rehydration after a
     # backend restart - the runtime is in-memory only and does not survive.
@@ -549,7 +605,7 @@ async def get_project(
             if cache[pa_run_id]:
                 snap["artifacts"] = cache[pa_run_id]
 
-        cu_status = (
+        sandbox_status = (
             await container_manager.get_container_status(project_id)
             if container_manager
             else {}
@@ -557,15 +613,15 @@ async def get_project(
         lockout = None
         if container_manager is not None:
             lockout = container_manager.session_unavailable_reason(project_id)
-        # Session lockout after failed timeout/recover must surface the banner
-        # even while the project is still in active_projects. Inactive session
-        # with stored files matches the lazy-load needs_container_recovery rule.
-        needs_recovery = bool(lockout) or (
-            not bool(cu_status.get("active")) and len(artifacts or []) > 0
-        )
+        if container_manager is not None:
+            needs_recovery = container_manager.recovery_needed(project_id)
+        else:
+            needs_recovery = len(artifacts or []) > 0
         return {
             "project_id": project_id,
-            "status": project["status"],
+            "status": db_project.get("status") if db_project.get("terminal_transition_id") else project["status"],
+            "terminal_attempt_id": db_project.get("terminal_attempt_id"),
+            "terminal_transition_id": db_project.get("terminal_transition_id"),
             "current_phase": project.get("current_phase"),
             "user_prompt": project["user_prompt"],
             "title": project.get("title", "Untitled Project"),
@@ -576,18 +632,16 @@ async def get_project(
             "requirements": shared_context.get("requirements"),
             "plan": shared_context.get("plan"),
             "artifacts": artifacts,
-            "user_attachments": user_attachments,
-            "user_attachments_truncated": user_attachments_truncated,
-            "deploy_status": shared_context.get("deploy_status", "not_started"),
-            "deploy_error": shared_context.get("deploy_error"),
-            "deployments": shared_context.get("deployments", []),
+            **attachment_fields,
+            **deploy_state,
             "pending_approvals": pending_approvals,
             "current_run_id": current_run_id or project.get("run_id"),
-            "container_ready": bool(cu_status.get("active")) and not lockout,
+            "assistant_available": assistant_available,
+            "container_ready": bool(sandbox_status.get("active")) and not lockout,
             "needs_recovery": needs_recovery,
             "needs_container_recovery": needs_recovery,
             "artifact_count": len(artifacts or []),
-            **cu_status,
+            **sandbox_status,
         }
     
     # Project not in memory - use lazy loading if available
@@ -634,7 +688,9 @@ async def get_project(
 
             return {
                 "project_id": project_id,
-                "status": state.project.get("status", "completed"),
+                "status": db_project.get("status") if db_project.get("terminal_transition_id") else state.project.get("status", "completed"),
+                "terminal_attempt_id": db_project.get("terminal_attempt_id"),
+                "terminal_transition_id": db_project.get("terminal_transition_id"),
                 "current_phase": state.project.get("current_phase"),
                 "user_prompt": state.project.get("user_prompt", ""),
                 "title": state.project.get("title", "Untitled Project"),
@@ -645,13 +701,11 @@ async def get_project(
                 "requirements": state.context.get("requirements"),
                 "plan": state.context.get("plan"),
                 "artifacts": artifacts,
-            "user_attachments": user_attachments,
-            "user_attachments_truncated": user_attachments_truncated,
-                "deploy_status": state.context.get("deploy_status", "not_started"),
-                "deploy_error": state.context.get("deploy_error"),
-                "deployments": state.context.get("deployments", []),
+                **attachment_fields,
+                **deploy_state,
                 "pending_approvals": state.approvals,
                 "current_run_id": current_run_id,
+                "assistant_available": assistant_available,
                 "environment_id": None,
                 "repo_path": None,
                 # Lazy loading / recovery status
@@ -718,10 +772,16 @@ async def get_project(
                     snap["artifacts"] = cache[pa_run_id]
 
             artifact_count = len(artifacts)
+            if container_manager is not None:
+                needs_recovery = container_manager.recovery_needed(project_id)
+            else:
+                needs_recovery = artifact_count > 0
 
             return {
                 "project_id": project_id,
                 "status": db_project.get("status", "completed"),
+                "terminal_attempt_id": db_project.get("terminal_attempt_id"),
+                "terminal_transition_id": db_project.get("terminal_transition_id"),
                 "current_phase": db_project.get("current_phase") or metadata.get("phase"),
                 "user_prompt": db_project.get("user_prompt", ""),
                 "title": db_project.get("title", "Untitled Project"),
@@ -732,18 +792,16 @@ async def get_project(
                 "requirements": (ctx or {}).get("requirements") if ctx else None,
                 "plan": (ctx or {}).get("plan") if ctx else None,
                 "artifacts": artifacts,
-            "user_attachments": user_attachments,
-            "user_attachments_truncated": user_attachments_truncated,
-                "deploy_status": (ctx or {}).get("deploy_status", "not_started"),
-                "deploy_error": (ctx or {}).get("deploy_error"),
-                "deployments": (ctx or {}).get("deployments", []),
+                **attachment_fields,
+                **deploy_state,
                 "pending_approvals": pending_approvals,
                 "current_run_id": current_run_id,
+                "assistant_available": assistant_available,
                 "environment_id": None,
                 "repo_path": None,
                 "container_ready": False,
-                "needs_recovery": artifact_count > 0,
-                "needs_container_recovery": artifact_count > 0,
+                "needs_recovery": needs_recovery,
+                "needs_container_recovery": needs_recovery,
                 "artifact_count": artifact_count,
             }
     
@@ -755,12 +813,6 @@ async def recover_project(
     project_id: str,
     tenant_ctx: TenantContext = Depends(get_tenant_context),
 ):
-    """
-    Recover project container from stored artifacts.
-    
-    Creates a fresh container and restores all files from DB.
-    Enables continued coding workflow after recovery.
-    """
     project_loader = get_project_loader()
     storage = get_storage()
     
@@ -773,7 +825,10 @@ async def recover_project(
     await verify_project_tenant(db_project, tenant_ctx)
     
     try:
-        result = await project_loader.recover_container(project_id)
+        # The recovered session closes like any other once no work runs; the next
+        # work reopens the restored workspace.
+        async with project_sandbox_work(get_orchestrator(), project_id):
+            result = await project_loader.recover_container(project_id)
         return {
             "project_id": project_id,
             **result,
@@ -819,6 +874,8 @@ async def list_projects(
     updated_to: Optional[datetime] = Query(None),
     sort_by: str = Query(PROJECT_LIST_DEFAULT_SORT),
     sort_dir: str = Query("desc", pattern="^(asc|desc)$"),
+    finished: Optional[bool] = Query(None),
+    runs_workflow: Optional[str] = Query(None),
     tenant_ctx: TenantContext = Depends(get_tenant_context),
 ):
     """List projects with backend pagination, filters, sorting, and tenant scope."""
@@ -848,6 +905,8 @@ async def list_projects(
         updated_to=updated_to,
         sort_by=sort_by,
         sort_dir=sort_dir,
+        finished=finished,
+        workflow_refs=await _runs_workflow_filter(storage, runs_workflow),
     )
     await attach_creators(storage, page["projects"])
 

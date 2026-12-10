@@ -1,13 +1,10 @@
 import { useCallback, useRef, useState } from 'react'
 import { Loader, Paperclip, Send, XCircle } from 'lucide-react'
 import { notify } from '../../utils_notify'
-import {
-  ATTACHMENT_FILE_ACCEPT,
-  DEFAULT_MAX_ATTACHMENT_BYTES,
-  DEFAULT_MAX_ATTACHMENT_FILES,
-  mergeAttachmentFiles,
-} from '../../utils/attachmentFiles'
+import { mergeAttachmentFiles } from '../../utils/attachmentFiles'
+import { useUploadLimits } from '../../hooks/useUploadLimits'
 import AttachmentFileChip from './AttachmentFileChip'
+import { useTranslation } from '../../localization/useTranslation'
 
 /**
  * Modern chat composer with inline attachment chips (DeepSeek / Qwen style).
@@ -15,46 +12,52 @@ import AttachmentFileChip from './AttachmentFileChip'
 export default function AttachmentComposer({
   value,
   onChange,
+  onFocus,
   files = [],
   onFilesChange,
   onSubmit,
-  placeholder = 'Send a message...',
+  placeholder,
   disabled = false,
   submitDisabled = false,
   loading = false,
   submitOnEnter = true,
   minRows = 1,
-  maxFiles = DEFAULT_MAX_ATTACHMENT_FILES,
-  maxBytes = DEFAULT_MAX_ATTACHMENT_BYTES,
+  maxFiles,
+  maxBytes,
   variant = 'chat',
   submitMode = 'send',
   footer = null,
   className = '',
 }) {
+  const t = useTranslation()
   const fileInputRef = useRef(null)
   const [dragOver, setDragOver] = useState(false)
+  const limits = useUploadLimits()
+  const fileLimit = maxFiles ?? limits.maxFiles
+  const byteLimit = maxBytes ?? limits.maxBytes
 
   const addFiles = useCallback(
     (incoming) => {
       if (!incoming?.length || disabled) return
-      const { files: merged, rejected } = mergeAttachmentFiles(files, incoming, { maxFiles, maxBytes })
+      const { files: merged, rejected } = mergeAttachmentFiles(files, incoming, {
+        maxFiles: fileLimit,
+        maxBytes: byteLimit,
+      })
       if (rejected.length) {
         const reason = rejected[0].reason
         notify({
-          title: 'Cannot attach file',
+          title: t('chat.attachFailed'),
           message:
             reason === 'max_files'
-              ? `Maximum ${maxFiles} files per message.`
-              : reason === 'file_type'
-                ? 'Allowed types: pdf, docx, xlsx, txt, md, py, png, jpg.'
-                : `Each file must be under ${Math.round(maxBytes / (1024 * 1024))} MB.`,
+              ? t('chat.fileLimit', { count: fileLimit })
+              : t('chat.fileSize', { size: Math.round(byteLimit / (1024 * 1024)) }),
           variant: 'error',
           ttl: 5000,
         })
       }
       if (merged.length !== files.length) onFilesChange?.(merged)
     },
-    [disabled, files, maxBytes, maxFiles, onFilesChange],
+    [byteLimit, disabled, fileLimit, files, onFilesChange, t],
   )
 
   const removeFile = (index) => {
@@ -62,7 +65,7 @@ export default function AttachmentComposer({
   }
 
   const onKeyDown = (e) => {
-    if (!submitOnEnter || e.key !== 'Enter' || e.shiftKey) return
+    if (!submitOnEnter || e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return
     e.preventDefault()
     if (!submitDisabled && !disabled && !loading) onSubmit?.()
   }
@@ -81,19 +84,19 @@ export default function AttachmentComposer({
 
   const isHome = variant === 'home'
   const shellClass = isHome
-    ? 'rounded-lg border border-slate-600 bg-slate-700 focus-within:ring-2 focus-within:ring-blue-500'
-    : 'rounded-2xl border border-slate-600/80 bg-slate-800 shadow-lg focus-within:border-blue-500/60 focus-within:ring-2 focus-within:ring-blue-500/30'
+    ? 'rounded-lg border border-control-line bg-mist focus-within:ring-2 focus-within:ring-focus'
+    : 'rounded-2xl border border-control-line bg-paper shadow-lg focus-within:border-focus focus-within:ring-2 focus-within:ring-focus'
 
   const SubmitIcon = submitMode === 'interrupt' ? XCircle : Send
   const submitClass =
     submitMode === 'interrupt'
-      ? 'bg-red-600 hover:bg-red-700 disabled:bg-slate-700'
-      : 'bg-blue-600 hover:bg-blue-700 disabled:bg-slate-700'
+      ? 'bg-danger-fill text-danger-fg hover:bg-danger-fill/90 disabled:bg-mist'
+      : 'bg-action text-action-fg hover:bg-action-hover disabled:bg-mist'
 
   return (
     <div className={className}>
       <div
-        className={`relative transition-colors ${shellClass} ${dragOver ? 'border-blue-400/70 bg-slate-800/90' : ''}`}
+        className={`relative transition-colors ${shellClass} ${dragOver ? 'border-info-line bg-paper' : ''}`}
         onDragEnter={(e) => {
           e.preventDefault()
           if (!disabled) setDragOver(true)
@@ -108,8 +111,8 @@ export default function AttachmentComposer({
         onDrop={onDrop}
       >
         {dragOver && !disabled && (
-          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-2xl bg-blue-500/10 border-2 border-dashed border-blue-400/50">
-            <span className="text-sm text-blue-200">Drop files to attach</span>
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-2xl bg-info-soft border-2 border-dashed border-info-line">
+            <span className="text-sm text-info">{t('chat.dropFiles')}</span>
           </div>
         )}
 
@@ -129,11 +132,12 @@ export default function AttachmentComposer({
         <textarea
           value={value}
           onChange={(e) => onChange?.(e.target.value)}
+          onFocus={onFocus}
           onKeyDown={onKeyDown}
-          placeholder={placeholder}
+          placeholder={placeholder ?? t('chat.placeholder')}
           rows={minRows}
           disabled={disabled}
-          className={`w-full resize-none bg-transparent text-slate-100 placeholder:text-slate-500 focus:outline-none ${
+          className={`w-full resize-none bg-transparent text-ink placeholder:text-ash focus:outline-none ${
             isHome ? 'px-4 py-3 text-base min-h-[8rem]' : 'px-4 py-3 text-base min-h-[52px] max-h-[200px]'
           }`}
         />
@@ -144,22 +148,22 @@ export default function AttachmentComposer({
               ref={fileInputRef}
               type="file"
               multiple
-              accept={ATTACHMENT_FILE_ACCEPT}
               className="hidden"
               disabled={disabled}
               onChange={onPickFiles}
             />
             <button
               type="button"
-              disabled={disabled || files.length >= maxFiles}
+              disabled={disabled || files.length >= fileLimit}
               onClick={() => fileInputRef.current?.click()}
-              title="Attach files"
-              className="p-2 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-700/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+              title={t('chat.attachFiles')}
+              aria-label={t('chat.attachFiles')}
+              className="p-2 rounded-lg text-ash hover:text-ink hover:bg-mist-soft disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
             >
               <Paperclip className="w-5 h-5" />
             </button>
-            <span className="hidden sm:inline text-[11px] text-slate-600">
-              Up to {maxFiles} files · {Math.round(maxBytes / (1024 * 1024))} MB each
+            <span className="hidden sm:inline text-xs text-ash">
+              {t('chat.attachmentHint', { count: fileLimit, size: Math.round(byteLimit / (1024 * 1024)) })}
             </span>
           </div>
 
@@ -168,8 +172,9 @@ export default function AttachmentComposer({
               type="button"
               onClick={onSubmit}
               disabled={submitDisabled || disabled || loading}
-              title={submitMode === 'interrupt' ? 'Stop, revert, and send' : 'Send message'}
-              className={`${submitClass} disabled:cursor-not-allowed text-white w-10 h-10 rounded-xl transition-colors flex items-center justify-center flex-shrink-0`}
+              title={t(submitMode === 'interrupt' ? 'chat.interrupt' : 'chat.send')}
+              aria-label={t(submitMode === 'interrupt' ? 'chat.interrupt' : 'chat.send')}
+              className={`${submitClass} disabled:cursor-not-allowed disabled:text-ash w-10 h-10 rounded-xl transition-colors flex items-center justify-center flex-shrink-0`}
             >
               {loading ? <Loader className="w-4 h-4 animate-spin" /> : <SubmitIcon className="w-4 h-4" />}
             </button>

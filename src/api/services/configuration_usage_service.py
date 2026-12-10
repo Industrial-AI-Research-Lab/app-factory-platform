@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
-from config.agent_loader import dedupe_agent_configs_by_wire_name
 from config.configuration_resolution import SYSTEM_TENANT_ID, agent_wire_name_from_doc
 
 
@@ -64,26 +63,6 @@ def _resolve_agent_usage_key(
     if system_key in agent_lookup:
         return system_key if include_tenant else workflow_usage_agent_key(agent_ref)
     return None
-
-
-async def list_visible_workflow_definitions_for_usage(
-    storage: Any,
-    *,
-    tenant_id: str | None,
-    is_root: bool,
-    enabled_only: bool = True,
-) -> list[dict[str, Any]]:
-    """Return workflow definitions using the same scope as the workflows API."""
-    lookup_tenant = None if is_root else tenant_id
-    workflows = await storage.get_workflow_definitions(tenant_id=lookup_tenant)
-    workflow_docs = [w for w in workflows if isinstance(w, dict)]
-    if lookup_tenant and enabled_only:
-        workflow_docs = dedupe_agent_configs_by_wire_name(
-            workflow_docs,
-            str(lookup_tenant),
-            enabled_only=True,
-        )
-    return workflow_docs
 
 
 def build_workflow_usage_by_agent(

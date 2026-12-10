@@ -1,26 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { maskBrand } from '../utils/brand'
 import { Download, Eye, FileText, FolderOpen, Pencil, RefreshCw, Trash2, Upload, X } from 'lucide-react'
 
 import FilePreview from '../components/FilePreview'
-import TopNavLinks from '../components/TopNavLinks'
 import { useAuth } from '../hooks/useAuth.jsx'
-import {
-  ALLOWED_ATTACHMENT_EXTENSIONS,
-  ATTACHMENT_FILE_ACCEPT,
-  DEFAULT_MAX_ATTACHMENT_BYTES,
-  formatAttachmentBytes,
-  mergeAttachmentFiles,
-} from '../utils/attachmentFiles'
+import { useUploadLimits } from '../hooks/useUploadLimits'
+import { formatAttachmentBytes, mergeAttachmentFiles } from '../utils/attachmentFiles'
 import { isPreviewable } from '../utils/filePreview'
-import { apiFetch, openPresignedDownload } from '../utils_api'
+import { apiFetch, openPresignedDownload, readApiError } from '../utils_api'
 import { notify } from '../utils_notify'
+import { useTranslation } from '../localization/useTranslation'
+import { adminApiDetail, artifactFileLabels } from '../localization/adminEntityCopy'
 
-const ALLOWED_HINT = ALLOWED_ATTACHMENT_EXTENSIONS.map((e) => e.replace('.', '')).join(', ')
-const SIZE_HINT = formatAttachmentBytes(DEFAULT_MAX_ATTACHMENT_BYTES)
-const REJECT_HINT = `Allowed types: ${ALLOWED_HINT}, up to ${SIZE_HINT}.`
+const sizeHint = (limits) => formatAttachmentBytes(limits.maxBytes)
 const INPUT_CLASS =
-  'w-full bg-slate-900 border border-slate-600 rounded px-3 py-2 text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:border-blue-500'
-const LABEL_CLASS = 'block text-xs text-slate-400 mb-1'
+  'w-full bg-paper border border-control-line rounded px-3 py-2 text-sm text-ink placeholder:text-ash'
+const LABEL_CLASS = 'block text-xs text-ash mb-1'
 
 function TextField({ id, label, value, onChange, placeholder, disabled }) {
   return (
@@ -39,14 +34,14 @@ function TextField({ id, label, value, onChange, placeholder, disabled }) {
   )
 }
 
-async function downloadWithAuth(downloadUrl, notifyFn) {
+async function downloadWithAuth(downloadUrl, notifyFn, t) {
   if (!downloadUrl) return
   try {
     await openPresignedDownload(downloadUrl)
   } catch (err) {
     console.error('Download failed:', err)
     notifyFn({
-      title: 'Download failed',
+      title: t('adminUi.downloadFailed'),
       message: String(err).slice(0, 300),
       variant: 'error',
       ttl: 6000,
@@ -56,16 +51,26 @@ async function downloadWithAuth(downloadUrl, notifyFn) {
 
 /** Click-or-drop picker. `multiple` is the create dropzone; compact stays one-file replace. */
 function FilePicker({ file, files, onPick, disabled, label, compact = false, multiple = false }) {
+  const t = useTranslation()
   const inputRef = useRef(null)
   const [dragOver, setDragOver] = useState(false)
+  const limits = useUploadLimits()
   const selected = multiple ? (files || []) : (file ? [file] : [])
 
   const pick = (incoming) => {
     const list = Array.from(incoming || []).filter(Boolean)
     if (!list.length) return
-    const { files: merged, rejected } = mergeAttachmentFiles(multiple ? selected : [], list)
+    const { files: merged, rejected } = mergeAttachmentFiles(multiple ? selected : [], list, limits)
     if (rejected.length) {
-      notify({ title: 'File rejected', message: REJECT_HINT, variant: 'error', ttl: 6000 })
+      notify({
+        title: t('adminUi.fileRejected'),
+        message:
+          rejected[0].reason === 'max_files'
+            ? t('adminUi.tooManyFiles', { max: limits.maxFiles })
+            : t('adminUi.fileTooLarge', { size: sizeHint(limits) }),
+        variant: 'error',
+        ttl: 6000,
+      })
     }
     if (!multiple) {
       if (merged[0]) onPick(merged[0])
@@ -97,22 +102,21 @@ function FilePicker({ file, files, onPick, disabled, label, compact = false, mul
         setDragOver(false)
         if (!disabled) pick(e.dataTransfer.files)
       }}
-      className={`flex flex-col items-center justify-center rounded-lg border-2 border-dashed text-center transition-colors focus:outline-none focus:border-blue-500 ${
+      className={`flex flex-col items-center justify-center rounded-lg border-2 border-dashed text-center transition-colors focus:outline-none focus:border-ink ${
         compact ? 'min-h-[68px] px-4 py-3' : 'min-h-[132px] px-6 py-6'
       } ${
         disabled
-          ? 'border-slate-700 bg-slate-900/40 cursor-not-allowed'
+          ? 'border-hairline bg-canvas cursor-not-allowed'
           : dragOver
-            ? 'border-blue-400 bg-blue-950/25 cursor-pointer'
+            ? 'border-info-line bg-info-soft cursor-pointer'
             : selected.length
-              ? 'border-emerald-600/60 bg-emerald-950/10 hover:border-emerald-500 cursor-pointer'
-              : 'border-slate-600 bg-slate-900/50 hover:border-blue-500/60 cursor-pointer'
+              ? 'border-success-line bg-success-soft hover:border-success cursor-pointer'
+              : 'border-hairline bg-canvas hover:border-info cursor-pointer'
       }`}
     >
       <input
         ref={inputRef}
         type="file"
-        accept={ATTACHMENT_FILE_ACCEPT}
         multiple={multiple}
         tabIndex={-1}
         className="hidden"
@@ -124,19 +128,19 @@ function FilePicker({ file, files, onPick, disabled, label, compact = false, mul
       />
       {selected.length && !multiple ? (
         <>
-          <FileText className={compact ? 'w-4 h-4 text-emerald-400/90' : 'w-7 h-7 text-emerald-400/90'} />
-          <p className="mt-1 text-sm text-slate-100 font-mono break-all">{selected[0].name}</p>
-          <p className="text-xs text-slate-400">{formatAttachmentBytes(selected[0].size)}, click to replace</p>
+          <FileText className={compact ? 'w-4 h-4 text-success' : 'w-7 h-7 text-success'} />
+          <p className="mt-1 text-sm text-ink font-mono break-all">{selected[0].name}</p>
+          <p className="text-xs text-ash">{formatAttachmentBytes(selected[0].size)}{t('adminUi.clickToReplace')}</p>
         </>
       ) : (
         <>
           {!compact && (
-            <div className="mb-2 flex h-11 w-11 items-center justify-center rounded-full bg-slate-800 border border-slate-600">
-              <Upload className="w-5 h-5 text-slate-400" />
+            <div className="mb-2 flex h-11 w-11 items-center justify-center rounded-full bg-paper border border-hairline">
+              <Upload className="w-5 h-5 text-ash" />
             </div>
           )}
-          <p className="text-sm text-slate-200">{compact ? 'Drop a replacement file' : 'Drop files here'}</p>
-          <p className="text-xs text-slate-500">or click to browse</p>
+          <p className="text-sm text-ink">{compact ? t('adminUi.dropAReplacementFile') : t('adminUi.dropFilesHere')}</p>
+          <p className="text-xs text-ash">{t('adminUi.orClickToBrowse')}</p>
         </>
       )}
     </div>
@@ -144,6 +148,7 @@ function FilePicker({ file, files, onPick, disabled, label, compact = false, mul
 }
 
 function ArtifactCard({ artifact, saving, onSaveMeta, onReplace, onDelete, onView }) {
+  const t = useTranslation()
   const [editing, setEditing] = useState(false)
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
@@ -160,66 +165,67 @@ function ArtifactCard({ artifact, saving, onSaveMeta, onReplace, onDelete, onVie
   const savingFile = !!saving[`replace:${artifact.id}`]
   const deleting = !!saving[`del:${artifact.id}`]
   const viewable = isPreviewable(artifact.filename)
+  const labels = artifactFileLabels(t, artifact.filename)
 
   return (
-    <div className="bg-slate-800 border border-slate-700 rounded-lg p-4">
+    <div className="bg-paper border border-hairline rounded-lg p-4">
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
           {viewable ? (
             <button
               onClick={() => onView(artifact)}
-              className="text-sm font-semibold text-slate-100 break-words text-left hover:text-blue-300 hover:underline"
-              title={`View ${artifact.filename}`}
+              className="text-sm font-semibold text-ink break-words text-left hover:text-info hover:underline"
+              title={labels.view}
             >
-              {artifact.title || artifact.filename}
+              {maskBrand(artifact.title) || maskBrand(artifact.filename)}
             </button>
           ) : (
-            <div className="text-sm font-semibold text-slate-100 break-words">
-              {artifact.title || artifact.filename}
+            <div className="text-sm font-semibold text-ink break-words">
+              {maskBrand(artifact.title) || maskBrand(artifact.filename)}
             </div>
           )}
-          <div className="text-xs text-slate-400 mt-1 break-all font-mono">
-            {artifact.filename}
+          <div className="text-xs text-ash mt-1 break-all font-mono">
+            {maskBrand(artifact.filename)}
             {artifact.size_bytes != null && (
               <span className="font-sans"> ({formatAttachmentBytes(artifact.size_bytes)})</span>
             )}
           </div>
           {artifact.description ? (
-            <div className="text-xs text-slate-300 mt-2 break-words line-clamp-2">{artifact.description}</div>
+            <div className="text-xs text-graphite mt-2 break-words line-clamp-2">{maskBrand(artifact.description)}</div>
           ) : null}
         </div>
         <div className="flex items-center gap-2 shrink-0">
           {viewable && (
             <button
               onClick={() => onView(artifact)}
-              title={`View ${artifact.filename}`}
-              className="text-xs px-3 py-2 bg-blue-600 hover:bg-blue-700 rounded flex items-center gap-1.5"
+              title={labels.view}
+              className="text-xs px-3 py-2 bg-action text-action-fg hover:bg-action-hover rounded flex items-center gap-1.5"
             >
               <Eye className="w-3.5 h-3.5" />
-              View
+              {t('adminUi.view')}
             </button>
           )}
           <button
-            onClick={() => downloadWithAuth(artifact.download_url, notify)}
-            title="Download"
-            className="text-xs px-3 py-2 bg-slate-700 hover:bg-slate-600 rounded flex items-center gap-1.5"
+            onClick={() => downloadWithAuth(artifact.download_url, notify, t)}
+            title={t('adminUi.download')}
+            className="text-xs px-3 py-2 bg-paper border border-hairline hover:bg-mist-soft rounded flex items-center gap-1.5"
           >
             <Download className="w-3.5 h-3.5" />
-            Download
+            {t('adminUi.download')}
           </button>
           <button
             onClick={() => (editing ? setEditing(false) : openEditor())}
             aria-expanded={editing}
-            className="text-xs px-3 py-2 bg-slate-700 hover:bg-slate-600 rounded flex items-center gap-1.5"
+            className="text-xs px-3 py-2 bg-paper border border-hairline hover:bg-mist-soft rounded flex items-center gap-1.5"
           >
             {editing ? <X className="w-3.5 h-3.5" /> : <Pencil className="w-3.5 h-3.5" />}
-            {editing ? 'Close' : 'Edit'}
+            {editing ? t('adminUi.close') : t('adminUi.edit')}
           </button>
           <button
             onClick={() => onDelete(artifact.id)}
             disabled={deleting}
-            title="Delete"
-            className="text-xs px-2.5 py-2 bg-red-600/90 hover:bg-red-700 disabled:bg-slate-700 rounded"
+            title={t('adminUi.delete')}
+            className="text-xs px-2.5 py-2 bg-danger-soft hover:bg-danger-soft disabled:bg-mist rounded"
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>
@@ -227,22 +233,22 @@ function ArtifactCard({ artifact, saving, onSaveMeta, onReplace, onDelete, onVie
       </div>
 
       {editing && (
-        <div className="mt-4 pt-4 border-t border-slate-700 space-y-4">
+        <div className="mt-4 pt-4 border-t border-hairline space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <TextField
               id={`title-${artifact.id}`}
-              label="Title"
+              label={t('adminUi.title')}
               value={title}
               onChange={setTitle}
-              placeholder={artifact.filename}
+              placeholder={maskBrand(artifact.filename)}
               disabled={savingMeta}
             />
             <TextField
               id={`desc-${artifact.id}`}
-              label="Description"
+              label={t('adminUi.description')}
               value={description}
               onChange={setDescription}
-              placeholder="What agents should use this for"
+              placeholder={t('adminUi.whatAgentsShouldUseThisFor')}
               disabled={savingMeta}
             />
           </div>
@@ -251,28 +257,28 @@ function ArtifactCard({ artifact, saving, onSaveMeta, onReplace, onDelete, onVie
               if (await onSaveMeta(artifact.id, { title, description })) setEditing(false)
             }}
             disabled={savingMeta}
-            className="px-3 py-2 text-sm bg-blue-600 hover:bg-blue-700 disabled:bg-slate-600 rounded"
+            className="px-3 py-2 text-sm bg-action text-action-fg hover:bg-action-hover disabled:bg-mist disabled:text-ash rounded"
           >
-            {savingMeta ? 'Saving...' : 'Save details'}
+            {savingMeta ? t('adminUi.saving') : t('adminUi.saveDetails')}
           </button>
 
-          <div className="pt-3 border-t border-slate-700/70">
-            <div className={LABEL_CLASS}>Replace file</div>
+          <div className="pt-3 border-t border-hairline">
+            <div className={LABEL_CLASS}>{t('adminUi.replaceFile')}</div>
             <FilePicker
               compact
               file={file}
               onPick={setFile}
               disabled={savingFile}
-              label={`Choose a replacement file for ${artifact.filename}`}
+              label={labels.replace}
             />
             <button
               onClick={async () => {
                 if (await onReplace(artifact.id, file)) setEditing(false)
               }}
               disabled={!file || savingFile}
-              className="mt-2 px-3 py-2 text-xs bg-slate-700 hover:bg-slate-600 disabled:opacity-50 rounded"
+              className="mt-2 px-3 py-2 text-xs bg-paper border border-hairline hover:bg-mist-soft disabled:opacity-50 rounded"
             >
-              {savingFile ? 'Replacing...' : 'Replace'}
+              {savingFile ? t('adminUi.replacing') : t('adminUi.replace')}
             </button>
           </div>
         </div>
@@ -282,22 +288,25 @@ function ArtifactCard({ artifact, saving, onSaveMeta, onReplace, onDelete, onVie
 }
 
 export default function TenantArtifacts() {
+  const t = useTranslation()
   const { user } = useAuth()
   const tenantId = user?.tenant_id || ''
+  const limits = useUploadLimits()
 
   const [artifacts, setArtifacts] = useState([])
   const [listTruncated, setListTruncated] = useState(false)
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState(null)
+  const [loadError, setError] = useState(null)
   const [refreshTick, setRefreshTick] = useState(0)
   const [saving, setSaving] = useState({})
   const [previewing, setPreviewing] = useState(null)
 
   const [createFiles, setCreateFiles] = useState([])
+  const error = loadError && adminApiDetail(t, loadError, 'adminUi.failedToLoadTenantArtifacts')
 
   const fetchArtifacts = useCallback(async () => {
     if (!tenantId) {
-      setError('Your account is not bound to a tenant.')
+      setError({ translationKey: 'adminUi.yourAccountIsNotBoundToA' })
       setArtifacts([])
       setListTruncated(false)
       setLoading(false)
@@ -309,14 +318,13 @@ export default function TenantArtifacts() {
     try {
       const res = await apiFetch(`/tenants/${tenantId}/artifacts`)
       if (!res.ok) {
-        const e = await res.json().catch(() => ({}))
-        throw new Error(e.detail || 'Failed to load tenant artifacts')
+        throw await readApiError(res)
       }
       const data = await res.json()
       setArtifacts(data.artifacts || [])
       setListTruncated(Boolean(data.truncated))
     } catch (err) {
-      setError(err.message || 'Failed to load tenant artifacts')
+      setError(err)
       setListTruncated(false)
     } finally {
       setLoading(false)
@@ -340,7 +348,7 @@ export default function TenantArtifacts() {
       setRefreshTick((t) => t + 1)
       return true
     } catch (err) {
-      notify({ title: labels.failure, message: String(err).slice(0, 300), variant: 'error', ttl: 6000 })
+      notify({ title: labels.failure, message: maskBrand(String(err).slice(0, 300)), variant: 'error', ttl: 6000 })
       return false
     } finally {
       setSaving((prev) => ({ ...prev, [key]: false }))
@@ -392,7 +400,7 @@ export default function TenantArtifacts() {
   }
 
   const deleteArtifact = (artifactId) => {
-    if (!confirm('Delete this tenant artifact? Agents will no longer be able to read it.')) return
+    if (!confirm(t('adminUi.deleteThisTenantArtifactAgentsWillNo'))) return
     return runMutation(
       `del:${artifactId}`,
       () => apiFetch(`/tenants/${tenantId}/artifacts/${artifactId}`, { method: 'DELETE' }),
@@ -401,79 +409,67 @@ export default function TenantArtifacts() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-900 text-white">
-      <header className="bg-slate-800 border-b border-slate-700 px-4 py-2 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <span className="text-lg font-semibold">AppFactory</span>
-          <span className="text-slate-500">/</span>
-          <span className="text-sm text-slate-300">Tenant Artifacts</span>
-        </div>
-        <TopNavLinks />
-      </header>
+    <div className="min-h-screen bg-canvas text-ink">
 
       <main className="max-w-4xl mx-auto px-4 py-6">
         <div className="flex items-center justify-between mb-3">
           <h1 className="text-xl font-bold flex items-center gap-2">
             <FolderOpen className="w-5 h-5" />
-            Tenant Artifacts
+            {t('adminUi.tenantArtifacts')}
           </h1>
           <button
             onClick={() => setRefreshTick((t) => t + 1)}
             disabled={loading}
-            className="px-3 py-1.5 text-xs bg-slate-700 hover:bg-slate-600 rounded flex items-center gap-1 disabled:opacity-50"
+            className="px-3 py-1.5 text-xs bg-paper border border-hairline hover:bg-mist-soft rounded flex items-center gap-1 disabled:opacity-50"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            Refresh
+            {t('adminUi.refresh')}
           </button>
         </div>
 
-        <p className="text-sm text-slate-400 leading-relaxed mb-2">
-          A shared cabinet for the whole tenant: upload a reference document once and every project in this tenant
-          can use it. Agents discover these files with <code className="text-slate-300">tenant_artifact_list</code> and
-          read them with <code className="text-slate-300">tenant_artifact_fetch</code>. Unlike project chat
-          attachments, nothing here is private to a single project. Use <span className="text-slate-300">View</span> to
-          read a file in place: text opens in a read-only editor, images render inline.
+        <p className="text-sm text-ash leading-relaxed mb-2">
+          {t('adminUi.aSharedCabinetForTheWholeTenant')} <code className="text-graphite">tenant_artifact_list</code> {t('adminUi.andReadThemWith')} <code className="text-graphite">tenant_artifact_fetch</code>{t('adminUi.unlikeProjectChatAttachmentsNothingHereIs')} <span className="text-graphite">{t('adminUi.view')}</span> {t('adminUi.toReadAFileInPlaceText')}
         </p>
-        <p className="text-xs text-slate-500 mb-4">
-          Allowed types: {ALLOWED_HINT}. Up to {SIZE_HINT} per file. Tenant ID:{' '}
-          <span className="font-mono text-slate-400">{tenantId || 'N/A'}</span>
+        <p className="text-xs text-ash mb-4">
+          {t('adminUi.anyTypeUpToPerFileTenantId', { size: sizeHint(limits) })}{' '}
+          <span className="font-mono text-ash">{tenantId || 'N/A'}</span>
         </p>
 
         {error && (
-          <div className="bg-red-900/50 border border-red-700 text-red-200 px-4 py-2 rounded mb-4 text-sm">
-            {error}
+          <div className="bg-danger-soft border border-danger-line text-danger px-4 py-2 rounded mb-4 text-sm">
+            {maskBrand(error)}
           </div>
         )}
-        {loading && <div className="text-slate-400 text-sm">Loading...</div>}
+        {loading && <div className="text-ash text-sm">{t('adminUi.loading')}</div>}
 
         {!loading && !error && (
           <>
-            <section className="bg-slate-800 border border-slate-700 rounded-lg p-4 mb-6">
-              <h2 className="text-sm font-semibold text-slate-200 mb-3">Upload artifacts</h2>
+            <section className="bg-paper border border-hairline rounded-lg p-4 mb-6">
+              <h2 className="text-sm font-semibold text-ink mb-3">{t('adminUi.uploadArtifacts')}</h2>
               <div className="space-y-3">
                 <FilePicker
                   multiple
                   files={createFiles}
                   onPick={setCreateFiles}
                   disabled={!!saving.create}
-                  label="Choose files to upload"
+                  label={t('adminUi.chooseFilesToUpload')}
                 />
                 {createFiles.length > 0 && (
                   <ul className="space-y-1">
                     {createFiles.map((file, index) => (
                       <li
                         key={`${file.name}:${file.size}:${file.lastModified}`}
-                        className="flex items-center justify-between gap-2 text-xs text-slate-300 font-mono bg-slate-900/60 border border-slate-700 rounded px-2 py-1.5"
+                        className="flex items-center justify-between gap-2 text-xs text-graphite font-mono bg-canvas border border-hairline rounded px-2 py-1.5"
                       >
                         <span className="truncate">
                           {file.name}
-                          <span className="font-sans text-slate-500"> ({formatAttachmentBytes(file.size)})</span>
+                          <span className="font-sans text-ash"> ({formatAttachmentBytes(file.size)})</span>
                         </span>
                         <button
                           type="button"
                           onClick={() => setCreateFiles((prev) => prev.filter((_, i) => i !== index))}
-                          className="shrink-0 text-slate-500 hover:text-slate-200"
-                          aria-label={`Remove ${file.name}`}
+                          className="shrink-0 text-ash hover:text-ink"
+                          aria-label={t('adminUi.removeNamedFile', { name: file.name })}
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
@@ -484,35 +480,35 @@ export default function TenantArtifacts() {
                 <button
                   onClick={createArtifact}
                   disabled={!createFiles.length || !!saving.create}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-sm bg-blue-600 hover:bg-blue-700 disabled:bg-slate-600 disabled:text-slate-400 rounded"
+                  className="inline-flex items-center gap-2 px-4 py-2 text-sm bg-action text-action-fg hover:bg-action-hover disabled:bg-mist disabled:text-ash rounded"
                 >
                   <Upload className="w-4 h-4" />
                   {saving.create
-                    ? 'Uploading...'
+                    ? t('adminUi.uploading')
                     : createFiles.length > 1
-                      ? `Upload ${createFiles.length} files`
-                      : 'Upload'}
+                      ? t('adminUi.uploadFiles', { length: createFiles.length })
+                      : t('adminUi.upload')}
                 </button>
               </div>
             </section>
 
-            <h2 className="text-sm font-semibold text-slate-200 mb-3">
-              Shared files
-              {artifacts.length > 0 && <span className="text-slate-500 font-normal"> ({artifacts.length})</span>}
+            <h2 className="text-sm font-semibold text-ink mb-3">
+              {t('adminUi.sharedFiles')}
+              {artifacts.length > 0 && <span className="text-ash font-normal"> ({artifacts.length})</span>}
             </h2>
 
             {listTruncated && (
-              <p className="text-sm text-amber-300/90 mb-3">
-                List truncated to the newest files. Older shared artifacts still exist in storage.
+              <p className="text-sm text-warning mb-3">
+                {t('adminUi.listTruncatedToTheNewestFilesOlder')}
               </p>
             )}
 
             {artifacts.length === 0 ? (
-              <div className="bg-slate-800/60 border border-dashed border-slate-700 rounded-lg px-4 py-8 text-center">
-                <FileText className="w-7 h-7 text-slate-600 mx-auto" />
-                <p className="text-sm text-slate-300 mt-3">No shared files yet</p>
-                <p className="text-xs text-slate-500 mt-1">
-                  Use the upload panel above to add the first document your agents can read.
+              <div className="bg-paper border border-dashed border-hairline rounded-lg px-4 py-8 text-center">
+                <FileText className="w-7 h-7 text-ash mx-auto" />
+                <p className="text-sm text-graphite mt-3">{t('adminUi.noSharedFilesYet')}</p>
+                <p className="text-xs text-ash mt-1">
+                  {t('adminUi.useTheUploadPanelAboveToAdd')}
                 </p>
               </div>
             ) : (

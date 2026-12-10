@@ -10,7 +10,7 @@
  *   edges: [{ id, source, target, sourceHandle?, data: { condition? } }]
  */
 
-const NODE_TYPE_MAP = {
+export const NODE_TYPE_MAP = {
   start: 'startNode',
   end: 'endNode',
   phase: 'phaseNode',
@@ -24,7 +24,7 @@ const NODE_TYPE_MAP = {
 }
 
 const TOOL_NODE_FIELDS = ['operation', 'server', 'binding']
-const MAP_NODE_TEXT_FIELDS = ['items_from', 'item_key']
+const MAP_NODE_TEXT_FIELDS = ['items_from', 'item_key', 'binding']
 const MAP_NODE_NUMBER_FIELDS = ['batch_size', 'concurrency', 'max_item_attempts']
 
 const RF_TYPE_TO_BACKEND = Object.fromEntries(
@@ -59,6 +59,9 @@ export const READ_ONLY_WRITE_KEYS = [
   'run_config',
   'status',
   'updated_at',
+  'project_attachments',
+  'tenant_artifacts',
+  'workflow_approval',
 ]
 
 function hasOwn(obj, key) {
@@ -117,19 +120,19 @@ export function sanitizeWorkflowPrompts(prompts) {
  * `maxLength` inputs can't catch on a row loaded from a direct Mongo edit and which
  * would otherwise surface as an opaque 422 on save. Empty scaffold rows are fine.
  */
-export function getWorkflowPromptIssues(prompts) {
+export function getWorkflowPromptIssues(prompts, t = (_, options) => options.defaultValue) {
   if (!Array.isArray(prompts)) return []
   const issues = []
   prompts.forEach((p, i) => {
     const name = String(p?.name ?? '').trim()
     const text = String(p?.text ?? '').trim()
-    if (name && !text) issues.push(`Example prompt ${i + 1} ("${name}") needs prompt text`)
-    else if (!name && text) issues.push(`Example prompt ${i + 1} needs a name`)
+    if (name && !text) issues.push(t('workflowUi.validation.promptNeedsText', { number: i + 1, name, defaultValue: `Example prompt ${i + 1} ("${name}") needs prompt text` }))
+    else if (!name && text) issues.push(t('workflowUi.validation.promptNeedsName', { number: i + 1, defaultValue: `Example prompt ${i + 1} needs a name` }))
     if (name.length > WORKFLOW_PROMPT_NAME_MAX_LEN) {
-      issues.push(`Example prompt ${i + 1} name exceeds ${WORKFLOW_PROMPT_NAME_MAX_LEN} characters`)
+      issues.push(t('workflowUi.validation.promptNameLength', { number: i + 1, limit: WORKFLOW_PROMPT_NAME_MAX_LEN, defaultValue: `Example prompt ${i + 1} name exceeds ${WORKFLOW_PROMPT_NAME_MAX_LEN} characters` }))
     }
     if (text.length > WORKFLOW_PROMPT_TEXT_MAX_LEN) {
-      issues.push(`Example prompt ${i + 1} text exceeds ${WORKFLOW_PROMPT_TEXT_MAX_LEN} characters`)
+      issues.push(t('workflowUi.validation.promptTextLength', { number: i + 1, limit: WORKFLOW_PROMPT_TEXT_MAX_LEN, defaultValue: `Example prompt ${i + 1} text exceeds ${WORKFLOW_PROMPT_TEXT_MAX_LEN} characters` }))
     }
   })
   return issues
@@ -147,7 +150,7 @@ export function getWorkflowPromptIssues(prompts) {
  * Returns `[{ key, source }]` (source = 'workflow context' or 'from <nodeId>'), deduped with
  * first-seen winning so the base readable keys keep their friendly source label.
  */
-export function collectContextKeyOptions(nodes = [], currentNodeId = null) {
+export function collectContextKeyOptions(nodes = [], currentNodeId = null, t = (_, options) => options.defaultValue) {
   const out = []
   const seen = new Set()
   const add = (rawKey, source) => {
@@ -157,22 +160,24 @@ export function collectContextKeyOptions(nodes = [], currentNodeId = null) {
     out.push({ key, source })
   }
 
-  for (const key of READ_KEY_SUGGESTIONS) add(key, 'workflow context')
+  const context = t('workflowUi.a2a.workflowContext', { defaultValue: 'workflow context' })
+  for (const key of READ_KEY_SUGGESTIONS) add(key, context)
 
   for (const node of Array.isArray(nodes) ? nodes : []) {
     if (!node || node.id === currentNodeId) continue
     const data = node.data || {}
+    const source = t('workflowUi.a2a.fromNode', { id: node.id, defaultValue: `from ${node.id}` })
     if (data.nodeType === 'a2a_agent') {
       // a2a writes are dicts {artifact_name, context_key}; the landing key is context_key
       // (defaults to artifact_name in the engine), so that's what a downstream read pulls.
       for (const w of Array.isArray(data.writes) ? data.writes : []) {
-        add(w?.context_key || w?.artifact_name, `from ${node.id}`)
+        add(w?.context_key || w?.artifact_name, source)
       }
     } else {
       // phase/other nodes write plain string keys
       for (const key of normalizeContractKeyList(data.writes)) {
         if (key === FULL_CONTEXT_READS_TOKEN || key === WORKFLOW_DEFAULT_READS_TOKEN) continue
-        add(key, `from ${node.id}`)
+        add(key, source)
       }
     }
   }
@@ -303,7 +308,6 @@ function autoLayout(apiNodes, apiEdges) {
 export function apiToReactFlow(workflow) {
   const apiNodes = workflow.nodes || []
   const apiEdges = workflow.edges || []
-  const isSystem = workflow.tenant_id === '__system__'
 
   // Check if nodes have stored positions (future: store in metadata)
   const positions = autoLayout(apiNodes, apiEdges)
@@ -317,7 +321,6 @@ export function apiToReactFlow(workflow) {
       agent_selection: n.agent_selection || '',
       agent_type: n.agent_type || '',
       phase_label: n.phase_label || '',
-      _isSystem: isSystem,
     }
     if (n.can_delegate === true) data.can_delegate = true
     if (n.type === 'a2a_agent') {
@@ -336,6 +339,7 @@ export function apiToReactFlow(workflow) {
       if (n.output_schema != null) data.output_schema = n.output_schema
       if (Array.isArray(n.checks) && n.checks.length > 0) data.checks = n.checks
       if (n.interaction_schema != null) data.interaction_schema = n.interaction_schema
+      if (n.max_output_repairs != null) data.max_output_repairs = n.max_output_repairs
       if (n.type === 'tool') {
         for (const key of TOOL_NODE_FIELDS) data[key] = n[key] || ''
       }
@@ -373,6 +377,20 @@ export function apiToReactFlow(workflow) {
   return { nodes: rfNodes, edges: rfEdges }
 }
 
+// The form drops a cleared optional text field (applyNodeFormPatch); a pasted
+// document gets the same rule, because the editor cannot tell "" from an absent
+// field while the save route refuses "".
+export function dropEmptyMapTextFields(wireNodes) {
+  return (wireNodes || []).map((n) => {
+    if (n?.type !== 'map') return n
+    const result = { ...n }
+    for (const key of ['item_key', 'binding']) {
+      if (hasOwn(result, key) && !result[key]) delete result[key]
+    }
+    return result
+  })
+}
+
 /**
  * Apply a form-level data patch to a wire node.
  * Replicates the intentional-drop rules from the old reactFlowToApi, but as a
@@ -382,7 +400,7 @@ export function applyNodeFormPatch(wireNode, formPatch) {
   const result = { ...wireNode }
 
   // Simple string fields: falsy → delete key
-  for (const key of ['task_type', 'description', 'agent_selection', 'agent_type', 'server_id', ...TOOL_NODE_FIELDS, ...MAP_NODE_TEXT_FIELDS]) {
+  for (const key of new Set(['task_type', 'description', 'agent_selection', 'agent_type', 'server_id', ...TOOL_NODE_FIELDS, ...MAP_NODE_TEXT_FIELDS])) {
     if (!hasOwn(formPatch, key)) continue
     if (formPatch[key]) result[key] = formPatch[key]
     else delete result[key]
@@ -518,7 +536,6 @@ export function createNewNode(backendType, position, existingNodes) {
     agent_selection: { phase: 'auction', map: 'direct' }[backendType] || '',
     agent_type: '',
     phase_label: '',
-    _isSystem: false,
   }
   if (backendType === 'a2a_agent') {
     data.server_id = ''
@@ -548,8 +565,8 @@ export function createNewNode(backendType, position, existingNodes) {
  */
 export function createEmptyWorkflow() {
   const nodes = [
-    { id: 'start', type: 'startNode', position: { x: 400, y: 60 }, data: { nodeType: 'start', label: 'Start', _isSystem: false } },
-    { id: 'end', type: 'endNode', position: { x: 400, y: 300 }, data: { nodeType: 'end', label: 'End', _isSystem: false } },
+    { id: 'start', type: 'startNode', position: { x: 400, y: 60 }, data: { nodeType: 'start', label: 'Start' } },
+    { id: 'end', type: 'endNode', position: { x: 400, y: 300 }, data: { nodeType: 'end', label: 'End' } },
   ]
   const edges = [
     { id: 'e-start-end-0', source: 'start', target: 'end', type: 'default', data: { condition: 'default' } },

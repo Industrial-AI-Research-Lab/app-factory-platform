@@ -1,4 +1,3 @@
-import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import ExecutionMonitor from '../src/pages/ExecutionMonitor'
@@ -118,6 +117,8 @@ const button = (label) => [...document.querySelectorAll('button')]
   .find((element) => element.textContent.trim() === label)
 const traceLinks = () => [...document.querySelectorAll('a')]
   .filter((link) => link.textContent.trim() === 'Open in Jaeger')
+const detailsTab = () => [...document.querySelectorAll('[role="tab"]')]
+  .find((tab) => tab.textContent.trim() === 'Details')
 
 const root = createRoot(document.getElementById('root'))
 const renderMonitor = (projectId) => root.render(
@@ -139,25 +140,35 @@ async function verifyProjectSwitch() {
   )
   assert(traceLinks().length === 0, 'Project change displayed the previous project’s trace')
   renderMonitor('project-3')
+  await waitFor(detailsTab, 'The new project details tab is missing')
+  detailsTab().click()
   await waitFor(() => traceLinks().some((link) => link.href === nextRun.trace_url), 'The new project trace did not load')
   releaseProject()
   await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
   assert(traceLinks().length === 1 && traceLinks()[0].href === nextRun.trace_url, 'A late project summary replaced the current trace')
   assert(!requests.some((request) => request.path === '/api/projects/project-3/runs/' + active.run_id), 'A late project summary requested the previous active Run')
-  assert(!document.querySelector('textarea')?.value.includes('Stale project draft'), 'A late project summary replaced the chat draft')
+  const conversationTab = [...document.querySelectorAll('[role="tab"]')]
+    .find((tab) => tab.textContent.trim().startsWith('Conversation'))
+  assert(conversationTab, 'The new project conversation tab is missing')
+  conversationTab.click()
+  await waitFor(() => document.querySelector('textarea'), 'The new project composer did not load')
+  assert(!document.querySelector('textarea').value.includes('Stale project draft'), 'A late project summary replaced the chat draft')
   result.textContent = 'PASS: project switch clears old Run and trace, late summary leaves current Run and chat unchanged'
   result.style.color = '#86efac'
 }
 
 async function verify() {
+  await waitFor(detailsTab, 'Project details tab is missing')
+  detailsTab().click()
+  const expandRuns = () => document.querySelector('button[aria-label="Expand runs list"]')
+  await waitFor(expandRuns, 'Run list control is missing')
+  expandRuns().click()
   await waitFor(
     () => traceLinks().some((link) => link.href === active.trace_url),
-    'The collapsed panel did not load the canonical current Run trace',
+    'The expanded Runs list did not load the canonical current Run trace',
   )
   assert(traceLinks().length === 1, 'The old query selected a different trace')
   if (params.has('projectSwitch')) return verifyProjectSwitch()
-  const show = button('Show')
-  assert(show, 'Run list control is missing')
   const source = [...document.querySelectorAll('button')]
     .find((element) => element.textContent.trim() === 'View source')
   assert(source, 'Restored Run has no source view action')

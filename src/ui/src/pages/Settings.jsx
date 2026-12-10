@@ -1,13 +1,14 @@
 import { useEffect, useState, useRef, useMemo } from 'react'
 import { RefreshCw, Search, Check, Clock, Zap, Play, AlertCircle, Brain } from 'lucide-react'
-import TopNavLinks from '../components/TopNavLinks'
 import { apiFetch } from '../utils_api'
+import { maskBrand } from '../utils/brand'
 import { useModels } from '../hooks/useModels'
+import { useTranslation } from '../localization/useTranslation'
+import { useLocaleFormat } from '../localization/useLocaleFormat'
 
 export default function Settings() {
-  const [key, setKey] = useState('')
-  const [saved, setSaved] = useState(false)
-
+  const t = useTranslation()
+  const { formatDate, formatNumber } = useLocaleFormat()
   // Models metadata state (stale / updated_at / rate-limit — берём из хука)
   const [refreshing, setRefreshing] = useState(false)
   const [rateLimited, setRateLimited] = useState(false)
@@ -59,8 +60,6 @@ export default function Settings() {
   }, [fetchMore])
 
   useEffect(() => {
-    const existing = localStorage.getItem('OPENAI_API_KEY') || ''
-    setKey(existing)
     fetchDefaultModel()
   }, [])
 
@@ -156,23 +155,6 @@ export default function Settings() {
     }
   }
 
-  const save = () => {
-    if (!key) {
-      localStorage.removeItem('OPENAI_API_KEY')
-    } else {
-      localStorage.setItem('OPENAI_API_KEY', key)
-    }
-    setSaved(true)
-    setTimeout(() => setSaved(false), 1200)
-  }
-
-  const clear = () => {
-    setKey('')
-    localStorage.removeItem('OPENAI_API_KEY')
-    setSaved(true)
-    setTimeout(() => setSaved(false), 1200)
-  }
-
   // Группируем модели по полю provider (бэкенд уже добавил его).
   // Порядок групп — порядок первого появления в отсортированном списке.
   const groupedModels = useMemo(() => {
@@ -190,11 +172,11 @@ export default function Settings() {
   }, [models])
 
   const formatPrice = (model) => {
-    if (model.is_free) return { text: 'Free', isFree: true }
+    if (model.is_free) return { text: t('models.free'), isFree: true }
     const input = model.input_price || 0
     const output = model.output_price || 0
     return {
-      text: `$${input.toFixed(2)} / $${output.toFixed(2)}`,
+      text: formatNumber(input, { style: 'currency', currency: 'USD' }) + ' / ' + formatNumber(output, { style: 'currency', currency: 'USD' }),
       isFree: false,
       input,
       output
@@ -202,75 +184,74 @@ export default function Settings() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-900">
-      <div className="px-8 py-6 border-b border-slate-800">
+    <div className="min-h-screen bg-canvas">
+      <div className="px-8 py-6 border-b border-hairline">
         <div className="flex items-center justify-between gap-4">
-          <h1 className="text-3xl font-bold text-slate-100">Settings</h1>
-          <TopNavLinks />
+          <h1 className="text-3xl font-bold text-ink">{t('adminUi.settings')}</h1>
         </div>
       </div>
       <div className="max-w-4xl mx-auto p-8 space-y-8">
         {/* Default Model Selection */}
-        <div className="bg-slate-800 rounded-xl border border-slate-700 p-6">
+        <div className="bg-paper rounded-xl border border-hairline p-6">
           <div className="flex items-center justify-between mb-4">
-            <h2 className="text-lg font-semibold text-slate-100">Default Model</h2>
+            <h2 className="text-lg font-semibold text-ink">{t('adminUi.defaultModel')}</h2>
             <div className="flex items-center gap-2">
               {modelsUpdatedAt && (
-                <span className="text-xs text-slate-500">
-                  Updated: {new Date(modelsUpdatedAt).toLocaleString()}
-                  {modelsStale && <span className="text-yellow-500 ml-1">(stale)</span>}
+                <span className="text-xs text-ash">
+                  {t('adminUi.updated')} {formatDate(modelsUpdatedAt)}
+                  {modelsStale && <span className="text-warning ml-1">{t('adminUi.stale')}</span>}
                 </span>
               )}
               <button
                 onClick={refreshModels}
                 disabled={refreshing}
-                className="flex items-center gap-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-slate-200 px-3 py-1.5 rounded-lg text-sm"
+                className="flex items-center gap-1.5 bg-paper border border-hairline hover:bg-mist-soft disabled:opacity-50 text-ink px-3 py-1.5 rounded-lg text-sm"
               >
                 <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
-                Refresh Models
+                {t('adminUi.refreshModels')}
               </button>
             </div>
           </div>
 
           {rateLimited && (
-            <div className="mb-4 p-3 bg-yellow-900/30 border border-yellow-700 rounded-lg text-yellow-300 text-sm flex items-center gap-2">
+            <div className="mb-4 p-3 bg-warning-soft border border-warning-line rounded-lg text-warning text-sm flex items-center gap-2">
               <Clock className="w-4 h-4" />
-              Rate limited. Can refresh again in {minutesUntilRefresh} minutes.
+              {t('adminUi.rateLimitedCanRefreshAgainIn')} {formatNumber(minutesUntilRefresh)} {t('adminUi.minutesUnit')}
             </div>
           )}
 
           {/* Current Default Model */}
           {defaultModel && (
-            <div className="mb-4 p-4 bg-slate-900 border border-slate-600 rounded-lg">
+            <div className="mb-4 p-4 bg-canvas border border-hairline rounded-lg">
               <div className="flex items-center justify-between">
                 <div>
-                  <div className="text-xs text-slate-500 mb-1">Current Default</div>
+                  <div className="text-xs text-ash mb-1">{t('adminUi.currentDefault')}</div>
                   <div className="flex items-center gap-2">
-                    <span className="text-slate-100 font-medium">{defaultModelName || defaultModel}</span>
+                    <span className="text-ink font-medium">{maskBrand(defaultModelName) || defaultModel}</span>
                     {currentModelSupportsReasoning && (
-                      <Brain className="w-4 h-4 text-purple-400" title="Supports reasoning" />
+                      <Brain className="w-4 h-4 text-violet" title={t('adminUi.supportsReasoning')} />
                     )}
                   </div>
-                  <div className="text-xs text-slate-500">{defaultModel}</div>
+                  <div className="text-xs text-ash">{defaultModel}</div>
                 </div>
                 <div className="flex items-center gap-2">
                   <button
                     onClick={() => testModel(false)}
                     disabled={testing}
-                    className="flex items-center gap-1.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg text-sm"
+                    className="flex items-center gap-1.5 bg-action hover:bg-action-hover disabled:opacity-50 text-action-fg px-3 py-1.5 rounded-lg text-sm"
                   >
                     <Play className={`w-4 h-4 ${testing ? 'animate-pulse' : ''}`} />
-                    {testing ? 'Testing...' : 'Test'}
+                    {testing ? t('adminUi.testing') : t('adminUi.test')}
                   </button>
                   {currentModelSupportsReasoning && (
                     <button
                       onClick={() => testModel(true, 'medium')}
                       disabled={testing}
-                      className="flex items-center gap-1.5 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg text-sm"
-                      title="Test with reasoning enabled"
+                      className="flex items-center gap-1.5 bg-action hover:bg-action-hover disabled:opacity-50 text-action-fg px-3 py-1.5 rounded-lg text-sm"
+                      title={t('adminUi.testWithReasoningEnabled')}
                     >
                       <Brain className={`w-4 h-4 ${testing ? 'animate-pulse' : ''}`} />
-                      {testing ? 'Testing...' : 'Test + Reasoning'}
+                      {testing ? t('adminUi.testing') : t('adminUi.testReasoning')}
                     </button>
                   )}
                 </div>
@@ -278,27 +259,27 @@ export default function Settings() {
 
               {/* Test Result */}
               {testResult && (
-                <div className={`mt-3 p-3 rounded-lg text-sm ${testResult.success ? 'bg-green-900/30 border border-green-700' : 'bg-red-900/30 border border-red-700'}`}>
+                <div className={`mt-3 p-3 rounded-lg text-sm ${testResult.success ? 'bg-success-soft border border-success-line' : 'bg-danger-soft border border-danger-line'}`}>
                   {testResult.success ? (
                     <div>
-                      <div className="flex items-center gap-2 text-green-300 mb-2">
+                      <div className="flex items-center gap-2 text-success mb-2">
                         <Check className="w-4 h-4" />
-                        <span className="font-medium">Success</span>
-                        {testResult.reasoning_used && <span className="text-purple-300 text-xs">(reasoning)</span>}
-                        <span className="text-green-400/70">• {testResult.latency_ms}ms</span>
-                        <span className="text-green-400/70">• {testResult.tokens?.total || 0} tokens</span>
+                        <span className="font-medium">{t('adminUi.success')}</span>
+                        {testResult.reasoning_used && <span className="text-violet text-xs">{t('adminUi.reasoningSuffix')}</span>}
+                        <span className="text-success">• {formatNumber(testResult.latency_ms)} {t('adminUi.ms')}</span>
+                        <span className="text-success">• {formatNumber(testResult.tokens?.total || 0)} {t('adminUi.tokens')}</span>
                       </div>
                       {testResult.response ? (
-                        <div className="text-slate-300 bg-slate-800 p-2 rounded text-xs font-mono whitespace-pre-wrap">{testResult.response}</div>
+                        <div className="text-graphite bg-paper border border-hairline p-2 rounded text-xs font-mono whitespace-pre-wrap">{maskBrand(testResult.response)}</div>
                       ) : (
-                        <div className="text-slate-500 bg-slate-800 p-2 rounded text-xs italic">No response content (model may have returned empty)</div>
+                        <div className="text-ash bg-paper border border-hairline p-2 rounded text-xs italic">{t('adminUi.noResponseContentModelMayHaveReturned')}</div>
                       )}
                     </div>
                   ) : (
-                    <div className="flex items-center gap-2 text-red-300">
+                    <div className="flex items-center gap-2 text-danger">
                       <AlertCircle className="w-4 h-4" />
-                      <span>{testResult.error}</span>
-                      {testResult.latency_ms && <span className="text-red-400/70">• {testResult.latency_ms}ms</span>}
+                      <span>{maskBrand(testResult.error)}</span>
+                      {testResult.latency_ms && <span className="text-danger">• {formatNumber(testResult.latency_ms)} {t('adminUi.ms')}</span>}
                     </div>
                   )}
                 </div>
@@ -306,11 +287,11 @@ export default function Settings() {
             </div>
           )}
 
-          <p className="text-slate-400 mb-4">
-            Select the default LLM model for new projects. Models are fetched from OpenRouter.
+          <p className="text-ash mb-4">
+            {t('adminUi.selectTheDefaultLlmModelForNew')}
             {maxPriceFilter && (
-              <span className="text-yellow-400 ml-1">
-                (filtered to ≤${maxPriceFilter}/1M tokens)
+              <span className="text-warning ml-1">
+                {t('adminUi.filteredTo')}{maxPriceFilter}{t('adminUi.perMillionTokensSuffix')}
               </span>
             )}
           </p>
@@ -318,44 +299,44 @@ export default function Settings() {
           {/* Search + Filter — параметры уходят на бэкенд через useModels */}
           <div className="flex gap-2 mb-4">
             <div className="relative flex-1">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-ash" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search models..."
-                className="w-full bg-slate-900 border border-slate-700 rounded-lg pl-10 pr-4 py-2 text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                placeholder={t('adminUi.searchModels')}
+                className="w-full bg-paper border border-control-line rounded-lg pl-10 pr-4 py-2 text-ink"
               />
             </div>
             <button
               onClick={() => setReasoningOnly(!reasoningOnly)}
               className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm border transition-colors ${
                 reasoningOnly
-                  ? 'bg-purple-900/40 border-purple-600 text-purple-300'
-                  : 'bg-slate-900 border-slate-700 text-slate-400 hover:border-slate-600'
+                  ? 'bg-violet-soft border-violet-line text-violet'
+                  : 'bg-canvas border-hairline text-ash hover:border-ink/20'
               }`}
-              title="Filter to reasoning models only"
+              title={t('adminUi.filterToReasoningModelsOnly')}
             >
               <Brain className="w-4 h-4" />
-              {reasoningOnly ? 'Reasoning only' : '🧠 Reasoning'}
+              {reasoningOnly ? t('adminUi.reasoningOnly') : t('adminUi.reasoning')}
             </button>
           </div>
 
           {modelsLoading ? (
-            <div className="text-slate-400 py-8 text-center">Loading models...</div>
+            <div className="text-ash py-8 text-center">{t('adminUi.loadingModels')}</div>
           ) : modelsError ? (
-            <div className="text-red-400 py-4">{modelsError}</div>
+            <div className="text-danger py-4">{maskBrand(modelsError)}</div>
           ) : models.length === 0 ? (
-            <div className="text-slate-400 py-8 text-center">
+            <div className="text-ash py-8 text-center">
               {searchQuery || reasoningOnly
-                ? 'No models match your filters.'
-                : 'No models cached. Click "Refresh Models" to fetch from OpenRouter.'}
+                ? t('adminUi.noModelsMatchYourFilters')
+                : t('adminUi.noModelsCachedClickRefreshModelsTo')}
             </div>
           ) : (
             <div className="max-h-96 overflow-y-auto space-y-4 pr-2">
               {groupedModels.map(([provider, providerModels]) => (
                 <div key={provider}>
-                  <h3 className="text-sm font-medium text-slate-400 mb-2 capitalize sticky top-0 bg-slate-800 py-1">
+                  <h3 className="text-sm font-medium text-ash mb-2 capitalize sticky top-0 bg-paper py-1">
                     {provider} ({providerModels.length})
                   </h3>
                   <div className="space-y-1">
@@ -365,31 +346,31 @@ export default function Settings() {
                         onClick={() => saveDefaultModel(model.id)}
                         className={`w-full text-left p-3 rounded-lg border transition-colors ${
                           defaultModel === model.id
-                            ? 'bg-blue-900/40 border-blue-600 text-blue-100'
-                            : 'bg-slate-900 border-slate-700 hover:border-slate-600 text-slate-200'
+                            ? 'bg-mist border-ink text-ink'
+                            : 'bg-canvas border-hairline hover:border-ink/20 text-ink'
                         }`}
                       >
                         <div className="flex items-center justify-between">
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center gap-2">
-                              <span className="font-medium truncate">{model.name}</span>
+                              <span className="font-medium truncate">{maskBrand(model.name)}</span>
                               {model.is_reasoning && (
-                                <Brain className="w-4 h-4 text-purple-400 flex-shrink-0" title="Reasoning model" />
+                                <Brain className="w-4 h-4 text-violet flex-shrink-0" title={t('adminUi.reasoningModel')} />
                               )}
                               {defaultModel === model.id && (
-                                <Check className="w-4 h-4 text-blue-400 flex-shrink-0" />
+                                <Check className="w-4 h-4 text-info flex-shrink-0" />
                               )}
                             </div>
-                            <div className="text-xs text-slate-500 truncate">{model.id}</div>
+                            <div className="text-xs text-ash truncate">{model.id}</div>
                           </div>
-                          <div className="flex items-center gap-3 text-xs text-slate-400 flex-shrink-0 ml-2">
+                          <div className="flex items-center gap-3 text-xs text-ash flex-shrink-0 ml-2">
                             {model.context_length && (
-                              <span>{(model.context_length / 1000).toFixed(0)}k ctx</span>
+                              <span>{formatNumber(model.context_length / 1000, { maximumFractionDigits: 0 })}{t('adminUi.contextThousands')}</span>
                             )}
                             {(() => {
                               const price = formatPrice(model)
                               return (
-                                <span className={price.isFree ? 'text-green-400' : ''} title="Input / Output per 1M tokens">
+                                <span className={price.isFree ? 'text-success' : ''} title={t('adminUi.inputOutputPer1mTokens')}>
                                   {price.isFree && <Zap className="w-3 h-3 inline mr-0.5" />}
                                   {price.text}
                                 </span>
@@ -407,8 +388,8 @@ export default function Settings() {
               {hasMore && (
                 <div ref={sentinelRef} className="py-3 text-center">
                   {loadingMore
-                    ? <span className="text-xs text-slate-400">Loading more models…</span>
-                    : <span className="text-xs text-slate-500">Scroll to load more</span>
+                    ? <span className="text-xs text-ash">{t('adminUi.loadingMoreModels')}</span>
+                    : <span className="text-xs text-ash">{t('adminUi.scrollToLoadMore')}</span>
                   }
                 </div>
               )}
@@ -416,41 +397,16 @@ export default function Settings() {
           )}
 
           {defaultModelSaved && (
-            <div className="mt-3 text-sm text-green-400 flex items-center gap-1">
-              <Check className="w-4 h-4" /> Default model saved
+            <div className="mt-3 text-sm text-success flex items-center gap-1">
+              <Check className="w-4 h-4" /> {t('adminUi.defaultModelSaved')}
             </div>
           )}
 
-          <div className="mt-4 text-xs text-slate-500">
-            Total models: {totalCount} | Matching filters: {filteredCount} | Loaded: {models.length}
+          <div className="mt-4 text-xs text-ash">
+            {t('adminUi.totalModels')} {formatNumber(totalCount)} {t('adminUi.matchingFilters')} {formatNumber(filteredCount)} {t('adminUi.loadedCount')} {formatNumber(models.length)}
           </div>
         </div>
 
-        {/* OpenAI API Key */}
-        <div className="bg-slate-800 rounded-xl border border-slate-700 p-6">
-          <h2 className="text-lg font-semibold text-slate-100 mb-4">OpenAI API</h2>
-          <p className="text-slate-400 mb-6">The OpenAI API key stored here is kept in your browser's localStorage and is sent with each request to the backend. It takes priority over any server-side key.</p>
-
-          <label className="block text-sm text-slate-300 mb-2" htmlFor="openai">OpenAI API Key</label>
-          <input
-            id="openai"
-            type="password"
-            value={key}
-            onChange={(e) => setKey(e.target.value)}
-            placeholder="sk-..."
-            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-2 text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500"
-          />
-
-          <div className="flex gap-2 mt-4">
-            <button onClick={save} className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg">Save</button>
-            <button onClick={clear} className="bg-slate-700 hover:bg-slate-600 text-slate-200 px-4 py-2 rounded-lg">Clear</button>
-            {saved && <span className="text-xs text-green-400 self-center">Saved</span>}
-          </div>
-
-          <div className="mt-6 text-xs text-slate-500">
-            Tip: The key is not sent for SSE connections, but that's fine; only API calls that perform LLM work require it.
-          </div>
-        </div>
       </div>
     </div>
   )

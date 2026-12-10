@@ -10,11 +10,11 @@ from pymongo.errors import DuplicateKeyError
 from schemas.configuration_schemas import (
     A2AServerConfigurationCreate,
     A2AAuthConfig,
+    reject_auth_env_references,
 )
 from integrations.a2a_auth import (
     build_auth,
     build_oauth2_provider,
-    validate_auth_env_vars,
     OAuth2TokenError,
 )
 from integrations.a2a_contracts import (
@@ -150,7 +150,7 @@ class A2AConfigurationService:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"OAuth2 token acquisition failed: {e}"
-            )
+            ) from None
 
         except httpx.TimeoutException:
             raise HTTPException(
@@ -160,18 +160,25 @@ class A2AConfigurationService:
         except httpx.ConnectError:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Cannot connect to {card_url}. Check endpoint URL and network connectivity."
-            )
+                detail="Cannot connect to the agent. Check endpoint URL and network connectivity."
+            ) from None
         except httpx.HTTPStatusError as e:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"HTTP error {e.response.status_code}: {e.response.text[:200]}"
-            )
+                detail=f"Agent card fetch failed: HTTP {e.response.status_code}"
+            ) from None
+        except httpx.RequestError as e:
+            logger.warning("[A2A] agent card transport failed error_type=%s", type(e).__name__)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Agent card request failed. Check the connection settings."
+            ) from None
         except Exception as e:
+            logger.error("[A2A] agent card fetch failed error_type=%s", type(e).__name__)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Unexpected error fetching agent card: {str(e)}"
-            )
+                detail="Unexpected error fetching agent card"
+            ) from None
 
     def _validate_agent_card_schema(
         self, card_data: Dict[str, Any]
@@ -196,16 +203,12 @@ class A2AConfigurationService:
                 detail=exc.as_dict(),
             ) from exc
 
-    def _validate_env_vars(self, auth_config: A2AAuthConfig) -> None:
-        """Validate that required environment variables exist (HTTP 400 on miss).
-
-        Delegates to the shared validator so A2A and external MCP reject the same
-        misconfigurations identically; here it maps ValueError to the API's 400.
-        """
+    @staticmethod
+    def _validate_new_auth(auth: A2AAuthConfig | dict) -> None:
         try:
-            validate_auth_env_vars(auth_config)
+            reject_auth_env_references(auth)
         except ValueError as e:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
 
     _origin = staticmethod(url_origin)
 
@@ -224,7 +227,7 @@ class A2AConfigurationService:
         path into endpoint_url — and the returned `suggested.endpoint_url` then corrects
         it to the origin so the subsequent save works.
         """
-        self._validate_env_vars(auth)
+        self._validate_new_auth(auth)
 
         if agent_card_url:
             fetch_url = str(agent_card_url)
@@ -273,7 +276,7 @@ class A2AConfigurationService:
             config_data: A2AServerConfigurationCreate
     ) -> Dict[str, Any]:
         """Create new A2A server configuration after validating agent card."""
-        self._validate_env_vars(config_data.auth)
+        self._validate_new_auth(config_data.auth)
 
         existing = await self.storage.get_a2a_server_by_name(config_data.name, tenant_id)
         if existing:
@@ -353,9 +356,7 @@ class A2AConfigurationService:
                 detail=f"A2A server with id {server_id} not found"
             )
 
-        auth_config = A2AAuthConfig(**server["auth"])
-
-        self._validate_env_vars(auth_config)
+        auth_config = A2AAuthConfig.model_validate(server.get("auth") or {})
 
         rotated_refresh: Dict[str, str] = {}
 
@@ -410,8 +411,9 @@ class A2AConfigurationService:
         """Validate a merged connection configuration without persisting it."""
         candidate = {**existing, **update}
         auth_data = candidate.get("auth") or {}
-        auth_config = A2AAuthConfig(**auth_data)
-        self._validate_env_vars(auth_config)
+        if "auth" in update and auth_data != (existing.get("auth") or {}):
+            self._validate_new_auth(auth_data)
+        auth_config = A2AAuthConfig.model_validate(auth_data)
 
         rotated_refresh: Dict[str, str] = {}
 

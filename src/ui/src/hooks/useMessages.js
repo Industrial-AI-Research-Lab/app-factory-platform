@@ -8,6 +8,8 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { apiFetch, apiUrl } from '../utils_api'
 import { createFetchEventSource } from '../utils/fetchEventSource'
+import { messagesFetchStillCurrent } from '../utils/messagesFetchScope'
+import { mergeMessageUpdates, approvalWatchIds } from '../utils/messageUpdates'
 
 /**
  * Hook for fetching and subscribing to project messages.
@@ -22,7 +24,9 @@ import { createFetchEventSource } from '../utils/fetchEventSource'
 export function useMessages(projectId, options = {}) {
   const { runId, enableSSE = true, resetNonce = 0 } = options
   
+  const [loadedScope, setLoadedScope] = useState(null)
   const [messages, setMessages] = useState([])
+  const [files, setFiles] = useState([])
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState(null)
   const [pendingApproval, setPendingApproval] = useState(null)
@@ -30,54 +34,73 @@ export function useMessages(projectId, options = {}) {
   const lastSequenceRef = useRef(0)
   const eventSourceRef = useRef(null)
   const mountedRef = useRef(true)
+  const abortRef = useRef(null)
+  const messagesRef = useRef([])
+  messagesRef.current = messages
+  // Latest props for stale-fetch guards — mountedRef alone fails when runId
+  // changes: cleanup sets false then the new effect sets true again.
+  const scopeRef = useRef({ projectId, runId })
+  scopeRef.current = { projectId, runId }
 
   // Fetch messages
   const fetchMessages = useCallback(async (afterSequence = 0) => {
     if (!projectId) return
+
+    const requested = { projectId, runId }
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
     
     try {
       const params = new URLSearchParams()
       if (afterSequence > 0) params.set('after', afterSequence.toString())
       if (runId) params.set('run_id', runId)
+      approvalWatchIds(messagesRef.current).forEach(id => params.append('approval_ids', id))
       // Journal records ship as bounded previews; the feed renders them as
       // tool action cards (hanging call = "awaiting result")
       params.set('include_journal', '1')
 
       const url = `/projects/${projectId}/messages?${params.toString()}`
-      const res = await apiFetch(url)
+      const res = await apiFetch(url, { signal: controller.signal })
       
       if (!res.ok) {
         throw new Error(`Failed to fetch messages: ${res.status}`)
       }
       
       const data = await res.json()
-      
+
+      if (controller.signal.aborted) return
       if (!mountedRef.current) return
+      if (!messagesFetchStillCurrent(requested, scopeRef.current)) return
       
       if (afterSequence === 0) {
         // Initial fetch - replace all messages
         setMessages(data.messages || [])
       } else {
-        // Incremental fetch - append new messages
-        setMessages(prev => {
-          const existingIds = new Set(prev.map(m => m.id))
-          const newMessages = (data.messages || []).filter(m => !existingIds.has(m.id))
-          if (newMessages.length === 0) return prev
-          return [...prev, ...newMessages].sort((a, b) => a.sequence - b.sequence)
-        })
+        setMessages(prev => mergeMessageUpdates(prev, data.messages || []))
+      }
+
+      // The whole list, not a delta. No array means the server's file read
+      // failed — keep the last list; [] is a real empty set.
+      if (Array.isArray(data.files)) {
+        setFiles(data.files)
       }
       
-      lastSequenceRef.current = data.latest_sequence || 0
+      lastSequenceRef.current = afterSequence === 0 ? (data.latest_sequence || 0) : Math.max(lastSequenceRef.current, data.latest_sequence || 0)
       
       // Find pending approval
       const pending = (data.messages || []).find(
         m => m.type === 'approval' && m.status === 'pending'
       )
-      setPendingApproval(pending || null)
+      setPendingApproval(prev => {
+        if (afterSequence === 0 || pending) return pending || null
+        return (data.messages || []).some(message => message.id === prev?.id) ? null : prev
+      })
       
       setError(null)
     } catch (err) {
-      if (mountedRef.current) {
+      if (err?.name === 'AbortError') return
+      if (mountedRef.current && messagesFetchStillCurrent(requested, scopeRef.current)) {
         setError(err)
         console.error('Error fetching messages:', err)
       }
@@ -87,43 +110,47 @@ export function useMessages(projectId, options = {}) {
   // Initial fetch
   useEffect(() => {
     if (!projectId) {
+      setLoadedScope(null)
       setMessages([])
+      setFiles([])
       setIsLoading(false)
       return
     }
     
     mountedRef.current = true
     setIsLoading(true)
+    setFiles([])
     lastSequenceRef.current = 0
-    
+
+    let active = true
+    const requested = { projectId, runId }
     fetchMessages(0).finally(() => {
-      if (mountedRef.current) {
-        setIsLoading(false)
-      }
+      if (!active || !messagesFetchStillCurrent(requested, scopeRef.current)) return
+      setLoadedScope({ projectId, runId, resetNonce })
+      setIsLoading(false)
     })
     
     return () => {
+      active = false
       mountedRef.current = false
+      abortRef.current?.abort()
     }
-  }, [projectId, resetNonce, fetchMessages])
+  }, [projectId, runId, resetNonce, fetchMessages])
 
   // SSE subscription for real-time updates
   useEffect(() => {
-    if (!projectId || !enableSSE) return
+    if (!projectId || !enableSSE || !loadedScope ||
+        loadedScope.projectId !== projectId || loadedScope.runId !== runId ||
+        loadedScope.resetNonce !== resetNonce) return
 
-    if (resetNonce) {
-      lastSequenceRef.current = 0
-    }
+    let opened = false
     
-    const params = new URLSearchParams()
-    params.set('after', lastSequenceRef.current.toString())
-    if (runId) params.set('run_id', runId)
-    // Must match the REST fetch above, or live updates drop journal records
-    params.set('include_journal', '1')
-
-    const sseUrl = apiUrl(`/projects/${projectId}/messages/stream?${params.toString()}`)
-    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('access_token') : null
-    const authHeaders = token ? { Authorization: `Bearer ${token}` } : {}
+    const sseUrl = () => {
+      const params = new URLSearchParams({ after: lastSequenceRef.current.toString(), include_journal: '1' })
+      if (runId) params.set('run_id', runId)
+      approvalWatchIds(messagesRef.current).forEach(id => params.append('approval_ids', id))
+      return apiUrl(`/projects/${projectId}/messages/stream?${params.toString()}`)
+    }
 
     const handleMessage = (data) => {
       try {
@@ -141,7 +168,7 @@ export function useMessages(projectId, options = {}) {
           return updated
         })
         
-        lastSequenceRef.current = Math.max(lastSequenceRef.current, message.sequence)
+        lastSequenceRef.current = Math.max(lastSequenceRef.current, message.sequence || 0)
         
         if (message.type === 'approval') {
           if (message.status === 'pending') {
@@ -155,16 +182,35 @@ export function useMessages(projectId, options = {}) {
       }
     }
 
+    const handleFiles = (data) => {
+      try {
+        const parsed = JSON.parse(data)
+        if (Array.isArray(parsed?.files)) {
+          setFiles(parsed.files)
+        }
+      } catch (err) {
+        console.error('Error parsing SSE files:', err)
+      }
+    }
+
     const sse = createFetchEventSource(sseUrl, {
-      headers: authHeaders,
+      onOpen: () => {
+        if (opened) fetchMessages(lastSequenceRef.current)
+        opened = true
+      },
       onEvent: (type, data) => {
         if (type === 'message') {
           handleMessage(data)
+        } else if (type === 'files') {
+          handleFiles(data)
+        } else if (type === 'error') {
+          // Backend poll/feed errors — do not clear files; next good tick refreshes.
+          console.warn('SSE messages error event', data)
         } else if (type === 'connected') {
           try {
             const parsed = JSON.parse(data)
-            lastSequenceRef.current = parsed.last_sequence || lastSequenceRef.current
-          } catch {}
+            lastSequenceRef.current = Math.max(lastSequenceRef.current, parsed.last_sequence || 0)
+          } catch (err) { console.warn('Invalid message stream cursor:', err) }
         }
       },
       onError: (err) => {
@@ -177,17 +223,18 @@ export function useMessages(projectId, options = {}) {
       sse.close()
       eventSourceRef.current = null
     }
-  }, [projectId, runId, enableSSE, resetNonce])
+  }, [projectId, runId, enableSSE, resetNonce, fetchMessages, loadedScope])
 
   // Refetch function for manual refresh
   const refetch = useCallback(() => {
+    const requested = { projectId, runId }
     setIsLoading(true)
     return fetchMessages(0).finally(() => {
-      if (mountedRef.current) {
-        setIsLoading(false)
-      }
+      if (!mountedRef.current) return
+      if (!messagesFetchStillCurrent(requested, scopeRef.current)) return
+      setIsLoading(false)
     })
-  }, [fetchMessages])
+  }, [fetchMessages, projectId, runId])
 
   // Update message status (for local optimistic updates)
   const updateMessageStatus = useCallback((messageId, newStatus) => {
@@ -203,6 +250,7 @@ export function useMessages(projectId, options = {}) {
 
   return {
     messages,
+    files,
     isLoading,
     error,
     refetch,

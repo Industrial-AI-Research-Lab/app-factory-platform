@@ -1,23 +1,25 @@
+import { useTranslation } from '../localization/useTranslation'
 import { useEffect, useState } from 'react'
 import { apiUrl } from '../utils_api'
 
 function BackendStatusBadge() {
+  const t = useTranslation()
   const [api, setApi] = useState('checking')
   const [mongo, setMongo] = useState('checking')
   const [container, setContainer] = useState('checking')
 
   function colorFor(s) {
-    if (s === 'up') return 'bg-emerald-500'
-    if (s === 'down') return 'bg-rose-500'
-    if (s === 'disabled') return 'bg-slate-500'
-    return 'bg-amber-500'
+    if (s === 'up') return 'bg-success'
+    if (s === 'down') return 'bg-danger'
+    if (s === 'disabled') return 'bg-ash'
+    return 'bg-warning'
   }
 
   function labelFor(kind, s) {
-    if (kind === 'api') return s === 'up' ? 'Connected' : s === 'down' ? 'Disconnected' : 'Checking…'
-    if (kind === 'mongo') return s === 'up' ? 'Connected' : s === 'down' ? 'Down' : 'Checking…'
-    if (kind === 'container') return s === 'up' ? 'Connected' : s === 'disabled' ? 'Disabled' : s === 'down' ? 'Down' : 'Checking…'
-    return 'Checking…'
+    if (s === 'up') return t('projectsUi.backendStatusBadge.connected')
+    if (s === 'down') return t(kind === 'api' ? 'projectsUi.backendStatusBadge.disconnected' : 'projectsUi.backendStatusBadge.down')
+    if (kind === 'container' && s === 'disabled') return t('projectsUi.backendStatusBadge.disabled')
+    return t('projectsUi.backendStatusBadge.checking')
   }
 
   async function checkOnce() {
@@ -30,7 +32,7 @@ function BackendStatusBadge() {
         const data = await r.json()
         setApi(data.api?.status || 'down')
         setMongo(data.mongodb?.status || 'down')
-        setContainer(data.container_use?.status || 'down')
+        setContainer(data.sandbox?.status || data.container_use?.status || 'down')
       } else {
         setApi('down')
         setMongo('down')
@@ -52,18 +54,18 @@ function BackendStatusBadge() {
   }, [])
 
   return (
-    <div className="inline-flex items-center gap-4 px-2 py-1 rounded-md bg-slate-700/60 border border-slate-600/60">
+    <div className="inline-flex items-center gap-4 px-2 py-1 rounded-md bg-mist-soft border border-hairline">
       <div className="inline-flex items-center gap-2">
         <span className={`inline-block w-2 h-2 rounded-full ${colorFor(api)}`}></span>
-        <span className="text-xs text-slate-200">API: {labelFor('api', api)}</span>
+        <span className="text-xs text-ink">API: {labelFor('api', api)}</span>
       </div>
       <div className="inline-flex items-center gap-2">
         <span className={`inline-block w-2 h-2 rounded-full ${colorFor(mongo)}`}></span>
-        <span className="text-xs text-slate-200">MongoDB: {labelFor('mongo', mongo)}</span>
+        <span className="text-xs text-ink">MongoDB: {labelFor('mongo', mongo)}</span>
       </div>
       <div className="inline-flex items-center gap-2">
         <span className={`inline-block w-2 h-2 rounded-full ${colorFor(container)}`}></span>
-        <span className="text-xs text-slate-200">Container: {labelFor('container', container)}</span>
+        <span className="text-xs text-ink">{t('projectsUi.backendStatusBadge.container')}{' '}{labelFor('container', container)}</span>
       </div>
     </div>
   )

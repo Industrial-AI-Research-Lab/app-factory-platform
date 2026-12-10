@@ -115,6 +115,19 @@ def _print_summary(label: str, result: Dict[str, Any]) -> None:
             f"skip={counts.get('skip', 0)} "
             f"error={counts.get('error', 0)}"
         )
+        if kind == "tools":
+            for item in result.get("items", {}).get("tools") or []:
+                dest = item.get("target_tenant_id") or result.get("target_tenant_id")
+                if dest and dest != result.get("target_tenant_id"):
+                    print(
+                        f"    {item.get('_id')}: action={item.get('action')} "
+                        f"writes_to={dest}"
+                    )
+                elif dest == "__system__":
+                    print(
+                        f"    {item.get('_id')}: action={item.get('action')} "
+                        f"writes_to=__system__ (System catalog)"
+                    )
 
     errors = [
         (kind, item)
@@ -158,7 +171,7 @@ async def _cmd_dry_run(args: argparse.Namespace, storage) -> int:
         print(f"[BUNDLE] failed to load bundle: {exc}", file=sys.stderr)
         return 2
     try:
-        result = await dry_run_import(storage, bundle, args.tenant)
+        result = await dry_run_import(storage, bundle, args.tenant, writer_is_root=True)
     except BundleError as exc:
         print(f"[BUNDLE] dry-run failed: {exc}", file=sys.stderr)
         return 2
@@ -178,7 +191,7 @@ async def _cmd_apply(args: argparse.Namespace, storage) -> int:
         return 2
 
     try:
-        preview = await dry_run_import(storage, bundle, args.tenant)
+        preview = await dry_run_import(storage, bundle, args.tenant, writer_is_root=True)
     except BundleError as exc:
         print(f"[BUNDLE] preview failed: {exc}", file=sys.stderr)
         return 2
@@ -192,7 +205,18 @@ async def _cmd_apply(args: argparse.Namespace, storage) -> int:
                 file=sys.stderr,
             )
             return 1
-        prompt = f"Apply bundle to tenant '{args.tenant}'? type YES: "
+        tools = preview.get("items", {}).get("tools") or []
+        tools_to_system = any(
+            it.get("target_tenant_id") == "__system__"
+            and it.get("action") in ("insert", "update")
+            for it in tools
+        )
+        scope = (
+            f"tenant '{args.tenant}' (built-in tools → System catalog)"
+            if tools_to_system
+            else f"tenant '{args.tenant}'"
+        )
+        prompt = f"Apply bundle to {scope}? type YES: "
         try:
             if input(prompt).strip() != "YES":
                 print("[BUNDLE] aborted by user")
@@ -203,7 +227,7 @@ async def _cmd_apply(args: argparse.Namespace, storage) -> int:
 
     try:
         result = await apply_import(
-            storage, bundle, args.tenant, actor_id=args.actor_id,
+            storage, bundle, args.tenant, actor_id=args.actor_id, writer_is_root=True,
         )
     except BundleError as exc:
         print(f"[BUNDLE] apply failed: {exc}", file=sys.stderr)

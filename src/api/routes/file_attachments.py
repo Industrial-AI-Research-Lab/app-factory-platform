@@ -14,8 +14,14 @@ from fastapi.responses import Response
 from api.auth.middleware import require_auth
 from api.auth.tenant_context import TenantContext, get_tenant_context
 from api.auth.tenant_guard import load_authorized_project
+from api.routes.archive_download import attachment_disposition
 from starlette.formparsers import MultiPartException, MultiPartParser
 
+from storage.attachment_source import (
+    ATTACHMENT_SOURCE_AGENT,
+    ATTACHMENT_SOURCE_USER,
+    attachment_source,
+)
 from storage.file_attachment_store import FileAttachmentStore
 from storage.file_blob_store import FileBlobStore
 from storage.office_text import extract_office_text
@@ -44,6 +50,11 @@ def _download_ttl_seconds() -> int:
 
 
 USER_ATTACHMENTS_FOLDER = "user_attachments"
+AGENT_ATTACHMENTS_FOLDER = "agent_attachments"
+_FOLDER_BY_SOURCE = {
+    ATTACHMENT_SOURCE_USER: USER_ATTACHMENTS_FOLDER,
+    ATTACHMENT_SOURCE_AGENT: AGENT_ATTACHMENTS_FOLDER,
+}
 
 # Read-only preview cap: enough for any text upload, small enough to stay off the
 # streaming path. Larger files are served truncated with a UI banner.
@@ -55,6 +66,8 @@ TEXT_PREVIEW_EXTENSIONS = frozenset(
         ".md",
         ".py",
         ".json",
+        ".geojson",
+        ".jsonl",
         ".csv",
         ".js",
         ".jsx",
@@ -63,6 +76,7 @@ TEXT_PREVIEW_EXTENSIONS = frozenset(
         ".yml",
         ".yaml",
         ".html",
+        ".j2",
         ".css",
         ".sh",
     }
@@ -75,13 +89,15 @@ OFFICE_PREVIEW_FETCH_BYTES = 8 * 1024 * 1024
 def public_user_attachment(doc: dict[str, Any], project_id: str) -> dict[str, Any]:
     aid = str(doc.get("_id") or "")
     filename = str(doc.get("filename") or "file")
+    source = attachment_source(doc)
     return {
         "id": aid,
         "filename": filename,
         "content_type": doc.get("content_type"),
         "size_bytes": doc.get("size_bytes"),
+        "source": source,
         # Virtual folder on the Artifacts tab — not an ArtifactStore path.
-        "path": f"{USER_ATTACHMENTS_FOLDER}/{filename}",
+        "path": f"{_FOLDER_BY_SOURCE[source]}/{filename}",
         # Path without /api — UI resolves via apiUrl(VITE_API_BASE), same as archive.
         "download_url": f"/projects/{project_id}/attachments/{aid}",
         "preview_url": f"/projects/{project_id}/attachments/{aid}/preview",
@@ -176,6 +192,28 @@ async def load_public_user_attachments(
         skip=skip,
     )
     return [public_user_attachment(row, project_id) for row in rows], truncated
+
+
+async def load_public_attachments_by_source(
+    *,
+    storage,
+    tenant_id: str,
+    project_id: str,
+    limit: int = 200,
+) -> tuple[list[dict[str, Any]], dict[str, bool]]:
+    """User rows then agent rows, each its own newest-``limit`` window, so a flood
+    of agent files cannot hide the user's uploads. Truncation is per source."""
+    truncated = {ATTACHMENT_SOURCE_USER: False, ATTACHMENT_SOURCE_AGENT: False}
+    if not storage or not tenant_id or not project_id:
+        return [], truncated
+    store = FileAttachmentStore(storage, FileBlobStore())
+    rows: list[dict[str, Any]] = []
+    for source in truncated:
+        window, truncated[source] = await store.list_user_attachments(
+            tenant_id=tenant_id, project_id=project_id, limit=limit, source=source
+        )
+        rows.extend(public_user_attachment(row, project_id) for row in window)
+    return rows, truncated
 
 
 async def attach_user_files_to_messages(
@@ -466,7 +504,8 @@ async def list_user_attachments(
     limit: Annotated[int, Query(ge=1, le=500)] = 200,
     skip: Annotated[int, Query(ge=0)] = 0,
 ):
-    """List user uploads for the Artifacts folder ``user_attachments/``."""
+    """List user uploads and agent files. A row's folder is the head of its ``path``;
+    the top-level ``folder`` is always ``user_attachments``, whatever the rows hold."""
     storage, db_project = await load_authorized_project(project_id, tenant_ctx)
     rows, truncated = await load_public_user_attachments(
         storage=storage,
@@ -512,7 +551,8 @@ async def download_user_attachment(
 ):
     """Mint a short-TTL presigned GET as JSON (archive pattern). Ownership before mint.
 
-    ``raw=1`` streams bytes through the API so the browser can ZIP without S3 CORS.
+    ``raw=1`` streams the bytes through the API, for a client that cannot reach the
+    storage domain.
     """
     storage, db_project = await load_authorized_project(project_id, tenant_ctx)
     tenant_id = _project_tenant_id(db_project)
@@ -537,7 +577,7 @@ async def download_user_attachment(
         data = await blob.get_blob(str(object_key))
         if data is None:
             raise HTTPException(status_code=404, detail=_NOT_FOUND)
-        filename = str(doc.get("filename") or "attachment").replace('"', "")
+        filename = str(doc.get("filename") or "attachment")
         media = str(doc.get("content_type") or "application/octet-stream")
         logger.info(
             "[ATTACH] download-raw attachment=%s project=%s tenant=%s bytes=%d",
@@ -549,7 +589,7 @@ async def download_user_attachment(
         return Response(
             content=data,
             media_type=media,
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            headers={"Content-Disposition": attachment_disposition(filename)},
         )
 
     try:
@@ -562,7 +602,11 @@ async def download_user_attachment(
 
     ttl = _download_ttl_seconds()
     try:
-        url = await blob.presign_get(object_key, ttl)
+        url = await blob.presign_get(
+            object_key,
+            ttl,
+            content_disposition=attachment_disposition(str(doc.get("filename") or "attachment")),
+        )
     except Exception as exc:
         logger.error("[ATTACH] presign failed attachment=%s: %s", attachment_id, exc)
         raise HTTPException(status_code=502, detail="failed to mint download url")

@@ -1,11 +1,14 @@
+import { maskBrand } from '../../utils/brand'
 import McpBuiltImagesPanel from './McpBuiltImagesPanel'
 import McpDiscoveredToolsPanel from './McpDiscoveredToolsPanel'
 import McpZipBuildConsole from './McpZipBuildConsole'
 import McpZipDockerfileList from './McpZipDockerfileList'
 import McpZipDropzone from './McpZipDropzone'
 import McpZipWizardStepper from './McpZipWizardStepper'
+import { useTranslation } from '../../localization/useTranslation'
 
 export default function McpZipImportPanel({ zip, discover, onContinueFromZip }) {
+  const t = useTranslation()
   const imageTag = zip.buildStatus?.image_tag || zip.previewImageTag
   const buildDone = zip.buildStatus?.status === 'ready'
   const isReady = buildDone
@@ -30,52 +33,59 @@ export default function McpZipImportPanel({ zip, discover, onContinueFromZip }) 
     onContinueFromZip?.(payload, imageTag)
   }
 
-  const showDiscovered =
-    discover?.discovering
-    || (discover?.discoveredTools?.length > 0)
+  const matchingDiscovery = isReady && imageTag && discover?.matchesZipDiscovery(zip.getConnectPayload(), imageTag)
+  const discovering = matchingDiscovery && discover.discovering
+  const showDiscovered = matchingDiscovery && (discovering || discover.discoveredTools.length > 0)
+
+  const handleConnectChange = (setValue, field, value) => {
+    if (discovering && !discover.matchesZipDiscovery(zip.getConnectPayload({ [field]: value }), imageTag)) {
+      discover.cancelPendingZipDiscovery()
+    }
+    setValue(value)
+  }
 
   return (
     <div className="space-y-4 mb-6">
-      <div className="bg-slate-800 border border-slate-700 rounded-lg">
-        <div className="px-4 py-3 border-b border-slate-700 flex items-center justify-between gap-2">
+      <div className="bg-paper border border-hairline rounded-lg">
+        <div className="px-4 py-3 border-b border-hairline flex items-center justify-between gap-2">
           <div>
-            <span className="text-sm font-semibold">Import MCP from ZIP</span>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Tenant admin only. Server ID from ZIP name; pick Dockerfile, mode (stdio or HTTP), then build.
+            <span className="text-sm font-semibold">{t('adminUi.importMcpFromZip')}</span>
+            <p className="text-xs text-ash mt-0.5">
+              {t('adminUi.tenantAdminOnlyServerIdFromZip')}
             </p>
           </div>
           <button
             type="button"
             onClick={zip.resetWizard}
-            className="text-xs text-slate-400 hover:text-slate-200 shrink-0"
+            className="text-xs text-ash hover:text-ink shrink-0"
           >
-            Reset
+            {t('adminUi.reset')}
           </button>
         </div>
 
         <div className="px-4 pb-4 pt-3">
-          <section className="p-3 rounded border border-slate-600 bg-slate-750/50 space-y-3">
+          <section className="p-3 rounded border border-hairline bg-mist-soft space-y-3">
             <label className="block">
-              <span className="text-xs text-slate-400">Server ID (required)</span>
+              <span className="text-xs text-ash">{t('adminUi.serverIdRequired')}</span>
               <input
                 type="text"
                 value={zip.serverId}
                 onChange={e => zip.setServerId(e.target.value)}
                 placeholder="mcp-time"
                 disabled={zip.uploading || isBuilding || serverIdLocked}
-                className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1 font-mono disabled:opacity-50"
+                className="w-full bg-paper border border-hairline rounded px-2 py-1.5 text-sm mt-1 font-mono disabled:opacity-50"
               />
-              <p className="text-[11px] text-slate-500 mt-1">
+              <p className="text-xs text-ash mt-1">
                 {serverIdLocked
-                  ? 'Locked after upload so analyze/build stay tied to the same package.'
-                  : 'From ZIP name with -zip suffix (e.g. context7-zip); edit before upload if needed.'}
+                  ? t('adminUi.lockedAfterUploadSoAnalyzeBuildStay')
+                  : t('adminUi.fromZipNameWithZipSuffixE')}
               </p>
             </label>
-            <div className="text-xs text-slate-400 font-medium">ZIP archive</div>
+            <div className="text-xs text-ash font-medium">{t('adminUi.zipArchive')}</div>
             <McpZipDropzone zip={zip} />
             {(zip.statusHint || (zip.zipFile && !zip.uploadId && !zip.busy)) && (
-              <p className="text-xs text-purple-200/90 bg-purple-950/30 border border-purple-800/40 rounded px-2 py-1.5">
-                {zip.statusHint || 'ZIP selected — waiting for upload…'}
+              <p className="text-xs text-violet bg-violet-soft border border-violet-line rounded px-2 py-1.5">
+                {zip.statusHint || t('adminUi.zipSelectedWaitingForUpload')}
               </p>
             )}
             <div className="flex flex-wrap gap-2">
@@ -83,17 +93,17 @@ export default function McpZipImportPanel({ zip, discover, onContinueFromZip }) 
                 type="button"
                 disabled={!canUpload}
                 onClick={() => zip.uploadZip(null, { autoScan: true })}
-                className="text-xs px-3 py-1.5 rounded bg-purple-700 hover:bg-purple-600 text-white disabled:opacity-40"
+                className="text-xs px-3 py-1.5 rounded bg-action hover:bg-action-hover text-action-fg disabled:opacity-40"
               >
-                Upload and scan
+                {t('adminUi.uploadAndScan')}
               </button>
               <button
                 type="button"
                 disabled={!canAnalyze}
                 onClick={zip.discoverDockerfile}
-                className="text-xs px-3 py-1.5 rounded border border-slate-500 text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                className="text-xs px-3 py-1.5 rounded border border-hairline text-ink hover:bg-mist-soft disabled:opacity-40"
               >
-                Scan Dockerfiles
+                {t('adminUi.scanDockerfiles')}
               </button>
             </div>
           </section>
@@ -104,10 +114,10 @@ export default function McpZipImportPanel({ zip, discover, onContinueFromZip }) 
                 <McpZipWizardStepper currentStep={zip.wizardStep} />
               </div>
 
-              <div className="h-1.5 w-full bg-slate-700 rounded-full overflow-hidden my-4">
+              <div className="h-1.5 w-full bg-mist rounded-full overflow-hidden my-4">
                 <div
                   className={`h-full transition-all duration-500 ${
-                    buildFailed ? 'bg-red-600/80' : 'bg-purple-600'
+                    buildFailed ? 'bg-danger-soft' : 'bg-violet'
                   }`}
                   style={{ width: `${zip.progressPercent}%` }}
                 />
@@ -116,31 +126,31 @@ export default function McpZipImportPanel({ zip, discover, onContinueFromZip }) 
           )}
 
           {zip.archiveWarnings?.length > 0 && (
-            <div className="mt-3 text-xs text-amber-200/90 bg-amber-950/25 border border-amber-800/50 rounded px-2 py-1.5 space-y-1">
+            <div className="mt-3 text-xs text-warning bg-warning-soft border border-warning-line rounded px-2 py-1.5 space-y-1">
               {zip.archiveWarnings.map((w, idx) => (
-                <p key={`${w.code}-${idx}`}>{w.message}</p>
+                <p key={`${w.code}-${idx}`}>{maskBrand(w.message)}</p>
               ))}
             </div>
           )}
 
           {zip.error && (
-            <div className="mt-3 text-xs text-red-300 bg-red-900/30 border border-red-800 rounded px-2 py-1.5">
-              {zip.error}
+            <div className="mt-3 text-xs text-danger bg-danger-soft border border-danger-line rounded px-2 py-1.5">
+              {maskBrand(zip.error)}
             </div>
           )}
 
           {showWizard && (
             <section className="mt-4 space-y-4">
-              <div className="p-3 rounded border border-slate-600 bg-slate-750/50 space-y-3">
+              <div className="p-3 rounded border border-hairline bg-mist-soft space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs text-slate-400 font-medium">Dockerfile candidates</span>
+                  <span className="text-xs text-ash font-medium">{t('adminUi.dockerfileCandidates')}</span>
                   <button
                     type="button"
                     disabled={!zip.uploadId || zip.busy}
                     onClick={zip.discoverDockerfile}
-                    className="text-xs text-purple-300 hover:text-purple-200 disabled:opacity-50"
+                    className="text-xs text-violet hover:underline disabled:opacity-50"
                   >
-                    Re-scan archive
+                    {t('adminUi.reScanArchive')}
                   </button>
                 </div>
                 <McpZipDockerfileList
@@ -152,56 +162,56 @@ export default function McpZipImportPanel({ zip, discover, onContinueFromZip }) 
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="block">
-                  <span className="text-xs text-slate-400">Mode (required)</span>
+                  <span className="text-xs text-ash">{t('adminUi.modeRequired')}</span>
                   <select
                     value={zip.mode}
-                    onChange={e => zip.setMode(e.target.value)}
+                    onChange={e => handleConnectChange(zip.setMode, 'mode', e.target.value)}
                     disabled={zip.busy && isBuilding}
-                    className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1"
+                    className="w-full bg-paper border border-hairline rounded px-2 py-1.5 text-sm mt-1"
                   >
-                    <option value="">— select —</option>
-                    <option value="streamable-http">HTTP Streamable</option>
-                    <option value="stdio">STDIO (docker image)</option>
+                    <option value="">{t('adminUi.select')}</option>
+                    <option value="streamable-http">{t('adminUi.httpStreamable')}</option>
+                    <option value="stdio">{t('adminUi.stdioDockerImage')}</option>
                   </select>
                 </label>
                 {httpMode && (
                   <label className="block">
-                    <span className="text-xs text-slate-400">Container listen port (required)</span>
+                    <span className="text-xs text-ash">{t('adminUi.containerListenPortRequired')}</span>
                     <input
                       type="number"
                       min={1}
                       max={65535}
                       value={zip.containerPort}
-                      onChange={e => zip.setContainerPort(e.target.value)}
+                      onChange={e => handleConnectChange(zip.setContainerPort, 'container_port', e.target.value)}
                       placeholder="8080"
                       disabled={zip.busy && isBuilding}
-                      className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1"
+                      className="w-full bg-paper border border-hairline rounded px-2 py-1.5 text-sm mt-1"
                     />
                   </label>
                 )}
               </div>
               {httpMode && (
                 <label className="block">
-                  <span className="text-xs text-slate-400">HTTP path (required)</span>
+                  <span className="text-xs text-ash">{t('adminUi.httpPathRequired')}</span>
                   <input
                     type="text"
                     value={zip.endpointPath}
-                    onChange={e => zip.setEndpointPath(e.target.value)}
+                    onChange={e => handleConnectChange(zip.setEndpointPath, 'path', e.target.value)}
                     placeholder="/mcp"
                     disabled={zip.busy && isBuilding}
-                    className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1 font-mono"
+                    className="w-full bg-paper border border-hairline rounded px-2 py-1.5 text-sm mt-1 font-mono"
                   />
                 </label>
               )}
 
               <label className="block">
-                <span className="text-xs text-slate-400">Image tag</span>
+                <span className="text-xs text-ash">{t('adminUi.imageTag')}</span>
                 <input
                   type="text"
                   readOnly
                   value={imageTag || ''}
-                  placeholder="Set after build"
-                  className="w-full bg-slate-900 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1 font-mono text-slate-400"
+                  placeholder={t('adminUi.setAfterBuild')}
+                  className="w-full bg-paper border border-hairline rounded px-2 py-1.5 text-sm mt-1 font-mono text-ash"
                 />
               </label>
 
@@ -211,12 +221,12 @@ export default function McpZipImportPanel({ zip, discover, onContinueFromZip }) 
                     type="button"
                     disabled={!canBuild}
                     onClick={zip.startBuild}
-                    className="px-4 py-2 text-xs bg-blue-600 hover:bg-blue-500 rounded disabled:opacity-50"
+                    className="px-4 py-2 text-xs bg-action text-action-fg hover:bg-action-hover rounded disabled:opacity-50"
                   >
-                  {isBuilding ? 'Building and testing…' : 'Build and test'}
+                  {isBuilding ? t('adminUi.buildingAndTesting') : t('adminUi.buildAndTest')}
                 </button>
                 {buildBlocked && (
-                  <span className="text-xs text-red-300/90">Fix preflight issues before building.</span>
+                  <span className="text-xs text-danger">{t('adminUi.fixPreflightIssuesBeforeBuilding')}</span>
                 )}
               </div>
             )}
@@ -233,27 +243,32 @@ export default function McpZipImportPanel({ zip, discover, onContinueFromZip }) 
           )}
 
           {isReady && imageTag && (
-            <section className="mt-4 p-4 rounded-lg border border-emerald-800/50 bg-emerald-950/20 space-y-3">
-              <p className="text-sm text-emerald-100/90">
+            <section className="mt-4 p-4 rounded-lg border border-success-line bg-success-soft space-y-3">
+              <p className="text-sm text-success">
                 {zip.buildStatus?.status === 'ready'
-                  ? 'Image is ready and smoke discover found tools.'
-                  : 'Image built successfully. Discover tools below, then import.'}
+                  ? t('adminUi.imageIsReadyAndSmokeDiscoverFound')
+                  : t('adminUi.imageBuiltSuccessfullyDiscoverToolsBelowThen')}
               </p>
-              <p className="text-xs font-mono text-emerald-100 break-all">{imageTag}</p>
+              {/* imageTag is a real Docker registry tag ("AppFactory-mcp/{tenant}/...",
+                  mcp_package_storage.py's MCP_BUILT_IMAGE_TAG_PREFIX) that onContinueFromZip
+                  registers and McpBuiltImagesPanel's delete flow later runs `docker rmi`
+                  against — masking the display would show a tag that doesn't exist in the
+                  registry, same reasoning as the raw image_tag in McpBuiltImagesPanel.jsx. */}
+              <p className="text-xs font-mono text-success break-all">{imageTag}</p>
               {zip.buildStatus.discover_tool_count != null && !showDiscovered && (
-                <p className="text-xs text-emerald-300/80">
-                  {zip.buildStatus.discover_tool_count} tool(s) found in smoke run
+                <p className="text-xs text-success">
+                  {zip.buildStatus.discover_tool_count} {t('adminUi.toolSFoundInSmokeRun')}
                 </p>
               )}
               <button
                 type="button"
                 onClick={handleContinue}
-                disabled={discover?.discovering}
-                className="px-4 py-2 text-sm bg-purple-600 hover:bg-purple-500 rounded disabled:opacity-50"
+                disabled={discovering}
+                className="px-4 py-2 text-sm bg-action text-action-fg hover:bg-action-hover rounded disabled:opacity-50"
               >
-                {discover?.discovering ? 'Discovering tools…' : 'Continue to Add and Configure'}
+                {discovering ? t('adminUi.discoveringTools') : t('adminUi.continueToAddAndConfigure')}
               </button>
-              {discover && (
+              {showDiscovered && (
                 <McpDiscoveredToolsPanel
                   discoveredTools={discover.discoveredTools}
                   selectedDiscovered={discover.selectedDiscovered}
@@ -261,7 +276,7 @@ export default function McpZipImportPanel({ zip, discover, onContinueFromZip }) 
                   onDiscoveredCheckChange={discover.onDiscoveredCheckChange}
                   onImport={discover.importDiscoveredTools}
                   importSaving={discover.importSaving}
-                  discovering={discover.discovering}
+                  discovering={discovering}
                 />
               )}
             </section>

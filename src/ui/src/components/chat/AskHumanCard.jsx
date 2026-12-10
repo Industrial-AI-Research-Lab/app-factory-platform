@@ -1,3 +1,7 @@
+import { useLocaleFormat } from '../../localization/useLocaleFormat'
+import { useErrorMessage } from '../../localization/useErrorMessage'
+import { apiRepairDetail } from '../../localization/apiError'
+import { useTranslation } from '../../localization/useTranslation'
 /**
  * AskHumanCard Component
  *
@@ -10,7 +14,8 @@
 
 import { useState } from 'react'
 import { AlertTriangle, HelpCircle, Send, CheckCircle, XCircle, Loader2 } from 'lucide-react'
-import { apiFetch, formatApiDetail } from '../../utils_api'
+import { apiFetch, readApiError } from '../../utils_api'
+import { maskBrand } from '../../utils/brand'
 
 function parseQuestion(call) {
   const raw = call?.data?.arguments
@@ -42,7 +47,7 @@ function parseOutcome(result) {
   }
   if (parsed && typeof parsed === 'object') {
     if (parsed.status === 'error') {
-      return { failed: true, text: parsed.error || 'closed without an answer' }
+      return { failed: true, text: parsed.error }
     }
     return { failed: false, text: parsed.answer ?? JSON.stringify(parsed) }
   }
@@ -50,16 +55,20 @@ function parseOutcome(result) {
 }
 
 export default function AskHumanCard({ call, result, projectId }) {
+  const { formatDate } = useLocaleFormat()
+  const errorMessage = useErrorMessage()
+  const t = useTranslation()
   const [answer, setAnswer] = useState('')
   const [sending, setSending] = useState(false)
   const [sent, setSent] = useState(false)
   const [notResumed, setNotResumed] = useState(false)
   const [error, setError] = useState(null)
+  const repairDetail = apiRepairDetail(error, 404, 409)
 
   const question = parseQuestion(call)
   const outcome = parseOutcome(result)
   const timestamp = call?.created_at
-    ? new Date(call.created_at).toLocaleTimeString()
+    ? formatDate(call.created_at, { timeStyle: 'medium' })
     : null
 
   const submit = async () => {
@@ -76,10 +85,7 @@ export default function AskHumanCard({ call, result, projectId }) {
           body: JSON.stringify({ answer: text }),
         }
       )
-      if (!resp.ok) {
-        const body = await resp.json().catch(() => ({}))
-        throw new Error(formatApiDetail(body?.detail))
-      }
+      if (!resp.ok) throw await readApiError(resp)
       // The paired tool_result lands in the feed via SSE moments later and
       // flips this card to its answered state; until then show "sent".
       // On the restart path the route also reports whether the workflow
@@ -89,33 +95,33 @@ export default function AskHumanCard({ call, result, projectId }) {
       setNotResumed(body?.mode === 'restart' && body?.resumed === false)
       setSent(true)
     } catch (e) {
-      setError(e?.message || 'Failed to send the answer')
+      setError(e)
     } finally {
       setSending(false)
     }
   }
 
   return (
-    <div className="flex items-start gap-3 p-4 rounded-lg border bg-amber-950/20 border-amber-700/40">
-      <HelpCircle className="w-5 h-5 mt-0.5 flex-shrink-0 text-amber-400" />
+    <div className="flex items-start gap-3 p-4 rounded-lg border bg-warning-soft border-warning-line">
+      <HelpCircle className="w-5 h-5 mt-0.5 flex-shrink-0 text-warning" />
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2">
-          <span className="text-sm font-medium text-amber-200">
-            The agent asks
+          <span className="text-sm font-medium text-warning">
+            {t('projectsUi.askHumanCard.theAgentAsks')}
           </span>
-          {timestamp && <span className="text-xs text-slate-500">{timestamp}</span>}
+          {timestamp && <span className="text-xs text-ash">{timestamp}</span>}
         </div>
-        <div className="mt-1 text-sm text-slate-200 whitespace-pre-wrap break-words">
-          {question}
+        <div className="mt-1 text-sm text-ink whitespace-pre-wrap break-words">
+          {maskBrand(question)}
         </div>
 
         {outcome != null ? (
           <div className="mt-3 flex items-start gap-2 text-sm">
             {outcome.failed
-              ? <XCircle className="w-4 h-4 mt-0.5 flex-shrink-0 text-red-400" />
-              : <CheckCircle className="w-4 h-4 mt-0.5 flex-shrink-0 text-green-400" />}
-            <div className="text-slate-300 whitespace-pre-wrap break-words">
-              {outcome.text}
+              ? <XCircle className="w-4 h-4 mt-0.5 flex-shrink-0 text-danger" />
+              : <CheckCircle className="w-4 h-4 mt-0.5 flex-shrink-0 text-success" />}
+            <div className="text-graphite whitespace-pre-wrap break-words">
+              {outcome.failed && !outcome.text ? t('projectsUi.input.closedWithoutAnswer') : maskBrand(outcome.text)}
             </div>
           </div>
         ) : sent ? (
@@ -123,9 +129,9 @@ export default function AskHumanCard({ call, result, projectId }) {
           // when the run actually resumed. If it didn't, the latched banner below
           // is the whole message — never a false "resuming…".
           notResumed ? null : (
-            <div className="mt-3 flex items-center gap-2 text-sm text-slate-400">
+            <div className="mt-3 flex items-center gap-2 text-sm text-ash">
               <Loader2 className="w-4 h-4 animate-spin" />
-              Answer sent — the agent is resuming…
+              {t('projectsUi.askHumanCard.answerSentTheAgentIsResuming')}
             </div>
           )
         ) : (
@@ -136,24 +142,29 @@ export default function AskHumanCard({ call, result, projectId }) {
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit()
               }}
-              placeholder="Type your answer…"
+              placeholder={t('projectsUi.a2AInputRequiredCard.typeYourAnswer')}
               rows={2}
               disabled={sending}
-              className="w-full text-sm rounded-md bg-slate-900/70 border border-slate-700 text-slate-200 p-2 focus:outline-none focus:border-amber-500 disabled:opacity-60"
+              className="w-full text-sm rounded-md bg-paper border border-control-line text-ink p-2 disabled:bg-mist-soft disabled:text-ash"
             />
-            <div className="mt-2 flex items-center gap-3">
+            <div className="mt-2">
               <button
                 onClick={submit}
                 disabled={sending || !answer.trim()}
-                className="inline-flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-md bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50 disabled:cursor-not-allowed"
+                className="inline-flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-md bg-action hover:bg-action-hover text-action-fg disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {sending
                   ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   : <Send className="w-3.5 h-3.5" />}
-                Answer
+                {t('projects.tabs.answer')}
               </button>
-              {error && <span className="text-xs text-red-400">{error}</span>}
             </div>
+            {error && (
+              <div role="alert" className="mt-2 text-xs text-danger whitespace-pre-wrap break-words">
+                {errorMessage(error, 'projectsUi.input.sendFailed')}
+                {repairDetail && <span className="block">{repairDetail}</span>}
+              </div>
+            )}
           </div>
         )}
 
@@ -162,11 +173,10 @@ export default function AskHumanCard({ call, result, projectId }) {
             answered view. Latch it as its own banner so the one signal that says
             "run stalled — resume it manually" survives (ADR-0010). Resets on reload. */}
         {notResumed && (
-          <div className="mt-3 flex items-start gap-2 text-sm text-amber-400">
+          <div className="mt-3 flex items-start gap-2 text-sm text-warning">
             <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
             <div className="whitespace-pre-wrap break-words">
-              Answer recorded, but the workflow did not resume automatically — it may
-              need a manual resume.
+              {t('projectsUi.askHumanCard.answerRecordedButTheWorkflowDidNotResumeAutomaticallyIt')}
             </div>
           </div>
         )}

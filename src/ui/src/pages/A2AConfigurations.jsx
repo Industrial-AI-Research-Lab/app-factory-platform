@@ -1,24 +1,58 @@
-import React, { useState, useEffect } from 'react';
-import { apiFetch, formatApiDetail } from '../utils_api';
-import TopNavLinks from '../components/TopNavLinks';
+import { useState, useEffect } from 'react';
+import { maskBrand, maskBrandJson } from '../utils/brand';
+import { apiFetch, getStoredAccessToken, readApiError } from '../utils_api';
+import { paletteCss as palette } from '../theme/palette';
+import { Button } from '../components/ui';
 import usePreselectEntity from '../hooks/usePreselectEntity';
-import { EMPTY_AUTH, buildAuthPayload } from './a2aAuthForm';
+import { EMPTY_AUTH, buildAuthPayload, isMaskedSecret } from './a2aAuthForm';
+import { describeApiError } from './a2aErrorMessages';
+import { useTranslation } from '../localization/useTranslation'
+import { useLocaleFormat } from '../localization/useLocaleFormat'
 
-const A2AConfigurations = () => {
-  const [servers, setServers] = useState([]);
+const AUTH_LABELS = {
+  none: 'adminUi.none',
+  bearer: 'adminUi.bearerToken',
+  api_key: 'adminUi.apiKey',
+  oauth2: 'adminUi.oauth2AutoRefreshedToken',
+};
+
+function authLabel(t, type) {
+  const value = type || 'none';
+  return Object.hasOwn(AUTH_LABELS, value) ? t(AUTH_LABELS[value]) : maskBrand(value);
+}
+
+// Optional initial* props exist only so tests can seed a modal/table open
+// without simulating clicks or the mount-time fetchServers() call — every
+// real caller renders <A2AConfigurations /> with no props, so every default
+// below reproduces the exact prior always-empty/closed initial state.
+const A2AConfigurations = ({
+  initialServers = [],
+  initialModalVisible = false,
+  initialModalError = null,
+  initialDiscoveredInfo = null,
+  initialSkillsModalVisible = false,
+  initialSelectedServerSkills = null,
+  initialExtensionsModalVisible = false,
+  initialSelectedServerExtensions = null,
+  initialTestModalVisible = false,
+  initialTestingServer = null,
+} = {}) => {
+  const t = useTranslation();
+  const { formatDate, formatNumber } = useLocaleFormat();
+  const [servers, setServers] = useState(initialServers);
   const [loading, setLoading] = useState(false);
   // Deep link from the Events-tab cog (?agent=<a2a id>): scroll to and highlight it.
   const [, highlightedA2A] = usePreselectEntity('agent', !loading && servers.length > 0);
-  const [modalVisible, setModalVisible] = useState(false);
+  const [modalVisible, setModalVisible] = useState(initialModalVisible);
   const [editingServer, setEditingServer] = useState(null);
-  const [modalError, setModalError] = useState(null);
+  const [modalError, setModalError] = useState(initialModalError);
   const [validatingId, setValidatingId] = useState(null);
-  const [skillsModalVisible, setSkillsModalVisible] = useState(false);
-  const [selectedServerSkills, setSelectedServerSkills] = useState(null);
-  const [extensionsModalVisible, setExtensionsModalVisible] = useState(false);
-  const [selectedServerExtensions, setSelectedServerExtensions] = useState(null);
-  const [testModalVisible, setTestModalVisible] = useState(false);
-  const [testingServer, setTestingServer] = useState(null);
+  const [skillsModalVisible, setSkillsModalVisible] = useState(initialSkillsModalVisible);
+  const [selectedServerSkills, setSelectedServerSkills] = useState(initialSelectedServerSkills);
+  const [extensionsModalVisible, setExtensionsModalVisible] = useState(initialExtensionsModalVisible);
+  const [selectedServerExtensions, setSelectedServerExtensions] = useState(initialSelectedServerExtensions);
+  const [testModalVisible, setTestModalVisible] = useState(initialTestModalVisible);
+  const [testingServer, setTestingServer] = useState(initialTestingServer);
   const [testMessage, setTestMessage] = useState('');
   const [testResponse, setTestResponse] = useState('');
   const [testLoading, setTestLoading] = useState(false);
@@ -28,13 +62,7 @@ const A2AConfigurations = () => {
   const [refreshingId, setRefreshingId] = useState(null);
   const [discovering, setDiscovering] = useState(false);
   const [autoFilled, setAutoFilled] = useState(() => new Set());
-  const [discoveredInfo, setDiscoveredInfo] = useState(null);
-  const [useEnvVar, setUseEnvVar] = useState(false);
-  // OAuth2 has up to two secrets (client_secret / refresh_token); each gets the same
-  // "store directly vs. read from a backend env var" choice as the bearer token.
-  const [useClientSecretEnv, setUseClientSecretEnv] = useState(false);
-  const [useRefreshTokenEnv, setUseRefreshTokenEnv] = useState(false);
-
+  const [discoveredInfo, setDiscoveredInfo] = useState(initialDiscoveredInfo);
   const [formData, setFormData] = useState({
     name: '',
     endpoint_url: '',
@@ -56,32 +84,15 @@ const A2AConfigurations = () => {
     try {
       const response = await apiFetch('/configurations/a2a/');
       if (!response.ok) {
-        throw new Error('Failed to fetch A2A servers');
+        throw await readApiError(response, '');
       }
       const data = await response.json();
       setServers(data);
     } catch (error) {
-      alert('Failed to fetch A2A servers: ' + error.message);
+      alert(describeApiError(t, 'adminUi.failedToFetchA2aServers', error));
     } finally {
       setLoading(false);
     }
-  };
-
-  // Pull the real FastAPI error out of a failed response so the user sees the
-  // actual cause (e.g. "Cannot connect to ...", "Agent card not found ...")
-  // instead of a generic "failed". Handles string, {message}, and 422 arrays.
-  const parseError = async (response, fallback) => {
-    let detail;
-    try {
-      detail = (await response.json())?.detail;
-    } catch {
-      // body wasn't JSON
-    }
-    if (detail == null) return `${fallback} (HTTP ${response.status})`;
-    if (Array.isArray(detail)) {
-      return detail.map(d => d?.msg || formatApiDetail(d)).join('; ');
-    }
-    return formatApiDetail(detail);
   };
 
   const handleCreate = () => {
@@ -89,9 +100,6 @@ const A2AConfigurations = () => {
     setModalError(null);
     setAutoFilled(new Set());
     setDiscoveredInfo(null);
-    setUseEnvVar(false);
-    setUseClientSecretEnv(false);
-    setUseRefreshTokenEnv(false);
     setFormData({
       name: '',
       endpoint_url: '',
@@ -111,11 +119,7 @@ const A2AConfigurations = () => {
     setModalError(null);
     setAutoFilled(new Set());
     setDiscoveredInfo(null);
-    // Show each env-var field if the server was configured that way (env name set, no direct secret).
     const a = server.auth || {};
-    setUseEnvVar(!!a.token_env && !a.token);
-    setUseClientSecretEnv(!!a.client_secret_env && !a.client_secret);
-    setUseRefreshTokenEnv(!!a.refresh_token_env && !a.refresh_token);
     setFormData({
       name: server.name,
       endpoint_url: server.endpoint_url,
@@ -131,18 +135,17 @@ const A2AConfigurations = () => {
   };
 
   const handleDelete = async (serverId) => {
-    if (!confirm('Delete this server?')) return;
+    if (!confirm(t('adminUi.deleteThisServer'))) return;
     try {
       const response = await apiFetch(`/configurations/a2a/${serverId}`, {
         method: 'DELETE'
       });
       if (!response.ok) {
-        alert('Failed to delete: ' + await parseError(response, 'Delete failed'));
-        return;
+        throw await readApiError(response, '');
       }
       fetchServers();
     } catch (error) {
-      alert('Failed to delete: ' + (error.message || 'Network error'));
+      alert(describeApiError(t, 'adminUi.failedToDelete', error));
     }
   };
 
@@ -153,14 +156,13 @@ const A2AConfigurations = () => {
         method: 'POST'
       });
       if (!response.ok) {
-        alert('Validation failed: ' + await parseError(response, 'Validation failed'));
-        return;
+        throw await readApiError(response, '');
       }
       const data = await response.json();
-      alert(`Validated! ${data.skills_count} skills found`);
+      alert(t('adminUi.validatedSkillsFound', { skills_count: formatNumber(data.skills_count ?? 0) }));
       fetchServers();
     } catch (error) {
-      alert('Validation failed: ' + (error.message || 'Network error'));
+      alert(describeApiError(t, 'adminUi.validationFailed', error));
     } finally {
       setValidatingId(null);
     }
@@ -173,14 +175,13 @@ const A2AConfigurations = () => {
         method: 'POST'
       });
       if (!response.ok) {
-        alert('Failed to refresh cache: ' + await parseError(response, 'Refresh failed'));
-        return;
+        throw await readApiError(response, '');
       }
       const data = await response.json();
-      alert(`Cache refreshed! ${data.skills_count} skills found`);
+      alert(t('adminUi.cacheRefreshedSkillsFound', { skills_count: formatNumber(data.skills_count ?? 0) }));
       fetchServers();
     } catch (error) {
-      alert('Failed to refresh cache: ' + (error.message || 'Network error'));
+      alert(describeApiError(t, 'adminUi.failedToRefreshCache', error));
     } finally {
       setRefreshingId(null);
     }
@@ -218,7 +219,7 @@ const A2AConfigurations = () => {
 
   const handleSendTestMessage = async () => {
     if (!testMessage.trim()) {
-      alert('Please enter a message');
+      alert(t('adminUi.pleaseEnterAMessage'));
       return;
     }
 
@@ -226,7 +227,7 @@ const A2AConfigurations = () => {
     setTestResponse('');
 
     try {
-      const token = localStorage.getItem('access_token') || localStorage.getItem('token');
+      const token = getStoredAccessToken();
       const response = await fetch(`/api/configurations/a2a/${testingServer._id}/send-message`, {
         method: 'POST',
         headers: {
@@ -240,13 +241,14 @@ const A2AConfigurations = () => {
       });
 
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        throw await readApiError(response, '');
       }
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let result = '';
 
+      // eslint-disable-next-line no-constant-condition
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -268,47 +270,47 @@ const A2AConfigurations = () => {
         }
       }
     } catch (error) {
-      setTestResponse(`Error: ${error.message}`);
+      setTestResponse(describeApiError(t, 'errors.requestFailed', error));
     } finally {
       setTestLoading(false);
     }
   };
 
   const handleGetTask = async (serverId) => {
-    const inputTaskId = prompt('Enter Task ID:');
+    const inputTaskId = prompt(t('adminUi.a2aEnterTaskId'));
     if (!inputTaskId) return;
 
     try {
       const response = await apiFetch(`/configurations/a2a/${serverId}/tasks/${inputTaskId}`);
       if (!response.ok) {
-        throw new Error('Failed to get task');
+        throw await readApiError(response, '');
       }
       const data = await response.json();
       setTaskDetails(data);
       setTaskId(inputTaskId);
       setTaskDetailsModalVisible(true);
     } catch (error) {
-      alert('Failed to get task: ' + error.message);
+      alert(describeApiError(t, 'adminUi.failedToGetTask', error));
     }
   };
 
   const handleCancelTask = async (serverId) => {
-    const inputTaskId = prompt('Enter Task ID to cancel:');
+    const inputTaskId = prompt(t('adminUi.a2aEnterTaskIdToCancel'));
     if (!inputTaskId) return;
 
-    if (!confirm(`Cancel task ${inputTaskId}?`)) return;
+    if (!confirm(t('adminUi.cancelTask', { inputTaskId }))) return;
 
     try {
       const response = await apiFetch(`/configurations/a2a/${serverId}/tasks/${inputTaskId}/cancel`, {
         method: 'POST'
       });
       if (!response.ok) {
-        throw new Error('Cancel failed');
+        throw await readApiError(response, '');
       }
       const data = await response.json();
-      alert(`Task cancelled! Status: ${data.status?.state || 'Unknown'}`);
+      alert(t('adminUi.taskCancelledStatus', { value1: data.status?.state || t('adminUi.a2aTaskUnknown') }));
     } catch (error) {
-      alert('Failed to cancel task: ' + error.message);
+      alert(describeApiError(t, 'adminUi.failedToCancelTask', error));
     }
   };
 
@@ -319,9 +321,7 @@ const A2AConfigurations = () => {
       let submitData = {
         name: formData.name,
         endpoint_url: formData.endpoint_url,
-        auth: buildAuthPayload(formData.auth, {
-          envModes: { token: useEnvVar, client_secret: useClientSecretEnv, refresh_token: useRefreshTokenEnv },
-        }),
+        auth: buildAuthPayload(formData.auth),
         request_timeout_seconds: formData.request_timeout_seconds,
         enabled: formData.enabled,
         rpc_endpoint: formData.rpc_endpoint || '/a2a',
@@ -342,15 +342,12 @@ const A2AConfigurations = () => {
         }
       );
       if (!response.ok) {
-        // Create/update validates by fetching the agent card, so the backend
-        // detail is the real reason (unreachable host, 404 card, bad schema…).
-        setModalError(await parseError(response, editingServer ? 'Update failed' : 'Create failed'));
-        return;
+        throw await readApiError(response, '');
       }
       setModalVisible(false);
       fetchServers();
     } catch (error) {
-      setModalError(error.message || 'Network error');
+      setModalError(describeApiError(t, editingServer ? 'adminUi.a2aUpdateFailed' : 'adminUi.a2aCreateFailed', error));
     }
   };
 
@@ -359,21 +356,15 @@ const A2AConfigurations = () => {
   // the endpoint still has a path — the suggested endpoint then corrects it.
   const handleDiscover = async () => {
     if (!formData.endpoint_url || formData.endpoint_url.trim() === '') {
-      setModalError('Enter an Endpoint URL first, then click Discover.');
+      setModalError(t('adminUi.a2aEndpointRequired'));
       return;
     }
     setDiscovering(true);
     setModalError(null);
     try {
       const body = {
-        // Discover hits the stateless /preview, which authenticates as-is and does NOT
-        // restore masked secrets — so drop them here rather than send the "***" placeholder
-        // as a credential. (Re-enter the secret to discover with auth on an existing server.)
         endpoint_url: formData.endpoint_url,
-        auth: buildAuthPayload(formData.auth, {
-          dropMaskedSecrets: true,
-          envModes: { token: useEnvVar, client_secret: useClientSecretEnv, refresh_token: useRefreshTokenEnv },
-        }),
+        auth: buildAuthPayload(formData.auth, { dropMaskedSecrets: true }),
         request_timeout_seconds: formData.request_timeout_seconds,
       };
       if (formData.agent_card_url && formData.agent_card_url.trim() !== '') {
@@ -386,8 +377,7 @@ const A2AConfigurations = () => {
         body: JSON.stringify(body),
       });
       if (!response.ok) {
-        setModalError(await parseError(response, 'Discovery failed'));
-        return;
+        throw await readApiError(response, '');
       }
 
       const data = await response.json();
@@ -420,7 +410,7 @@ const A2AConfigurations = () => {
         discoveredCardUrl: data.discovered_card_url,
       });
     } catch (error) {
-      setModalError(error.message || 'Network error');
+      setModalError(describeApiError(t, 'adminUi.a2aDiscoveryFailed', error));
     } finally {
       setDiscovering(false);
     }
@@ -456,65 +446,28 @@ const A2AConfigurations = () => {
     infoBox: {
       marginBottom: '20px',
       padding: '10px',
-      background: '#1e293b',
+      background: palette.paper,
       borderRadius: '4px',
-      border: '1px solid #334155'
+      border: `1px solid ${palette.hairline}`
     },
     table: {
       width: '100%',
       borderCollapse: 'collapse',
-      backgroundColor: '#1e293b',
-      border: '1px solid #334155'
+      backgroundColor: palette.paper,
+      border: `1px solid ${palette.hairline}`
     },
     th: {
       padding: '12px 8px',
-      backgroundColor: '#0f172a',
-      color: '#94a3b8',
-      borderBottom: '1px solid #334155',
+      backgroundColor: palette['mist-soft'],
+      color: palette.ash,
+      borderBottom: `1px solid ${palette.hairline}`,
       textAlign: 'left',
       fontWeight: '600'
     },
     td: {
       padding: '12px 8px',
-      borderBottom: '1px solid #334155',
-      color: '#e2e8f0'
-    },
-    button: {
-      padding: '6px 12px',
-      backgroundColor: '#3b82f6',
-      color: 'white',
-      border: 'none',
-      borderRadius: '4px',
-      cursor: 'pointer',
-      fontSize: '12px'
-    },
-    buttonDanger: {
-      padding: '6px 12px',
-      backgroundColor: '#ef4444',
-      color: 'white',
-      border: 'none',
-      borderRadius: '4px',
-      cursor: 'pointer',
-      fontSize: '12px'
-    },
-    buttonSecondary: {
-      padding: '6px 12px',
-      backgroundColor: '#475569',
-      color: 'white',
-      border: 'none',
-      borderRadius: '4px',
-      cursor: 'pointer',
-      fontSize: '12px'
-    },
-    buttonSmall: {
-      marginLeft: '5px',
-      padding: '4px 8px',
-      backgroundColor: '#3b82f6',
-      color: 'white',
-      border: 'none',
-      borderRadius: '3px',
-      cursor: 'pointer',
-      fontSize: '11px'
+      borderBottom: `1px solid ${palette.hairline}`,
+      color: palette.ink
     },
     modalOverlay: {
       position: 'fixed',
@@ -522,24 +475,23 @@ const A2AConfigurations = () => {
       left: 0,
       right: 0,
       bottom: 0,
-      background: 'rgba(0,0,0,0.7)',
       zIndex: 1000
     },
     modalContent: {
-      background: '#1e293b',
+      background: palette.paper,
       margin: '50px auto',
-      width: '500px',
+      width: 'min(500px, calc(100% - 2rem))',
       padding: '20px',
-      maxHeight: '80vh',
+      maxHeight: 'calc(100dvh - 100px)',
       overflow: 'auto',
       borderRadius: '8px',
-      border: '1px solid #334155'
+      border: `1px solid ${palette.hairline}`
     },
     modalHeader: {
       display: 'flex',
       justifyContent: 'space-between',
       marginBottom: '20px',
-      color: '#e2e8f0'
+      color: palette.ink
     },
     formGroup: {
       marginBottom: '15px'
@@ -547,58 +499,58 @@ const A2AConfigurations = () => {
     label: {
       display: 'block',
       marginBottom: '5px',
-      color: '#94a3b8',
+      color: palette.ash,
       fontSize: '14px'
     },
     input: {
       width: '100%',
       padding: '8px',
-      backgroundColor: '#0f172a',
-      border: '1px solid #334155',
+      backgroundColor: palette.paper,
+      border: `1px solid ${palette['control-line']}`,
       borderRadius: '4px',
-      color: '#e2e8f0',
+      color: palette.ink,
       fontSize: '14px'
     },
     select: {
       width: '100%',
       padding: '8px',
-      backgroundColor: '#0f172a',
-      border: '1px solid #334155',
+      backgroundColor: palette.paper,
+      border: `1px solid ${palette['control-line']}`,
       borderRadius: '4px',
-      color: '#e2e8f0',
+      color: palette.ink,
       fontSize: '14px'
     },
     textarea: {
       width: '100%',
       padding: '8px',
-      backgroundColor: '#0f172a',
-      border: '1px solid #334155',
+      backgroundColor: palette.paper,
+      border: `1px solid ${palette['control-line']}`,
       borderRadius: '4px',
-      color: '#e2e8f0',
+      color: palette.ink,
       fontSize: '14px',
       fontFamily: 'monospace'
     },
     pre: {
-      background: '#0f172a',
+      background: palette['code-ground'],
       padding: '10px',
       borderRadius: '4px',
       overflow: 'auto',
       maxHeight: '300px',
-      color: '#e2e8f0',
-      border: '1px solid #334155'
+      color: palette['code-fg'],
+      border: `1px solid ${palette.hairline}`
     },
     skillTag: {
       display: 'inline-block',
       margin: '2px 5px',
       padding: '2px 6px',
-      background: '#334155',
+      background: palette.mist,
       borderRadius: '3px',
       fontSize: '12px',
-      color: '#94a3b8'
+      color: palette.graphite
     },
     skillItem: {
       marginBottom: '15px',
-      borderBottom: '1px solid #334155',
+      borderBottom: `1px solid ${palette.hairline}`,
       paddingBottom: '10px'
     },
     buttonGroup: {
@@ -613,7 +565,7 @@ const A2AConfigurations = () => {
       fontSize: '20px',
       background: 'none',
       border: 'none',
-      color: '#94a3b8',
+      color: palette.ash,
       cursor: 'pointer'
     }
   };
@@ -624,100 +576,77 @@ const A2AConfigurations = () => {
       {text}
       {autoFilled.has(field) && (
         <span style={{
-          marginLeft: '8px', fontSize: '11px', color: '#34d399',
-          background: 'rgba(16,185,129,0.12)', border: '1px solid #059669',
+          marginLeft: '8px', fontSize: '12px', color: palette.success,
+          background: palette['success-soft'], border: `1px solid ${palette['success-line']}`,
           borderRadius: '4px', padding: '1px 6px', verticalAlign: 'middle'
         }}>
-          ✨ from agent card
+          {t('adminUi.fromAgentCard')}
         </span>
       )}
     </label>
   );
 
-  // A secret input (password) plus the same "Advanced: use a backend env var instead"
-  // toggle used for the bearer token, reused for each OAuth2 secret (client_secret / refresh_token).
-  const secretWithEnvToggle = ({ label, secretField, envField, useEnv, setUseEnv, envPlaceholder }) => (
-    <>
+  const credentialInput = (label, secretField) => {
+    const storedAuth = editingServer?.auth;
+    const replacesEnvReference = storedAuth?.type === formData.auth.type
+      && storedAuth[`${secretField}_env`] && !storedAuth[secretField];
+    const masked = isMaskedSecret(formData.auth[secretField]);
+    const inputId = `a2a-${secretField}`;
+
+    return (
       <div style={styles.formGroup}>
-        <label style={styles.label}>{label}{!useEnv ? ' *' : ''}</label>
+        <label htmlFor={inputId} style={styles.label}>{label} *</label>
         <input
+          id={inputId}
           type="password"
           value={formData.auth[secretField] || ''}
           onChange={(e) => handleAuthChange(secretField, e.target.value)}
-          required={!useEnv}
-          placeholder={editingServer ? 'Leave masked value to keep current' : 'Paste the secret'}
+          required
+          placeholder={masked ? t('adminUi.leaveMaskedValueToKeepCurrent') : t('adminUi.pasteTheSecret')}
           autoComplete="new-password"
           style={styles.input}
+          aria-describedby={`${inputId}-help`}
         />
-        <div style={{ color: '#64748b', fontSize: '12px', marginTop: '4px' }}>
-          Stored in the backend database and masked in responses.{' '}
-          <button
-            type="button"
-            // Just reveal/hide the env-var field — do NOT clear the typed secret. Clearing on
-            // toggle destroyed a real value on an accidental there-and-back click; mutual
-            // exclusion is enforced at save instead (buildAuthPayload envModes).
-            onClick={() => setUseEnv(v => !v)}
-            style={{ background: 'none', border: 'none', color: '#60a5fa', cursor: 'pointer', padding: 0, fontSize: '12px', textDecoration: 'underline' }}
-          >
-            {useEnv ? 'Hide env-var option' : 'Advanced: use a backend env var instead'}
-          </button>
+        <div id={`${inputId}-help`} style={{ color: palette.ash, fontSize: '12px', marginTop: '4px' }}>
+          {replacesEnvReference
+            ? t('adminUi.a2AConfigurations.replaceLegacyCredential')
+            : masked
+              ? t('adminUi.a2AConfigurations.maskedCredentialDiscover')
+              : t('adminUi.storedInTheBackendDatabaseAndMasked')}
         </div>
       </div>
-      {useEnv && (
-        <div style={styles.formGroup}>
-          <label style={styles.label}>Environment Variable Name{!formData.auth[secretField] ? ' *' : ''}</label>
-          <input
-            type="text"
-            value={formData.auth[envField] || ''}
-            onChange={(e) => handleAuthChange(envField, e.target.value)}
-            placeholder={envPlaceholder}
-            style={styles.input}
-          />
-          <div style={{ color: '#64748b', fontSize: '12px', marginTop: '4px' }}>
-            The <strong>name</strong> of a backend env var holding the secret — not the secret
-            itself. Used only when the field above is blank; the secret then never touches the database.
-          </div>
-        </div>
-      )}
-    </>
-  );
+    );
+  };
 
   return (
-    <div className="min-h-screen bg-slate-900 text-white">
-      <header className="bg-slate-800 border-b border-slate-700 px-4 py-2 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <span className="text-lg font-semibold">AppFactory</span>
-          <span className="text-slate-500">/</span>
-          <span className="text-sm text-slate-300">A2A Servers</span>
-        </div>
-        <TopNavLinks />
-      </header>
+    <div className="min-h-screen bg-canvas text-ink">
 
       <main style={{ padding: '20px' }}>
-      <div style={styles.header}>
-        <h2 style={{ color: '#e2e8f0' }}>A2A Server Registry</h2>
-        <button onClick={handleCreate} style={styles.button}>Add A2A Server</button>
+      <div style={styles.header} className="flex-wrap items-center gap-2">
+        <h2 style={{ color: palette.ink }}>{t('adminUi.a2aServerRegistry')}</h2>
+        <Button size="sm" onClick={handleCreate}>{t('adminUi.addA2aServer')}</Button>
       </div>
 
       <div style={styles.infoBox}>
-        <p style={{ color: '#94a3b8' }}>ℹ️ Register external A2A agents once and reference them by ID in workflows</p>
+        <p style={{ color: palette.ash }}>{t('adminUi.iRegisterExternalA2aAgentsOnceAnd')}</p>
       </div>
 
-      {loading && <div style={{ color: '#94a3b8' }}>Loading...</div>}
+      {loading && <div style={{ color: palette.ash }}>{t('adminUi.loading')}</div>}
 
       {!loading && (
+        <div className="overflow-x-auto rounded-lg">
         <table style={styles.table}>
           <thead>
             <tr>
-              <th style={styles.th}>Status</th>
-              <th style={styles.th}>Name</th>
-              <th style={styles.th}>Endpoint</th>
-              <th style={styles.th}>RPC Path</th>
-              <th style={styles.th}>Auth</th>
-              <th style={styles.th}>Skills</th>
-              <th style={styles.th}>Extensions</th>
-              <th style={styles.th}>Last Validated</th>
-              <th style={styles.th}>Actions</th>
+              <th style={styles.th}>{t('adminUi.status')}</th>
+              <th style={styles.th}>{t('adminUi.a2AConfigurations.name')}</th>
+              <th style={styles.th}>{t('adminUi.endpoint')}</th>
+              <th style={styles.th}>{t('adminUi.rpcPath')}</th>
+              <th style={styles.th}>{t('adminUi.auth')}</th>
+              <th style={styles.th}>{t('adminUi.skills')}</th>
+              <th style={styles.th}>{t('adminUi.extensions')}</th>
+              <th style={styles.th}>{t('adminUi.lastValidated')}</th>
+              <th style={styles.th}>{t('adminUi.actions')}</th>
             </tr>
           </thead>
           <tbody>
@@ -729,146 +658,146 @@ const A2AConfigurations = () => {
               <tr
                 key={server._id}
                 data-preselect={server.id || server._id || undefined}
-                style={highlightedA2A && (server.id === highlightedA2A || server._id === highlightedA2A) ? { outline: '2px solid #3b82f6', outlineOffset: '-2px' } : undefined}
+                style={highlightedA2A && (server.id === highlightedA2A || server._id === highlightedA2A) ? { outline: `2px solid ${palette.ink}`, outlineOffset: '-2px' } : undefined}
               >
-                <td style={styles.td}>{server.enabled ? '✅ Active' : '⛔ Disabled'}</td>
-                <td style={styles.td}>{server.name}</td>
-                <td style={styles.td}>{server.endpoint_url}</td>
-                <td style={styles.td}>{server.rpc_endpoint || '/a2a'}</td>
-                <td style={styles.td}>{server.auth?.type || 'none'}</td>
+                <td style={styles.td}>{server.enabled ? t('adminUi.active') : t('adminUi.disabled')}</td>
+                <td style={styles.td}>{maskBrand(server.name)}</td>
+                <td style={styles.td}>{maskBrand(server.endpoint_url)}</td>
+                <td style={styles.td}>{maskBrand(server.rpc_endpoint) || '/a2a'}</td>
+                <td style={styles.td}>{authLabel(t, server.auth?.type)}</td>
                 <td style={styles.td}>
-                  {server.cached_agent_card_summary?.skills?.length || 0} skill(s)
+                  {t('adminUi.skillCount', { count: server.cached_agent_card_summary?.skills?.length || 0 })}
                   {(server.cached_agent_card_summary?.skills?.length || 0) > 0 && (
-                    <button onClick={() => handleShowSkills(server)} style={styles.buttonSmall}>View</button>
+                    <Button size="sm" variant="secondary" className="ml-1" onClick={() => handleShowSkills(server)}>{t('adminUi.view')}</Button>
                   )}
                 </td>
                 <td style={styles.td}>
                   {extensions.length === 0 ? (
-                    <span style={{ color: '#64748b' }}>—</span>
+                    <span style={{ color: palette.ash }}>—</span>
                   ) : (
                     <>
                       {extensions.length}
                       {requiredExtCount > 0 && (
-                        <span style={{ color: '#fbbf24', marginLeft: '4px' }} title={`${requiredExtCount} required`}>
-                          ({requiredExtCount} req)
+                        <span style={{ color: palette.warning, marginLeft: '4px' }} title={t('adminUi.required', { requiredExtCount })}>
+                          ({requiredExtCount} {t('adminUi.requiredAbbreviation')}
                         </span>
                       )}
-                      <button onClick={() => handleShowExtensions(server)} style={styles.buttonSmall}>View</button>
+                      <Button size="sm" variant="secondary" className="ml-1" onClick={() => handleShowExtensions(server)}>{t('adminUi.view')}</Button>
                     </>
                   )}
                 </td>
                 <td style={styles.td}>
-                  {server.last_validated_at ? new Date(server.last_validated_at).toLocaleString() : 'Never'}
+                  {server.last_validated_at ? formatDate(server.last_validated_at) : t('adminUi.never')}
                 </td>
                 <td style={styles.td}>
                   <div style={styles.buttonGroup}>
-                    <button onClick={() => handleValidate(server._id)} disabled={validatingId === server._id} style={styles.buttonSecondary}>
-                      {validatingId === server._id ? '...' : 'Validate'}
-                    </button>
-                    <button onClick={() => handleRefreshCache(server._id)} disabled={refreshingId === server._id} style={styles.buttonSecondary}>
-                      {refreshingId === server._id ? '...' : 'Refresh'}
-                    </button>
-                    <button onClick={() => handleTestServer(server)} style={styles.buttonSecondary}>Test</button>
-                    <button onClick={() => handleGetTask(server._id)} style={styles.buttonSecondary}>Get Task</button>
-                    <button onClick={() => handleCancelTask(server._id)} style={styles.buttonSecondary}>Cancel</button>
-                    <button onClick={() => handleEdit(server)} style={styles.buttonSecondary}>Edit</button>
-                    <button onClick={() => handleDelete(server._id)} style={styles.buttonDanger}>Delete</button>
+                    <Button size="sm" variant="secondary" onClick={() => handleValidate(server._id)} disabled={validatingId === server._id}>
+                      {validatingId === server._id ? '...' : t('adminUi.validate')}
+                    </Button>
+                    <Button size="sm" variant="secondary" onClick={() => handleRefreshCache(server._id)} disabled={refreshingId === server._id}>
+                      {refreshingId === server._id ? '...' : t('adminUi.refresh')}
+                    </Button>
+                    <Button size="sm" variant="secondary" onClick={() => handleTestServer(server)}>{t('adminUi.test')}</Button>
+                    <Button size="sm" variant="secondary" onClick={() => handleGetTask(server._id)}>{t('adminUi.getTask')}</Button>
+                    <Button size="sm" variant="secondary" onClick={() => handleCancelTask(server._id)}>{t('adminUi.cancel')}</Button>
+                    <Button size="sm" variant="secondary" onClick={() => handleEdit(server)}>{t('adminUi.edit')}</Button>
+                    <Button size="sm" variant="danger" onClick={() => handleDelete(server._id)}>{t('adminUi.delete')}</Button>
                   </div>
                 </td>
               </tr>
             );})}
           </tbody>
         </table>
+        </div>
       )}
 
       {/* Modal Form */}
       {modalVisible && (
-        <div style={styles.modalOverlay}>
-          <div style={styles.modalContent}>
+        <div className="bg-scrim/20" style={styles.modalOverlay}>
+          <div className="shadow-2xl" style={styles.modalContent}>
             <div style={styles.modalHeader}>
-              <h3 style={{ margin: 0, color: '#e2e8f0' }}>{editingServer ? 'Edit' : 'Add'} A2A Server</h3>
+              <h3 style={{ margin: 0, color: palette.ink }}>{editingServer ? t('adminUi.edit') : t('adminUi.add')} {t('adminUi.a2aServer')}</h3>
               <button onClick={() => setModalVisible(false)} style={styles.closeButton}>×</button>
             </div>
 
             {modalError && (
               <div style={{
-                background: 'rgba(220,38,38,0.12)',
-                border: '1px solid #b91c1c',
-                color: '#fca5a5',
+                background: palette['danger-soft'],
+                border: `1px solid ${palette['danger-line']}`,
+                color: palette.danger,
                 padding: '10px 12px',
                 borderRadius: '6px',
                 marginBottom: '16px',
                 fontSize: '13px',
                 wordBreak: 'break-word'
               }}>
-                <strong style={{ color: '#f87171' }}>⚠ Could not save</strong>
-                <div style={{ marginTop: '4px' }}>{modalError}</div>
+                <strong style={{ color: palette.danger }}>{t('adminUi.couldNotSave')}</strong>
+                <div style={{ marginTop: '4px' }}>{maskBrand(modalError)}</div>
               </div>
             )}
 
             <form onSubmit={handleSubmit}>
               <div style={styles.formGroup}>
                 {fieldLabel('Endpoint URL *', 'endpoint_url')}
-                <div style={{ display: 'flex', gap: '8px' }}>
+                <div className="flex flex-wrap gap-2">
                   <input
                     type="url"
                     name="endpoint_url"
                     value={formData.endpoint_url}
                     onChange={handleInputChange}
                     required
-                    placeholder="http://host:port — origin only, no path"
-                    style={{ ...styles.input, flex: 1 }}
+                    placeholder={t('adminUi.httpHostPortOriginOnlyNoPath')}
+                    style={styles.input}
+                    className="min-w-[min(12rem,100%)] flex-1"
                   />
-                  <button
+                  <Button
                     type="button"
+                    variant="secondary"
                     onClick={handleDiscover}
                     disabled={discovering}
-                    style={{ ...styles.buttonSecondary, whiteSpace: 'nowrap' }}
                   >
-                    {discovering ? 'Discovering…' : '🔍 Discover'}
-                  </button>
+                    {discovering ? t('adminUi.discovering') : t('adminUi.discover')}
+                  </Button>
                 </div>
-                <div style={{ color: '#64748b', fontSize: '12px', marginTop: '4px' }}>
-                  Base/origin of the agent (e.g. <code>http://10.0.1.99:80</code>) — no path.
-                  The card is read from <code>{'{origin}/.well-known/agent-card.json'}</code>.
-                  Click <strong>Discover</strong> to fetch it and auto-fill the fields below.
+                <div style={{ color: palette.ash, fontSize: '12px', marginTop: '4px' }}>
+                  {t('adminUi.baseOriginOfTheAgentEG')} <code>http://10.0.1.99:80</code>{t('adminUi.noPathTheCardIsReadFrom')} <code>{'{origin}/.well-known/agent-card.json'}</code>{t('adminUi.click')} <strong>{t('adminUi.a2AConfigurations.discover')}</strong> {t('adminUi.toFetchItAndAutoFillThe')}
                 </div>
               </div>
 
               {discoveredInfo && (
                 <div style={{
-                  background: 'rgba(16,185,129,0.08)', border: '1px solid #059669',
+                  background: palette['success-soft'], border: `1px solid ${palette['success-line']}`,
                   borderRadius: '6px', padding: '10px 12px', marginBottom: '15px',
                   fontSize: '13px'
                 }}>
-                  <strong style={{ color: '#34d399' }}>✓ Agent card discovered</strong>
+                  <strong style={{ color: palette.success }}>{t('adminUi.agentCardDiscovered')}</strong>
                   <div style={{
                     marginTop: '6px', display: 'grid',
-                    gridTemplateColumns: 'auto 1fr', gap: '3px 12px', color: '#94a3b8'
+                    gridTemplateColumns: 'auto 1fr', gap: '3px 12px', color: palette.ash
                   }}>
-                    <span>Name</span><span style={{ color: '#e2e8f0' }}>{discoveredInfo.name}</span>
-                    <span>Version</span><span style={{ color: '#e2e8f0' }}>{discoveredInfo.version}</span>
-                    <span>Protocol</span>
-                    <span style={{ color: '#e2e8f0' }}>
-                      A2A {discoveredInfo.protocolVersion || '—'}
-                      {discoveredInfo.preferredTransport ? ` · ${discoveredInfo.preferredTransport}` : ''}
+                    <span>{t('adminUi.a2AConfigurations.name')}</span><span style={{ color: palette.ink }}>{maskBrand(discoveredInfo.name)}</span>
+                    <span>{t('adminUi.version')}</span><span style={{ color: palette.ink }}>{maskBrand(discoveredInfo.version)}</span>
+                    <span>{t('adminUi.protocol')}</span>
+                    <span style={{ color: palette.ink }}>
+                      A2A {maskBrand(discoveredInfo.protocolVersion) || '—'}
+                      {discoveredInfo.preferredTransport ? ` · ${maskBrand(discoveredInfo.preferredTransport)}` : ''}
                     </span>
-                    <span>Skills</span>
-                    <span style={{ color: '#e2e8f0' }}>
+                    <span>{t('adminUi.skills')}</span>
+                    <span style={{ color: palette.ink }}>
                       {discoveredInfo.skills.length}
                       {discoveredInfo.skills.length > 0
-                        ? ` (${discoveredInfo.skills.map(s => s.name || s.id).join(', ')})`
+                        ? ` (${maskBrand(discoveredInfo.skills.map(s => s.name || s.id).join(', '))})`
                         : ''}
                     </span>
                     {discoveredInfo.defaultOutputModes.length > 0 && (
                       <>
-                        <span>Output modes</span>
-                        <span style={{ color: '#e2e8f0' }}>{discoveredInfo.defaultOutputModes.join(', ')}</span>
+                        <span>{t('adminUi.outputModes')}</span>
+                        <span style={{ color: palette.ink }}>{maskBrand(discoveredInfo.defaultOutputModes.join(', '))}</span>
                       </>
                     )}
                   </div>
-                  <div style={{ marginTop: '6px', fontSize: '11px', color: '#64748b', wordBreak: 'break-all' }}>
-                    from {discoveredInfo.discoveredCardUrl}
+                  <div style={{ marginTop: '6px', fontSize: '12px', color: palette.ash, wordBreak: 'break-all' }}>
+                    {t('adminUi.from')} {maskBrand(discoveredInfo.discoveredCardUrl)}
                   </div>
                 </div>
               )}
@@ -881,7 +810,7 @@ const A2AConfigurations = () => {
                   value={formData.name}
                   onChange={handleInputChange}
                   required
-                  placeholder="Auto-filled from the agent card — edit to set your own label"
+                  placeholder={t('adminUi.autoFilledFromTheAgentCardEdit')}
                   style={styles.input}
                 />
               </div>
@@ -893,11 +822,11 @@ const A2AConfigurations = () => {
                   name="agent_card_url"
                   value={formData.agent_card_url}
                   onChange={handleInputChange}
-                  placeholder="Custom path to agent card"
+                  placeholder={t('adminUi.customPathToAgentCard')}
                   style={styles.input}
                 />
-                <div style={{ color: '#64748b', fontSize: '12px', marginTop: '4px' }}>
-                  If empty, the card is fetched from <code>{'{Endpoint URL}/.well-known/agent-card.json'}</code> when you save.
+                <div style={{ color: palette.ash, fontSize: '12px', marginTop: '4px' }}>
+                  {t('adminUi.ifEmptyTheCardIsFetchedFrom')} <code>{'{Endpoint URL}/.well-known/agent-card.json'}</code> {t('adminUi.whenYouSave')}
                 </div>
               </div>
 
@@ -911,80 +840,35 @@ const A2AConfigurations = () => {
                     placeholder="/a2a"
                     style={styles.input}
                   />
-                  <div style={{ color: '#64748b', fontSize: '12px', marginTop: '4px' }}>
-                    Path appended to the Endpoint URL for JSON-RPC calls (default <code>/a2a</code>).
-                    Discover fills this from the card's advertised <code>url</code>.
+                  <div style={{ color: palette.ash, fontSize: '12px', marginTop: '4px' }}>
+                    {t('adminUi.pathAppendedToTheEndpointUrlFor')} <code>/a2a</code>{t('adminUi.discoverFillsThisFromTheCardS')} <code>url</code>.
                   </div>
               </div>
 
               <div style={styles.formGroup}>
-                <label style={styles.label}>Authentication Type</label>
+                <label style={styles.label}>{t('adminUi.authenticationType')}</label>
                 <select
                   value={formData.auth.type}
                   onChange={(e) => handleAuthChange('type', e.target.value)}
                   style={styles.select}
                 >
-                  <option value="none">None</option>
-                  <option value="bearer">Bearer Token</option>
-                  <option value="api_key">API Key</option>
-                  <option value="oauth2">OAuth2 (auto-refreshed token)</option>
+                  <option value="none">{t('adminUi.a2AConfigurations.none')}</option>
+                  <option value="bearer">{t('adminUi.bearerToken')}</option>
+                  <option value="api_key">{t('adminUi.apiKey')}</option>
+                  <option value="oauth2">{t('adminUi.oauth2AutoRefreshedToken')}</option>
                 </select>
-                <div style={{ color: '#64748b', fontSize: '12px', marginTop: '4px' }}>
-                  Use <strong>None</strong> unless the agent requires a token — most public agents (and this one's card) advertise no auth.
-                  Pick <strong>OAuth2</strong> for agents behind Keycloak/Auth0/Okta (short-lived tokens the backend fetches and refreshes for you).
+                <div style={{ color: palette.ash, fontSize: '12px', marginTop: '4px' }}>
+                  {t('adminUi.use')} <strong>{t('adminUi.a2AConfigurations.none')}</strong> {t('adminUi.unlessTheAgentRequiresATokenMost')} <strong>OAuth2</strong> {t('adminUi.forAgentsBehindKeycloakAuth0OktaShort')}
                 </div>
               </div>
 
               {(formData.auth.type === 'bearer' || formData.auth.type === 'api_key') && (
                 <>
-                  <div style={styles.formGroup}>
-                    <label style={styles.label}>
-                      {formData.auth.type === 'bearer' ? 'Bearer Token' : 'API Key'}{!useEnvVar ? ' *' : ''}
-                    </label>
-                    <input
-                      type="password"
-                      value={formData.auth.token || ''}
-                      onChange={(e) => handleAuthChange('token', e.target.value)}
-                      required={!useEnvVar}
-                      placeholder={editingServer ? 'Leave masked value to keep current' : 'Paste the token / key'}
-                      autoComplete="new-password"
-                      style={styles.input}
-                    />
-                    <div style={{ color: '#64748b', fontSize: '12px', marginTop: '4px' }}>
-                      Stored in the backend database and masked in responses (same as the OpenAI key).{' '}
-                      <button
-                        type="button"
-                        // Reveal/hide the env-var field only; the typed token is preserved and
-                        // mutual exclusion happens at save (buildAuthPayload envModes). Mirrors
-                        // the OAuth2 secretWithEnvToggle.
-                        onClick={() => setUseEnvVar(v => !v)}
-                        style={{ background: 'none', border: 'none', color: '#60a5fa', cursor: 'pointer', padding: 0, fontSize: '12px', textDecoration: 'underline' }}
-                      >
-                        {useEnvVar ? 'Hide env-var option' : 'Advanced: use a backend env var instead'}
-                      </button>
-                    </div>
-                  </div>
-
-                  {useEnvVar && (
-                    <div style={styles.formGroup}>
-                      <label style={styles.label}>Environment Variable Name{!formData.auth.token ? ' *' : ''}</label>
-                      <input
-                        type="text"
-                        value={formData.auth.token_env || ''}
-                        onChange={(e) => handleAuthChange('token_env', e.target.value)}
-                        placeholder="e.g. RESTRICTION_AGENT_TOKEN"
-                        style={styles.input}
-                      />
-                      <div style={{ color: '#64748b', fontSize: '12px', marginTop: '4px' }}>
-                        The <strong>name</strong> of an env var on the backend holding the secret — not the secret
-                        itself. Used only when the token above is blank; the secret then never touches the database.
-                      </div>
-                    </div>
-                  )}
+                  {credentialInput(formData.auth.type === 'bearer' ? t('adminUi.bearerToken') : t('adminUi.apiKey'), 'token')}
 
                   {formData.auth.type === 'api_key' && (
                     <div style={styles.formGroup}>
-                      <label style={styles.label}>Header Name</label>
+                      <label style={styles.label}>{t('adminUi.headerName')}</label>
                       <input
                         type="text"
                         value={formData.auth.header_name || ''}
@@ -992,8 +876,8 @@ const A2AConfigurations = () => {
                         placeholder="X-API-Key"
                         style={styles.input}
                       />
-                      <div style={{ color: '#64748b', fontSize: '12px', marginTop: '4px' }}>
-                        HTTP header the API key is sent in (default <code>X-API-Key</code>).
+                      <div style={{ color: palette.ash, fontSize: '12px', marginTop: '4px' }}>
+                        {t('adminUi.httpHeaderTheApiKeyIsSent')} <code>X-API-Key</code>).
                       </div>
                     </div>
                   )}
@@ -1003,23 +887,23 @@ const A2AConfigurations = () => {
               {formData.auth.type === 'oauth2' && (
                 <>
                   <div style={styles.formGroup}>
-                    <label style={styles.label}>Grant Type *</label>
+                    <label style={styles.label}>{t('adminUi.grantType')}</label>
                     <select
                       value={formData.auth.grant_type || 'client_credentials'}
                       onChange={(e) => handleAuthChange('grant_type', e.target.value)}
                       style={styles.select}
                     >
-                      <option value="client_credentials">Client Credentials (service account)</option>
-                      <option value="refresh_token">Refresh Token (offline token)</option>
+                      <option value="client_credentials">{t('adminUi.clientCredentialsServiceAccount')}</option>
+                      <option value="refresh_token">{t('adminUi.refreshTokenOfflineToken')}</option>
                     </select>
-                    <div style={{ color: '#64748b', fontSize: '12px', marginTop: '4px' }}>
-                      <strong>Client Credentials</strong> for a confidential machine-to-machine client (preferred).
-                      <strong> Refresh Token</strong> when you only have a previously-issued offline token.
+                    <div style={{ color: palette.ash, fontSize: '12px', marginTop: '4px' }}>
+                      <strong>{t('adminUi.clientCredentials')}</strong> {t('adminUi.forAConfidentialMachineToMachineClient')}
+                      <strong> {t('adminUi.refreshToken')}</strong> {t('adminUi.whenYouOnlyHaveAPreviouslyIssued')}
                     </div>
                   </div>
 
                   <div style={styles.formGroup}>
-                    <label style={styles.label}>Token URL *</label>
+                    <label style={styles.label}>{t('adminUi.tokenUrl')}</label>
                     <input
                       type="url"
                       value={formData.auth.token_url || ''}
@@ -1028,83 +912,61 @@ const A2AConfigurations = () => {
                       placeholder="https://keycloak/realms/IDU/protocol/openid-connect/token"
                       style={styles.input}
                     />
-                    <div style={{ color: '#64748b', fontSize: '12px', marginTop: '4px' }}>
-                      The OAuth2 token endpoint the backend calls to mint/refresh access tokens.
+                    <div style={{ color: palette.ash, fontSize: '12px', marginTop: '4px' }}>
+                      {t('adminUi.theOauth2TokenEndpointTheBackendCalls')}
                     </div>
                   </div>
 
                   <div style={styles.formGroup}>
-                    <label style={styles.label}>Client ID *</label>
+                    <label style={styles.label}>{t('adminUi.clientId')}</label>
                     <input
                       type="text"
                       value={formData.auth.client_id || ''}
                       onChange={(e) => handleAuthChange('client_id', e.target.value)}
                       required
-                      placeholder="e.g. IDU-auth-helper"
+                      placeholder={t('adminUi.eGIduAuthHelper')}
                       style={styles.input}
                     />
                   </div>
 
                   {formData.auth.grant_type === 'refresh_token'
-                    ? secretWithEnvToggle({
-                        label: 'Refresh Token',
-                        secretField: 'refresh_token',
-                        envField: 'refresh_token_env',
-                        useEnv: useRefreshTokenEnv,
-                        setUseEnv: setUseRefreshTokenEnv,
-                        envPlaceholder: 'e.g. IDU_A2A_REFRESH_TOKEN',
-                      })
-                    : secretWithEnvToggle({
-                        label: 'Client Secret',
-                        secretField: 'client_secret',
-                        envField: 'client_secret_env',
-                        useEnv: useClientSecretEnv,
-                        setUseEnv: setUseClientSecretEnv,
-                        envPlaceholder: 'e.g. IDU_A2A_CLIENT_SECRET',
-                      })}
+                    ? credentialInput(t('adminUi.refreshToken'), 'refresh_token')
+                    : credentialInput(t('adminUi.clientSecret'), 'client_secret')}
 
                   <div style={styles.formGroup}>
-                    <label style={styles.label}>Scope</label>
+                    <label style={styles.label}>{t('adminUi.scope')}</label>
                     <input
                       type="text"
                       value={formData.auth.scope || ''}
                       onChange={(e) => handleAuthChange('scope', e.target.value)}
-                      placeholder="openid profile offline_access"
+                      placeholder={t('adminUi.openidProfileOfflineAccess')}
                       style={styles.input}
                     />
-                    <div style={{ color: '#64748b', fontSize: '12px', marginTop: '4px' }}>
-                      Optional, space-separated. Include <code>offline_access</code> if you need a refresh token.
+                    <div style={{ color: palette.ash, fontSize: '12px', marginTop: '4px' }}>
+                      {t('adminUi.oauthScopesExample')} <code>{t('adminUi.offlineAccess')}</code> {t('adminUi.oauthOfflineAccess')}
                     </div>
                   </div>
 
                   <div style={styles.formGroup}>
-                    <label style={styles.label}>Extra Header Name</label>
+                    <label style={styles.label}>{t('adminUi.extraHeaderName')}</label>
                     <input
                       type="text"
                       value={formData.auth.header_name || ''}
                       onChange={(e) => handleAuthChange('header_name', e.target.value)}
-                      placeholder="e.g. x-litellm-api-key"
+                      placeholder={t('adminUi.eGXLitellmApiKey')}
                       style={styles.input}
                     />
-                    <div style={{ color: '#64748b', fontSize: '12px', marginTop: '4px' }}>
-                      Optional. Sent on every request next to the OAuth2 bearer, e.g. the key of a gateway
-                      in front of the agent.
+                    <div style={{ color: palette.ash, fontSize: '12px', marginTop: '4px' }}>
+                      {t('adminUi.optionalSentOnEveryRequestNextTo')}
                     </div>
                   </div>
 
-                  {formData.auth.header_name && secretWithEnvToggle({
-                    label: 'Extra Header Value',
-                    secretField: 'token',
-                    envField: 'token_env',
-                    useEnv: useEnvVar,
-                    setUseEnv: setUseEnvVar,
-                    envPlaceholder: 'e.g. A2A_GATEWAY_KEY',
-                  })}
+                  {formData.auth.header_name && credentialInput(t('adminUi.extraHeaderValue'), 'token')}
                 </>
               )}
 
               <div style={styles.formGroup}>
-                <label style={styles.label}>Request Timeout (seconds)</label>
+                <label style={styles.label}>{t('adminUi.requestTimeoutSeconds')}</label>
                 <input
                   type="number"
                   name="request_timeout_seconds"
@@ -1117,7 +979,7 @@ const A2AConfigurations = () => {
               </div>
 
               <div style={styles.formGroup}>
-                <label style={{ color: '#94a3b8', fontSize: '14px' }}>
+                <label style={{ color: palette.ash, fontSize: '14px' }}>
                   <input
                     type="checkbox"
                     name="long_running"
@@ -1125,13 +987,13 @@ const A2AConfigurations = () => {
                     onChange={handleInputChange}
                     style={styles.checkbox}
                   />
-                  Long-running (submit once, then poll — for multi-hour external tasks)
+                  {t('adminUi.longRunningSubmitOnceThenPollFor')}
                 </label>
               </div>
 
               {formData.long_running && (
                 <div style={styles.formGroup}>
-                  <label style={styles.label}>Poll Interval (seconds)</label>
+                  <label style={styles.label}>{t('adminUi.pollIntervalSeconds')}</label>
                   <input
                     type="number"
                     name="poll_interval_seconds"
@@ -1145,7 +1007,7 @@ const A2AConfigurations = () => {
                           )}
 
               <div style={styles.formGroup}>
-                <label style={{ color: '#94a3b8', fontSize: '14px' }}>
+                <label style={{ color: palette.ash, fontSize: '14px' }}>
                   <input
                     type="checkbox"
                     name="enabled"
@@ -1153,13 +1015,13 @@ const A2AConfigurations = () => {
                     onChange={handleInputChange}
                     style={styles.checkbox}
                   />
-                  Enabled
+                  {t('adminUi.enabled')}
                 </label>
               </div>
 
-              <div style={{ marginTop: '20px' }}>
-                <button type="button" onClick={() => setModalVisible(false)} style={styles.buttonSecondary}>Cancel</button>
-                <button type="submit" style={{ ...styles.button, marginLeft: '10px' }}>{editingServer ? 'Update' : 'Create'}</button>
+              <div className="mt-5 flex flex-wrap gap-2">
+                <Button variant="secondary" onClick={() => setModalVisible(false)}>{t('adminUi.cancel')}</Button>
+                <Button type="submit">{editingServer ? t('adminUi.update') : t('adminUi.create')}</Button>
               </div>
             </form>
           </div>
@@ -1168,51 +1030,51 @@ const A2AConfigurations = () => {
 
       {/* Skills Modal */}
       {skillsModalVisible && selectedServerSkills && (
-        <div style={styles.modalOverlay}>
-          <div style={{ ...styles.modalContent, width: '500px' }}>
+        <div className="bg-scrim/20" style={styles.modalOverlay}>
+          <div className="shadow-2xl" style={styles.modalContent}>
             <div style={styles.modalHeader}>
-              <h3 style={{ margin: 0, color: '#e2e8f0' }}>Skills for {selectedServerSkills.name}</h3>
+              <h3 style={{ margin: 0, color: palette.ink }}>{t('adminUi.skillsFor')} {maskBrand(selectedServerSkills.name)}</h3>
               <button onClick={() => setSkillsModalVisible(false)} style={styles.closeButton}>×</button>
             </div>
 
             <div style={{ marginBottom: '20px' }}>
-              <strong style={{ color: '#94a3b8' }}>Input Modes:</strong>
+              <strong style={{ color: palette.ash }}>{t('adminUi.inputModes')}</strong>
               <div>
                 {selectedServerSkills.defaultInputModes.length === 0 ? (
-                  <span style={{ color: '#64748b' }}>None</span>
+                  <span style={{ color: palette.ash }}>{t('adminUi.a2AConfigurations.none')}</span>
                 ) : (
                   selectedServerSkills.defaultInputModes.map(mode => (
-                    <span key={mode} style={styles.skillTag}>{mode}</span>
+                    <span key={mode} style={styles.skillTag}>{maskBrand(mode)}</span>
                   ))
                 )}
               </div>
             </div>
 
             <div style={{ marginBottom: '20px' }}>
-              <strong style={{ color: '#94a3b8' }}>Output Modes:</strong>
+              <strong style={{ color: palette.ash }}>{t('adminUi.a2AConfigurations.outputModes')}</strong>
               <div>
                 {selectedServerSkills.defaultOutputModes.length === 0 ? (
-                  <span style={{ color: '#64748b' }}>None</span>
+                  <span style={{ color: palette.ash }}>{t('adminUi.a2AConfigurations.none')}</span>
                 ) : (
                   selectedServerSkills.defaultOutputModes.map(mode => (
-                    <span key={mode} style={styles.skillTag}>{mode}</span>
+                    <span key={mode} style={styles.skillTag}>{maskBrand(mode)}</span>
                   ))
                 )}
               </div>
             </div>
 
-            <h4 style={{ color: '#e2e8f0' }}>Available Skills</h4>
+            <h4 style={{ color: palette.ink }}>{t('adminUi.availableSkills')}</h4>
             {selectedServerSkills.skills.length === 0 ? (
-              <p style={{ color: '#64748b' }}>No skills available</p>
+              <p style={{ color: palette.ash }}>{t('adminUi.noSkillsAvailable')}</p>
             ) : (
               selectedServerSkills.skills.map((skill, idx) => (
                 <div key={idx} style={styles.skillItem}>
-                  <strong style={{ color: '#e2e8f0' }}>{skill.name}</strong>
-                  <div style={{ color: '#64748b', fontSize: '12px' }}>ID: {skill.id}</div>
-                  {skill.description && <div style={{ color: '#94a3b8', fontSize: '12px' }}>{skill.description}</div>}
+                  <strong style={{ color: palette.ink }}>{maskBrand(skill.name)}</strong>
+                  <div style={{ color: palette.ash, fontSize: '12px' }}>{t('adminUi.id')} {maskBrand(skill.id)}</div>
+                  {skill.description && <div style={{ color: palette.ash, fontSize: '12px' }}>{maskBrand(skill.description)}</div>}
                   {skill.tags && skill.tags.length > 0 && (
                     <div style={{ marginTop: '5px' }}>
-                      {skill.tags.map(tag => <span key={tag} style={styles.skillTag}>{tag}</span>)}
+                      {skill.tags.map(tag => <span key={tag} style={styles.skillTag}>{maskBrand(tag)}</span>)}
                     </div>
                   )}
                   {/* Array.isArray, not just .length: the card is unvalidated external
@@ -1220,21 +1082,21 @@ const A2AConfigurations = () => {
                       string — .map on which would crash the modal. */}
                   {Array.isArray(skill.examples) && skill.examples.length > 0 && (
                     <div style={{ marginTop: '6px' }}>
-                      <span style={{ color: '#64748b', fontSize: '12px' }}>Example prompts:</span>
-                      <ul style={{ margin: '4px 0 0', paddingLeft: '18px', color: '#94a3b8', fontSize: '12px' }}>
-                        {skill.examples.map((ex, i) => <li key={i}>{ex}</li>)}
+                      <span style={{ color: palette.ash, fontSize: '12px' }}>{t('adminUi.examplePrompts')}</span>
+                      <ul style={{ margin: '4px 0 0', paddingLeft: '18px', color: palette.ash, fontSize: '12px' }}>
+                        {skill.examples.map((ex, i) => <li key={i}>{maskBrand(ex)}</li>)}
                       </ul>
                     </div>
                   )}
                   {/* Per-skill modes override the agent defaults shown above — only shown when the skill sets them. */}
                   {Array.isArray(skill.inputModes) && skill.inputModes.length > 0 && (
-                    <div style={{ marginTop: '6px', fontSize: '12px', color: '#64748b' }}>
-                      Input: {skill.inputModes.map(m => <span key={m} style={styles.skillTag}>{m}</span>)}
+                    <div style={{ marginTop: '6px', fontSize: '12px', color: palette.ash }}>
+                      {t('adminUi.input')} {skill.inputModes.map(m => <span key={m} style={styles.skillTag}>{maskBrand(m)}</span>)}
                     </div>
                   )}
                   {Array.isArray(skill.outputModes) && skill.outputModes.length > 0 && (
-                    <div style={{ marginTop: '4px', fontSize: '12px', color: '#64748b' }}>
-                      Output: {skill.outputModes.map(m => <span key={m} style={styles.skillTag}>{m}</span>)}
+                    <div style={{ marginTop: '4px', fontSize: '12px', color: palette.ash }}>
+                      {t('adminUi.output')} {skill.outputModes.map(m => <span key={m} style={styles.skillTag}>{maskBrand(m)}</span>)}
                     </div>
                   )}
                 </div>
@@ -1246,23 +1108,21 @@ const A2AConfigurations = () => {
 
       {/* Extensions Modal */}
       {extensionsModalVisible && selectedServerExtensions && (
-        <div style={styles.modalOverlay}>
-          <div style={{ ...styles.modalContent, width: '600px' }}>
+        <div className="bg-scrim/20" style={styles.modalOverlay}>
+          <div className="shadow-2xl" style={{ ...styles.modalContent, width: 'min(600px, calc(100% - 2rem))' }}>
             <div style={styles.modalHeader}>
-              <h3 style={{ margin: 0, color: '#e2e8f0' }}>Extensions for {selectedServerExtensions.name}</h3>
+              <h3 style={{ margin: 0, color: palette.ink }}>{t('adminUi.extensionsFor')} {maskBrand(selectedServerExtensions.name)}</h3>
               <button onClick={() => setExtensionsModalVisible(false)} style={styles.closeButton}>×</button>
             </div>
 
             <div style={styles.infoBox}>
-              <p style={{ color: '#94a3b8', margin: 0, fontSize: '13px' }}>
-                Protocol extensions the agent's card advertises. A <strong>required</strong> extension
-                with a parameter schema is auto-satisfied on every message: the backend extracts the
-                declared params from the run intent and sends them as data parts.
+              <p style={{ color: palette.ash, margin: 0, fontSize: '13px' }}>
+                {t('adminUi.protocolExtensionsTheAgentSCardAdvertises')} <strong>{t('adminUi.a2AConfigurations.required')}</strong> {t('adminUi.extensionWithAParameterSchemaIsAuto')}
               </p>
             </div>
 
             {selectedServerExtensions.extensions.length === 0 ? (
-              <p style={{ color: '#64748b' }}>No extensions declared</p>
+              <p style={{ color: palette.ash }}>{t('adminUi.noExtensionsDeclared')}</p>
             ) : (
               selectedServerExtensions.extensions.map((ext, idx) => {
                 const props = ext?.params?.properties;
@@ -1271,33 +1131,33 @@ const A2AConfigurations = () => {
                 return (
                   <div key={idx} style={styles.skillItem}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      <code style={{ color: '#e2e8f0', fontSize: '13px', wordBreak: 'break-all' }}>{ext?.uri || '(no uri)'}</code>
+                      <code style={{ color: palette.ink, fontSize: '13px', wordBreak: 'break-all' }}>{maskBrand(ext?.uri) || t('adminUi.noUri')}</code>
                       <span style={{
-                        fontSize: '11px', padding: '1px 6px', borderRadius: '4px',
+                        fontSize: '12px', padding: '1px 6px', borderRadius: '4px',
                         ...(ext?.required
-                          ? { color: '#fbbf24', background: 'rgba(251,191,36,0.12)', border: '1px solid #b45309' }
-                          : { color: '#94a3b8', background: '#334155', border: '1px solid #475569' })
+                          ? { color: palette.warning, background: palette['warning-soft'], border: `1px solid ${palette['warning-line']}` }
+                          : { color: palette.ash, background: palette.mist, border: `1px solid ${palette.hairline}` })
                       }}>
-                        {ext?.required ? 'REQUIRED' : 'optional'}
+                        {ext?.required ? t('adminUi.requiredBadge') : t('adminUi.optional')}
                       </span>
                     </div>
                     {ext?.description && (
-                      <div style={{ color: '#94a3b8', fontSize: '12px', marginTop: '4px' }}>{ext.description}</div>
+                      <div style={{ color: palette.ash, fontSize: '12px', marginTop: '4px' }}>{maskBrand(ext.description)}</div>
                     )}
                     {propNames.length > 0 && (
                       <div style={{ marginTop: '6px' }}>
-                        <span style={{ color: '#64748b', fontSize: '12px', marginRight: '4px' }}>Parameters:</span>
+                        <span style={{ color: palette.ash, fontSize: '12px', marginRight: '4px' }}>{t('adminUi.parameters')}</span>
                         {propNames.map(p => (
                           <span key={p} style={styles.skillTag}>
-                            {p}{requiredProps.includes(p) ? ' *' : ''}
+                            {maskBrand(p)}{requiredProps.includes(p) ? ' *' : ''}
                           </span>
                         ))}
                       </div>
                     )}
                     {ext?.params && (
                       <details style={{ marginTop: '6px', cursor: 'pointer' }}>
-                        <summary style={{ color: '#60a5fa', fontSize: '12px' }}>Parameter schema (JSON)</summary>
-                        <pre style={{ ...styles.pre, marginTop: '6px' }}>{JSON.stringify(ext.params, null, 2)}</pre>
+                        <summary style={{ color: palette.info, fontSize: '12px' }}>{t('adminUi.parameterSchemaJson')}</summary>
+                        <pre style={{ ...styles.pre, marginTop: '6px' }}>{maskBrandJson(ext.params)}</pre>
                       </details>
                     )}
                   </div>
@@ -1310,35 +1170,35 @@ const A2AConfigurations = () => {
 
       {/* Test Modal */}
       {testModalVisible && testingServer && (
-        <div style={styles.modalOverlay}>
-          <div style={{ ...styles.modalContent, width: '600px' }}>
+        <div className="bg-scrim/20" style={styles.modalOverlay}>
+          <div className="shadow-2xl" style={{ ...styles.modalContent, width: 'min(600px, calc(100% - 2rem))' }}>
             <div style={styles.modalHeader}>
-              <h3 style={{ margin: 0, color: '#e2e8f0' }}>Test Server: {testingServer.name}</h3>
+              <h3 style={{ margin: 0, color: palette.ink }}>{t('adminUi.testServer')} {maskBrand(testingServer.name)}</h3>
               <button onClick={() => setTestModalVisible(false)} style={styles.closeButton}>×</button>
             </div>
 
             <div>
-              <label style={styles.label}>Message:</label>
+              <label style={styles.label}>{t('adminUi.message')}</label>
               <textarea
                 value={testMessage}
                 onChange={(e) => setTestMessage(e.target.value)}
                 rows={3}
                 style={styles.textarea}
-                placeholder="Enter your message here..."
+                placeholder={t('adminUi.enterYourMessageHere')}
               />
             </div>
 
             <div style={{ marginTop: '10px' }}>
-              <button onClick={handleSendTestMessage} disabled={testLoading} style={styles.button}>
-                {testLoading ? 'Sending...' : 'Send Message'}
-              </button>
+              <Button size="sm" onClick={handleSendTestMessage} disabled={testLoading}>
+                {testLoading ? t('adminUi.sending') : t('adminUi.sendMessage')}
+              </Button>
             </div>
 
             {testResponse && (
               <div style={{ marginTop: '20px' }}>
-                <label style={styles.label}>Response:</label>
+                <label style={styles.label}>{t('adminUi.response')}</label>
                 <pre style={styles.pre}>
-                  {testResponse}
+                  {maskBrand(testResponse)}
                 </pre>
               </div>
             )}
@@ -1348,15 +1208,15 @@ const A2AConfigurations = () => {
 
       {/* Task Details Modal */}
       {taskDetailsModalVisible && taskDetails && (
-        <div style={styles.modalOverlay}>
-          <div style={{ ...styles.modalContent, width: '600px' }}>
+        <div className="bg-scrim/20" style={styles.modalOverlay}>
+          <div className="shadow-2xl" style={{ ...styles.modalContent, width: 'min(600px, calc(100% - 2rem))' }}>
             <div style={styles.modalHeader}>
-              <h3 style={{ margin: 0, color: '#e2e8f0' }}>Task Details: {taskId}</h3>
+              <h3 style={{ margin: 0, color: palette.ink }}>{t('adminUi.taskDetails')} {taskId}</h3>
               <button onClick={() => setTaskDetailsModalVisible(false)} style={styles.closeButton}>×</button>
             </div>
 
             <pre style={styles.pre}>
-              {JSON.stringify(taskDetails, null, 2)}
+              {maskBrandJson(taskDetails)}
             </pre>
           </div>
         </div>

@@ -1,0 +1,6 @@
+<!doctype html><html><head><meta charset="UTF-8"><title>Organizations viewport</title></head><body style="margin:0"><iframe title="Tenant" style="display:block;border:0;height:1000px"></iframe><script type="module">
+const params = new URLSearchParams(location.search)
+const frame = document.querySelector('iframe')
+frame.style.width = params.get('width') === '1440' ? '1440px' : '390px'
+frame.src = `./organizations.html?show=${encodeURIComponent(params.get('show') || 'ready')}${params.has('shell') ? '&shell=1' : ''}&catalog=${encodeURIComponent(params.get('catalog') || '')}`
+</script></body></html>

@@ -1,4 +1,3 @@
-"""Read-only aggregate execution trace endpoint."""
 from __future__ import annotations
 
 import logging

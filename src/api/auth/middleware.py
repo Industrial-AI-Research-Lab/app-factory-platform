@@ -18,24 +18,19 @@ import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 
-from api.auth.utils import decode_token
+from api.auth.utils import decode_token, token_user_id
 from api import deps
+from schemas.auth_schemas import ROLE_HIERARCHY, role_level
 
 logger = logging.getLogger(__name__)
 
 # OAuth2 scheme — extracts Bearer token from Authorization header
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 
-# Role hierarchy (higher index = more privileges)
-ROLE_HIERARCHY = ["viewer", "developer", "tenant_admin", "root"]
-
 
 def _role_level(role: str) -> int:
     """Get numeric level for a role. Unknown roles get -1."""
-    try:
-        return ROLE_HIERARCHY.index(role)
-    except ValueError:
-        return -1
+    return role_level(role)
 
 
 async def require_auth(token: Optional[str] = Depends(oauth2_scheme)) -> dict:
@@ -47,6 +42,12 @@ async def require_auth(token: Optional[str] = Depends(oauth2_scheme)) -> dict:
     3. Check user is enabled
     4. Return user dict (with _id, email, name, role, tenant_id)
     """
+    return await user_for_token(token, "access")
+
+
+async def user_for_token(token: Optional[str], token_type: str, *, scope: Optional[str] = None) -> dict:
+    """The enabled user a token of ``token_type`` names; with ``scope``, only a token
+    issued for that scope passes."""
     if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -70,23 +71,16 @@ async def require_auth(token: Optional[str] = Depends(oauth2_scheme)) -> dict:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # Validate token type
-    if payload.get("type") != "access":
+    user_id = token_user_id(payload, token_type)
+    if user_id is None or (scope is not None and payload.get("scope") != scope):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid token type",
-        )
-
-    user_id = payload.get("sub")
-    if not user_id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid token payload",
+            detail=f"Invalid {token_type} token",
         )
 
     # Load user from DB
     storage = deps.get_storage()
-    user = await storage.get_user_by_id(user_id)
+    user = await storage.get_user_by_native_id(user_id)
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

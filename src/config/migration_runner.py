@@ -28,6 +28,7 @@ from config.migration_registry import (
     IrreversibleMigration,
     LockLost,
     MigrationContext,
+    MigrationDeferred,
     MigrationError,
     MigrationFailed,
     MigrationSpec,
@@ -163,8 +164,38 @@ class Migrator:
                 )
             applied_now: List[Dict[str, Any]] = []
             for spec in plan.pending:
-                applied_now.append(await self._apply(spec))
+                skip_reason = await self._preflight_skip_reason(spec)
+                if skip_reason is not None:
+                    logger.info(
+                        "[MIGRATE] version=%s name=%s — skipped: %s",
+                        spec.version,
+                        spec.name,
+                        skip_reason,
+                    )
+                    break
+                try:
+                    applied_now.append(await self._apply(spec))
+                except MigrationDeferred as e:
+                    logger.info(
+                        "[MIGRATE] version=%s name=%s — deferred: %s",
+                        spec.version,
+                        spec.name,
+                        e,
+                    )
+                    break
             return self._report(await self._plan(target), applied_now=applied_now, dirty=None, dry_run=False)
+
+    async def _preflight_skip_reason(self, spec: MigrationSpec) -> Optional[str]:
+        if spec.preflight is None:
+            return None
+        ctx = MigrationContext(
+            db=self.db, version=spec.version, name=spec.name, sha=self.sha, logger=logger,
+        )
+        reason = await spec.preflight(ctx)
+        if reason is None:
+            return None
+        text = str(reason).strip()
+        return text or "preflight declined"
 
     async def _apply(self, spec: MigrationSpec) -> Dict[str, Any]:
         ctx = MigrationContext(db=self.db, version=spec.version, name=spec.name, sha=self.sha, logger=logger)
@@ -186,6 +217,8 @@ class Migrator:
                 logger.warning("[MIGRATE] up %d %s: history row already written by another runner",
                                spec.version, spec.name)
         except LockLost:
+            raise
+        except MigrationDeferred:
             raise
         except Exception as e:
             await self._mark_dirty(spec, e, "up")

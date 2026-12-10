@@ -27,6 +27,37 @@ async def verify_project_tenant(
     return project
 
 
+async def verify_restart_authorization(
+    project: dict | None,
+    tenant_ctx: TenantContext,
+    *,
+    label: str = "Project",
+) -> dict:
+    """Root gets 403 here instead of verify_project_tenant's cross-tenant pass:
+    a restart runs under the caller's tenant, so root can see another tenant's
+    project but not restart it. Non-root keeps the ordinary 404.
+    """
+    if not project:
+        raise HTTPException(status_code=404, detail=f"{label} not found")
+
+    project_tenant = project.get("tenant_id")
+    if not tenant_ctx.is_root:
+        if not project_tenant or project_tenant != tenant_ctx.tenant_id:
+            raise HTTPException(status_code=404, detail=f"{label} not found")
+        return project
+
+    if project_tenant and project_tenant != tenant_ctx.tenant_id:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"{label} belongs to tenant '{project_tenant}'. Restart runs "
+                f"under your tenant '{tenant_ctx.tenant_id}'. Sign in as a "
+                f"user of tenant '{project_tenant}' to restart it."
+            ),
+        )
+    return project
+
+
 async def load_authorized_project(
     project_id: str,
     tenant_ctx: TenantContext,

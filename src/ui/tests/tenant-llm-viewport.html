@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><title>Tenant LLM responsive viewport</title></head>
+  <body style="display:block;margin:0">
+    <iframe title="Tenant LLM viewport" style="display:block;border:0;height:1200px"></iframe>
+    <script type="module">
+      const params = new URLSearchParams(location.search)
+      const width = params.get('width') === '1440' ? 1440 : 390
+      const frame = document.querySelector('iframe')
+      frame.style.width = `${width}px`
+      frame.src = `./tenant-llm.html?show=${encodeURIComponent(params.get('show') || 'ready')}`
+    </script>
+  </body>
+</html>

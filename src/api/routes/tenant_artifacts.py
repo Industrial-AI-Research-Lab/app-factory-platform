@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from api import deps
 from api.auth.middleware import require_auth, require_role
 from api.auth.tenant_context import TenantContext, get_tenant_context
+from api.routes.archive_download import attachment_disposition
 from api.routes.file_attachments import (
     _download_ttl_seconds,
     _form_files_http,
@@ -131,7 +132,11 @@ async def download_tenant_artifact(
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     ttl = _download_ttl_seconds()
     try:
-        url = await blob.presign_get(object_key, ttl)
+        url = await blob.presign_get(
+            object_key,
+            ttl,
+            content_disposition=attachment_disposition(str(doc.get("filename") or "artifact")),
+        )
     except Exception as exc:
         logger.error("[TENANT_ARTIFACT] presign failed id=%s: %s", artifact_id, exc)
         raise HTTPException(status_code=502, detail="failed to mint download url") from exc

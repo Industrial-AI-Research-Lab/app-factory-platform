@@ -1,19 +1,15 @@
+import { useTranslation } from '../localization/useTranslation'
+import { useErrorMessage } from '../localization/useErrorMessage'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import Editor, { loader } from '@monaco-editor/react'
+import Editor from '../localization/LocalizedCodeEditor'
 import { Clipboard, Download, FileText, X } from 'lucide-react'
+import Button from './ui/Button'
 
 import { openPresignedDownload, presignedDownloadUrl } from '../utils_api'
 import { notify } from '../utils_notify'
 import { basename, fetchPreviewText, monacoLanguage, previewKind, toDisplayText } from '../utils/filePreview'
-
-// Start the Monaco AMD bundle while the page is idle so the first View is not a
-// full editor download. Ceiling: still one Hetzner GET per text/office file.
-loader.init()
-
-const NO_PREVIEW_NOTE = {
-  pdf: 'PDF cannot be shown here (the file is stored for download). Use Download to open it.',
-  unknown: 'No preview is available for this file type. Download it to inspect the contents.',
-}
+import { maskBrand } from '../utils/brand'
+import { downloadTextFile, copyTextToClipboard } from '../utils/exportBytes'
 
 /**
  * Read-only viewer: Monaco for text and Office extracts, img for pictures.
@@ -23,6 +19,8 @@ const NO_PREVIEW_NOTE = {
  * or `previewUrl` / `downloadUrl` to load them through the API.
  */
 export default function FilePreview({ filename, path, content, previewUrl, downloadUrl, onClose }) {
+  const t = useTranslation()
+  const errorMessage = useErrorMessage()
   const label = basename(path || filename) || 'file'
   const kind = content != null ? 'text' : previewKind(filename || path)
   const [state, setState] = useState({ status: 'loading' })
@@ -32,9 +30,8 @@ export default function FilePreview({ filename, path, content, previewUrl, downl
     let alive = true
     const fail = (err) => {
       if (!alive) return
-      const message = String(err?.message || err)
-      setState({ status: 'error', error: message })
-      notify({ title: 'Preview failed', message: message.slice(0, 300), variant: 'error', ttl: 6000 })
+      setState({ status: 'error', error: err })
+      notify({ titleKey: 'projectsUi.preview.failed', variant: 'error', ttl: 6000 })
     }
 
     if (content != null) {
@@ -72,10 +69,11 @@ export default function FilePreview({ filename, path, content, previewUrl, downl
 
   const copy = useCallback(async () => {
     try {
-      await navigator.clipboard.writeText(state.text || '')
-      notify({ title: 'Copied', message: `${label} copied to clipboard`, variant: 'success', ttl: 2500 })
+      // Raw bytes — see exportBytes.js.
+      await copyTextToClipboard(state.text || '')
+      notify({ titleKey: 'projects.answer.copied', messageKey: 'projectsUi.preview.copySuccess', messageParams: { filename: label }, variant: 'success', ttl: 2500 })
     } catch (e) {
-      notify({ title: 'Copy failed', message: String(e), variant: 'error', ttl: 6000 })
+      notify({ titleKey: 'projects.answer.copyFailed', error: e, variant: 'error', ttl: 6000 })
     }
   }, [state.text, label])
 
@@ -85,23 +83,15 @@ export default function FilePreview({ filename, path, content, previewUrl, downl
         await openPresignedDownload(downloadUrl)
         return
       }
-      const blob = new Blob([state.text || ''], { type: 'text/plain;charset=utf-8' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = label
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      URL.revokeObjectURL(url)
+      downloadTextFile(state.text || '', label)
     } catch (e) {
-      notify({ title: 'Download failed', message: String(e?.message || e), variant: 'error', ttl: 6000 })
+      notify({ titleKey: 'projectsUi.shared.downloadFailed', error: e, variant: 'error', ttl: 6000 })
     }
   }, [downloadUrl, state.text, label])
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-scrim/20 p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose?.()
       }}
@@ -109,60 +99,49 @@ export default function FilePreview({ filename, path, content, previewUrl, downl
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={`Preview of ${label}`}
-        className="w-full max-w-4xl bg-slate-900 border border-slate-700 rounded-lg overflow-hidden shadow-2xl"
+        aria-label={t('projectsUi.preview.label', { filename: maskBrand(label) })}
+        className="w-full max-w-4xl bg-paper border border-hairline rounded-lg overflow-hidden shadow-2xl"
       >
-        <div className="flex items-center justify-between gap-3 px-3 py-2 border-b border-slate-700">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline px-3 py-2">
           <div className="min-w-0 flex items-center gap-2">
-            <FileText className="w-4 h-4 text-slate-400 flex-shrink-0" />
-            <span className="text-sm text-slate-100 font-mono truncate" title={path || filename}>
-              {label}
+            <FileText className="w-4 h-4 text-ash flex-shrink-0" />
+            <span className="text-sm text-ink font-mono truncate" title={maskBrand(path || filename)}>
+              {maskBrand(label)}
             </span>
-            <span className="text-xs text-slate-500 flex-shrink-0">read-only</span>
+            <span className="text-xs text-ash flex-shrink-0">{t('projectsUi.filePreview.readOnly')}</span>
           </div>
-          <div className="flex items-center gap-2 flex-shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
             {(kind === 'text' || kind === 'office') && state.status === 'ready' && (
-              <button
-                onClick={copy}
-                className="inline-flex items-center gap-1 bg-slate-700 hover:bg-slate-600 text-white text-xs px-2 py-1 rounded"
-              >
-                <Clipboard className="w-3 h-3" /> Copy
-              </button>
+              <Button onClick={copy} size="sm" variant="secondary">
+                <Clipboard aria-hidden="true" />{t('projects.answer.copy')}
+              </Button>
             )}
-            <button
-              onClick={download}
-              className="inline-flex items-center gap-1 bg-blue-600 hover:bg-blue-700 text-white text-xs px-2 py-1 rounded"
-            >
-              <Download className="w-3 h-3" /> Download
-            </button>
-            <button
-              ref={closeRef}
-              onClick={onClose}
-              aria-label="Close preview"
-              className="inline-flex items-center gap-1 bg-slate-700 hover:bg-slate-600 text-white text-xs px-2 py-1 rounded"
-            >
-              <X className="w-3 h-3" /> Close
-            </button>
+            <Button onClick={download} size="sm">
+              <Download aria-hidden="true" />{t('projectsUi.filePreview.download')}
+            </Button>
+            <Button ref={closeRef} onClick={onClose} size="sm" variant="secondary" aria-label={t('projectsUi.filePreview.closePreview')}>
+              <X aria-hidden="true" />{t('projectsUi.shared.close')}
+            </Button>
           </div>
         </div>
 
         {state.extracted && (
-          <div className="px-3 py-1.5 text-xs text-slate-300 bg-slate-800 border-b border-slate-700">
-            Plain-text extract from Word/Excel. Layout, charts and formatting are omitted.
+          <div className="px-3 py-1.5 text-xs text-graphite bg-paper border-b border-hairline">
+            {t('projectsUi.filePreview.plainTextExtractFromWordExcelLayoutChartsAndFormatting')}
           </div>
         )}
         {state.truncated && (
-          <div className="px-3 py-1.5 text-xs text-amber-200 bg-amber-900/30 border-b border-amber-800/60">
-            Showing the first 1 MB only. Download the file for the full contents.
+          <div className="px-3 py-1.5 text-xs text-warning bg-warning-soft border-b border-warning-line">
+            {t('projectsUi.filePreview.showingTheFirst1MbOnlyDownloadTheFileFor')}
           </div>
         )}
 
-        {state.status === 'loading' && <div className="px-3 py-10 text-sm text-slate-400 text-center">Loading preview...</div>}
+        {state.status === 'loading' && <div className="px-3 py-10 text-sm text-ash text-center">{t('projectsUi.filePreview.loadingPreview')}</div>}
 
         {state.status === 'error' && (
           <div className="px-3 py-8 text-center">
-            <p className="text-sm text-red-300">{state.error}</p>
-            <p className="text-xs text-slate-500 mt-1">You can still download the file.</p>
+            <p className="text-sm text-danger">{errorMessage(state.error, 'projectsUi.preview.failed')}</p>
+            <p className="text-xs text-ash mt-1">{t('projectsUi.filePreview.youCanStillDownloadTheFile')}</p>
           </div>
         )}
 
@@ -170,8 +149,8 @@ export default function FilePreview({ filename, path, content, previewUrl, downl
           <div className="h-[60vh]">
             <Editor
               language={kind === 'office' ? 'plaintext' : monacoLanguage(path || filename)}
-              theme="vs-dark"
-              value={state.text || ''}
+              onEscape={onClose}
+              value={maskBrand(state.text || '')}
               options={{
                 readOnly: true,
                 wordWrap: 'on',
@@ -185,14 +164,14 @@ export default function FilePreview({ filename, path, content, previewUrl, downl
         )}
 
         {state.status === 'ready' && kind === 'image' && (
-          <div className="max-h-[60vh] overflow-auto bg-slate-950 flex items-center justify-center p-4">
-            <img src={state.imageUrl} alt={label} className="max-w-full" />
+          <div className="max-h-[60vh] overflow-auto bg-mist-soft flex items-center justify-center p-4">
+            <img src={state.imageUrl} alt={maskBrand(label)} className="max-w-full" />
           </div>
         )}
 
         {state.status === 'ready' && (kind === 'pdf' || kind === 'unknown') && (
           <div className="px-4 py-8 text-center">
-            <p className="text-sm text-slate-300">{NO_PREVIEW_NOTE[kind] || NO_PREVIEW_NOTE.unknown}</p>
+            <p className="text-sm text-graphite">{t(kind === 'pdf' ? 'projectsUi.preview.pdf' : 'projectsUi.preview.unknown')}</p>
           </div>
         )}
       </div>

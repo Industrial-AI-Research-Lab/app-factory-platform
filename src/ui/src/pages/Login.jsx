@@ -1,120 +1,87 @@
 import { useState } from 'react'
-import { useNavigate, useLocation, Link } from 'react-router-dom'  // ✅ Добавить Link
+import { Link, Navigate, useLocation } from 'react-router-dom'
+import { Loader2, LogIn } from 'lucide-react'
+import AuthError from '../components/AuthError'
+import AuthLayout from '../components/AuthLayout'
+import { AuthProfileGate } from '../components/ProtectedRoute'
+import { Button, Field, Input, Panel } from '../components/ui'
 import { useAuth } from '../hooks/useAuth.jsx'
-import { LogIn, AlertCircle, Loader2 } from 'lucide-react'
+import { useTranslation } from '../localization/useTranslation'
+import { useErrorMessage } from '../localization/useErrorMessage'
+import { PRODUCT_NAME } from '../utils/brand'
 
 export default function Login() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [error, setError] = useState('')
+  const [error, setError] = useState(null)
   const [loading, setLoading] = useState(false)
-  const { login } = useAuth()
-  const navigate = useNavigate()
+  const [completedSignIn, setCompletedSignIn] = useState(false)
+  const { login, logout, isAuthenticated } = useAuth()
   const location = useLocation()
+  const t = useTranslation()
+  const errorMessage = useErrorMessage()
+  const destination = location.state?.from || '/'
+  const showResetReceipt = location.state?.passwordReset && !completedSignIn
+  const signedIn = isAuthenticated()
 
-  const from = location.state?.from?.pathname || '/'
-
-  const handleSubmit = async (e) => {
-    e.preventDefault()
-    setError('')
+  const handleSubmit = async (event) => {
+    event.preventDefault()
+    setError(null)
     setLoading(true)
     try {
-      await login(email, password)
-      navigate(from, { replace: true })
+      const user = await login(email, password)
+      setPassword('')
+      if (user) setCompletedSignIn(true)
     } catch (err) {
-      setError(err.message || 'Login failed')
+      setError(err)
     } finally {
       setLoading(false)
     }
   }
 
-  return (
-    <div className="min-h-screen bg-slate-900 flex items-center justify-center px-4">
+  if (signedIn && !showResetReceipt) return <Navigate to={destination} replace />
+
+  const panel = (
+    <AuthLayout>
       <div className="w-full max-w-sm">
-        {/* Logo */}
-        <div className="text-center mb-8">
-          <h1 className="text-4xl font-bold text-slate-100 tracking-tight">AppFactory</h1>
-          <p className="text-slate-400 mt-2 text-sm">Multi-Agent Orchestration System</p>
+        <div className="mb-8 text-center">
+          <h1 className="text-4xl font-bold tracking-tight text-ink">{PRODUCT_NAME}</h1>
+          <p className="mt-2 text-sm text-ash">{t('auth.tagline')}</p>
         </div>
-
-        {/* Card */}
-        <div className="bg-slate-800 rounded-xl p-6 shadow-2xl border border-slate-700">
-          <h2 className="text-lg font-semibold text-slate-200 mb-5">Sign in</h2>
-
-          {error && (
-            <div className="mb-4 flex items-start gap-2 p-3 rounded-lg bg-red-900/30 border border-red-800/50 text-red-300 text-sm">
-              <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
-              <span>{error}</span>
-            </div>
+        <Panel title={t('auth.signIn')}>
+          {showResetReceipt && (
+            <p role="status" className="mb-4 rounded-lg border border-success-line bg-success-soft p-3 text-sm text-success">{t('auth.resetSuccess')}</p>
           )}
-
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div>
-              <label htmlFor="email" className="block text-sm font-medium text-slate-300 mb-1.5">
-                Email
-              </label>
-              <input
-                id="email"
-                type="email"
-                required
-                autoFocus
-                autoComplete="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full px-3 py-2.5 bg-slate-700 border border-slate-600 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-sm"
-                placeholder="admin@AppFactory.local"
-              />
+          {signedIn ? (
+            <div className="flex flex-wrap gap-2">
+              <Button as={Link} to={destination} replace>{t('auth.continue')}</Button>
+              <Button variant="secondary" onClick={logout}>{t('common.signOut')}</Button>
             </div>
-
-            <div>
-              <label htmlFor="password" className="block text-sm font-medium text-slate-300 mb-1.5">
-                Password
-              </label>
-              <input
-                id="password"
-                type="password"
-                required
-                autoComplete="current-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full px-3 py-2.5 bg-slate-700 border border-slate-600 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-sm"
-                placeholder="Enter password"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={loading || !email || !password}
-              className="w-full flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-600 disabled:cursor-not-allowed text-white font-medium py-2.5 px-4 rounded-lg transition-colors text-sm"
-            >
-              {loading ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  Signing in...
-                </>
-              ) : (
-                <>
-                  <LogIn className="w-4 h-4" />
-                  Sign in
-                </>
-              )}
-            </button>
-
-            <div className="mt-3 text-center">
-              <Link
-                to="/forgot-password"
-                className="text-blue-400 hover:text-blue-300 text-sm transition-colors"
-              >
-                Forgot password?
-              </Link>
-            </div>
-          </form>
-        </div>
-
-        <p className="text-center text-slate-600 text-xs mt-6">
-          AppFactory &copy; {new Date().getFullYear()}
-        </p>
+          ) : (
+            <>
+              {error && <AuthError message={errorMessage(error, 'auth.loginFailed')} detail={error.message} />}
+              <form onSubmit={handleSubmit} className="space-y-4">
+                <Field label={t('auth.email')}>
+                  <Input id="email" type="email" required autoFocus autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="admin@appfactory.local" />
+                </Field>
+                <Field label={t('auth.password')}>
+                  <Input id="password" type="password" required autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder={t('auth.enterPassword')} />
+                </Field>
+                <Button type="submit" className="w-full" disabled={loading || !email || !password}>
+                  {loading ? <Loader2 aria-hidden="true" className="animate-spin motion-reduce:animate-none" /> : <LogIn aria-hidden="true" />}
+                  {t(loading ? 'auth.signingIn' : 'auth.signIn')}
+                </Button>
+                <div className="text-center">
+                  <Link to="/forgot-password" className="text-sm text-info underline-offset-2 hover:underline">{t('auth.forgotPassword')}</Link>
+                </div>
+              </form>
+            </>
+          )}
+        </Panel>
+        <p className="mt-6 text-center text-xs text-ash">{PRODUCT_NAME} &copy; {new Date().getFullYear()}</p>
       </div>
-    </div>
+    </AuthLayout>
   )
+
+  return <AuthProfileGate>{panel}</AuthProfileGate>
 }

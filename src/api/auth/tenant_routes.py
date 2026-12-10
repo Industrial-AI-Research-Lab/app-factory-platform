@@ -18,6 +18,7 @@ import logging
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import ValidationError
 
 from api import deps
 from api.auth.middleware import require_role
@@ -34,6 +35,7 @@ from storage.mongo_backend import (
     TenantCascadeTransactionsRequiredError,
 )
 from schemas.tenant_schemas import (
+    AssistantModel,
     TenantCreate,
     TenantUpdate,
     TenantResponse,
@@ -129,11 +131,6 @@ async def create_tenant(body: TenantCreate, user: dict = Depends(require_role("r
         await storage.save_tenant_settings(
             {
                 "_id": body.id,
-                "llm_provider": "bifrost",
-                "bifrost_vk": None,
-                "openai_api_key": None,
-                "bifrost_url": None,
-                "bifrost_provider": "openrouter",
                 "default_model": None,
                 "max_concurrent_projects": 5,
                 "enabled": True,
@@ -379,13 +376,17 @@ async def delete_tenant(tenant_id: str, user: dict = Depends(require_role("root"
     try:
         from storage.file_blob_store import (
             ATTACHMENTS_SEGMENT,
+            PRESIGNED_TOOL_SEGMENT,
             TENANT_ARTIFACTS_SEGMENT,
             FileBlobStore,
         )
 
         file_blob = FileBlobStore.from_env()
-        for segment in (ATTACHMENTS_SEGMENT, TENANT_ARTIFACTS_SEGMENT):
-            prefix = f"{tenant_id}/{segment}/"
+        for prefix in (
+            f"{tenant_id}/{ATTACHMENTS_SEGMENT}/",
+            f"{tenant_id}/{TENANT_ARTIFACTS_SEGMENT}/",
+            f"{PRESIGNED_TOOL_SEGMENT}/{tenant_id}/",
+        ):
             blobs_deleted, blobs_failed = await file_blob.delete_prefix(prefix)
             logger.info(
                 "[TENANT_CASCADE] tenant_id=%s file_prefix=%s blobs_deleted=%d blobs_failed=%d",
@@ -456,12 +457,32 @@ async def update_tenant_settings(
     if not tenant:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found")
 
-    existing = await storage.get_tenant_settings(tenant_id) or {"_id": tenant_id}
     updates = body.model_dump(exclude_unset=True)
     if not updates:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No fields to update")
 
-    # Defense in depth: never persist masked placeholders back to storage.
+    route = body.assistant_model
+    if "assistant_model" not in updates and updates.get("assistant_enabled") is True:
+        existing = await storage.get_tenant_settings(tenant_id) or {}
+        route = existing.get("assistant_model")
+    if route is not None:
+        from api.services.project_diagnostics.model_route import resolve_assistant_model
+        from llm.connection_resolver import ConnectionResolutionError
+        try:
+            await resolve_assistant_model(
+                storage, tenant_id, AssistantModel.model_validate(route)
+            )
+        except ConnectionResolutionError as exc:
+            raise HTTPException(422, detail={"code": exc.code, "message": str(exc)}) from exc
+        except ValidationError as exc:
+            raise HTTPException(
+                422,
+                detail={
+                    "code": "model_unavailable",
+                    "message": "Сохранённая модель помощника недоступна. Выберите модель заново.",
+                },
+            ) from exc
+
     for field in _MASKED_FIELDS:
         value = updates.get(field)
         if isinstance(value, str) and "***" in value:
@@ -470,11 +491,25 @@ async def update_tenant_settings(
                 detail=f"Field '{field}' looks masked; send real secret or omit this field",
             )
 
-    existing.update(updates)
-    await storage.save_tenant_settings(existing, actor_id=ctx.user_id)
+    if not await storage.update_tenant_settings_fields(
+        tenant_id, updates, actor_id=ctx.user_id
+    ):
+        logger.warning(
+            "[TENANT_SETTINGS] tenant_id=%s fields=%s — rejected: assistant would be enabled without a model",
+            tenant_id,
+            sorted(updates),
+        )
+        raise HTTPException(
+            422,
+            detail={
+                "code": "assistant_model_required",
+                "message": "Выберите модель помощника перед включением.",
+            },
+        )
     logger.info("Tenant settings updated: %s by %s", tenant_id, user["email"])
 
-    masked = _mask_sensitive(existing)
+    saved = await storage.get_tenant_settings(tenant_id) or {"_id": tenant_id}
+    masked = _mask_sensitive(saved)
     return TenantSettingsResponse.model_validate(masked)
 
 

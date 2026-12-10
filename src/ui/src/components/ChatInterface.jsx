@@ -1,20 +1,25 @@
 import { useState, useRef, useEffect, useMemo } from 'react'
-import { Activity } from 'lucide-react'
-import { apiFetch } from '../utils_api'
+import { Activity, Loader } from 'lucide-react'
+import { apiFetch, readApiError } from '../utils_api'
 import { notify } from '../utils_notify'
-import { timestampMs } from '../utils_time'
 import ConfirmDialog from './ConfirmDialog'
 import { LiveActivity, AttachmentComposer } from './chat'
 import ChatMessageList from './chat/ChatMessageList'
 import { buildToolJournalIndex } from './chat/toolJournalUtils'
+import { allMapProgress } from '../utils/mapProgress'
 import { useMessages } from '../hooks/useMessages'
-import useApprovalRefresh from '../hooks/useApprovalRefresh'
 import { useAgentInvocations, resolveCaptureForThought, resolveCapturesForAgent } from '../hooks/useAgentInvocations'
 import {
-  buildMessageSendFormData,
   canSendChatPayload,
+  chatMessageRequest,
 } from '../utils/attachmentFiles'
 import { saveRevertDraft, takeRevertDraft } from '../utils/revertEffects'
+import { insertGeneratedFileCards, mergeMessagesAndThoughts } from '../utils/chatGeneratedFiles'
+import { revertFilesNotice } from '../utils/sandboxFiles'
+import { useTranslation } from '../localization/useTranslation'
+
+// The list follows new messages while the reader is this close to its bottom.
+const NEAR_BOTTOM_PX = 120
 
 /**
  * Extract completed thoughts from events for injection into chat
@@ -205,6 +210,7 @@ function extractCompletedThoughts(events) {
         content: e.data?.content || '',
         thinkingTime: thinkingTime,
         agentId: agentId,
+        workflowNodeId: e.data?.workflow_node_id || null,
         phase: e.data?.phase || null,
         usage: usage,
         round: round,
@@ -244,36 +250,6 @@ function extractCompletedThoughts(events) {
 }
 
 /**
- * Merge messages and thoughts in chronological order
- * Thoughts are inserted based on their actual occurrence time
- */
-function mergeMessagesAndThoughts(messages, thoughts) {
-  if (!thoughts.length) return messages
-  
-  // Parse timestamps for comparison. Use the TZ-defensive helper: naive ISO
-  // strings (legacy backend output) are treated as UTC so user messages don't
-  // get sorted ahead of agent thoughts that ran earlier in real time.
-  const getTime = (item) => {
-    if (item.created_at) return timestampMs(item.created_at)
-    if (item.timestamp) return item.timestamp instanceof Date ? item.timestamp.getTime() : timestampMs(item.timestamp)
-    return 0
-  }
-  
-  // Combine and sort by timestamp, with sequence as tiebreaker for messages
-  const combined = [...messages, ...thoughts]
-  combined.sort((a, b) => {
-    const timeDiff = getTime(a) - getTime(b)
-    if (Math.abs(timeDiff) > 1000) return timeDiff // More than 1s apart - use time
-    // Within 1s - use sequence for messages, _eventIdx for thoughts
-    const seqA = a.sequence ?? (a._eventIdx !== undefined ? 100000 + a._eventIdx : 0)
-    const seqB = b.sequence ?? (b._eventIdx !== undefined ? 100000 + b._eventIdx : 0)
-    return seqA - seqB
-  })
-  
-  return combined
-}
-
-/**
  * ChatInterface - Unified Message System
  * 
  * All interactions are messages in a single ordered stream.
@@ -292,13 +268,15 @@ export default function ChatInterface({
   messageResetNonce = 0,
   diagOpen = false,
   onToggleDiag,
+  feed,
+  reveal,
 }) {
   const [input, setInput] = useState(prefillInput || '')
   const [selectedFiles, setSelectedFiles] = useState([])
   const [isLoading, setIsLoading] = useState(false)
   const [reqAnswers, setReqAnswers] = useState({})
-  const [confirmState, setConfirmState] = useState({ open: false, title: '', message: '', confirmLabel: 'Confirm', variant: 'danger', onConfirm: null })
-  const messagesEndRef = useRef(null)
+  const t = useTranslation()
+  const [confirmState, setConfirmState] = useState({ open: false, title: '', message: '', confirmLabel: 'common.confirm', variant: 'danger', onConfirm: null })
   const scrollContainerRef = useRef(null)
   const [autoScrollEnabled, setAutoScrollEnabled] = useState(true)
 
@@ -310,17 +288,18 @@ export default function ChatInterface({
   // chat until reload). `current_run_id` is the storage-of-truth field from
   // /projects/{id}; `run_id` is the in-memory mirror set by activate_run.
   const activeRunId = project?.current_run_id || project?.run_id
-  const { messages, pendingApproval, refetch } = useMessages(projectId, {
+  // A page that also shows the answer owns the feed; a null project id keeps this hook's fetch and stream off.
+  const ownFeed = useMessages(feed ? null : projectId, {
     runId: activeRunId,
     enableSSE: true,
     resetNonce: messageResetNonce,
   })
-  
-  useApprovalRefresh(recentEvents, projectId, activeRunId, refetch)
+  const { messages, files, pendingApproval, refetch } = feed || ownFeed
 
   // Index captured LLM invocations so each thought can offer the Inspector
   // drill-down (see AgentInvocationInspector.jsx).
   const invocations = useAgentInvocations(allEvents)
+  const mapProgress = useMemo(() => allMapProgress(allEvents), [allEvents])
 
   // Extract completed thoughts from ALL events (not just recent 50)
   const completedThoughts = useMemo(() => {
@@ -346,10 +325,12 @@ export default function ChatInterface({
     })
   }, [messages, invocations])
 
-  // Merge messages and thoughts in chronological order
+  // Insert file cards before merging thoughts: insertGeneratedFileCards orders
+  // by sequence, which thoughts don't have.
   const allMessages = useMemo(() => {
-    return mergeMessagesAndThoughts(messagesWithCaptures, completedThoughts)
-  }, [messagesWithCaptures, completedThoughts])
+    const withFiles = insertGeneratedFileCards(messagesWithCaptures, files)
+    return mergeMessagesAndThoughts(withFiles, completedThoughts)
+  }, [messagesWithCaptures, completedThoughts, files])
 
   // Pair journal records across the whole stream (a result renders inside
   // its call's card; a call with no result shows as awaiting)
@@ -360,20 +341,39 @@ export default function ChatInterface({
     if (prefillInput) setInput(prefillInput)
   }, [prefillInput])
 
+  // Deciding resumes the run, so the list follows it again.
+  const decide = (handler) => (...args) => {
+    setAutoScrollEnabled(true)
+    return handler?.(...args)
+  }
+
   // Scroll to bottom on new messages
-  const scrollToBottom = (behavior = 'smooth') => messagesEndRef.current?.scrollIntoView({ behavior })
+  // scrollIntoView would also scroll the page around the chat, pushing the project header out of sight.
+  const scrollToBottom = (behavior = 'smooth') => {
+    const list = scrollContainerRef.current
+    list?.scrollTo({ top: list.scrollHeight, behavior })
+  }
   useEffect(() => {
     if (autoScrollEnabled) scrollToBottom('smooth')
   }, [allMessages, autoScrollEnabled])
+
+  useEffect(() => {
+    const list = scrollContainerRef.current
+    const target = reveal?.messageId && list?.querySelector(`[data-message-id="${CSS.escape(reveal.messageId)}"]`)
+    if (!target) return
+    list.scrollTo({ top: target.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop - 24 })
+    // A card already at the bottom moves nothing and fires no scroll event, so set following from where the list now is.
+    setAutoScrollEnabled(list.scrollHeight - list.scrollTop - list.clientHeight <= NEAR_BOTTOM_PX)
+    target.focus({ preventScroll: true })
+  }, [reveal])
 
   useEffect(() => {
     const el = scrollContainerRef.current
     if (!el) return
 
     const handleScroll = () => {
-      const thresholdPx = 120
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
-      setAutoScrollEnabled(distanceFromBottom <= thresholdPx)
+      setAutoScrollEnabled(distanceFromBottom <= NEAR_BOTTOM_PX)
     }
 
     handleScroll()
@@ -388,7 +388,7 @@ export default function ChatInterface({
 
   // Note: do NOT add an "awaitingUserReply" heuristic here based on
   // questions_generated / clarifying questions in the latest assistant
-  // message. The requirements workflow (workflows.json:11) runs human_expert
+  // message. The requirements workflow runs human_expert
   // with agent_selection="direct" immediately after requirements_gatherer
   // emits its questions card — backend.log shows the transition in 1ms
   // (18:49:36.440 STREAM.end gatherer → 18:49:36.441 STREAM.start
@@ -401,15 +401,15 @@ export default function ChatInterface({
   // Handle revert to a user message
   const handleRevert = (message) => {
     if (message.type !== 'user') {
-      notify({ title: 'Cannot revert here', message: 'Revert is only available on user messages.', variant: 'info', ttl: 4000 })
+      notify({ title: t('chat.cannotRevert'), message: t('chat.onlyUserMessages'), variant: 'info', ttl: 4000 })
       return
     }
     
     setConfirmState({
       open: true,
-      title: 'Revert to this point?',
-      message: 'This will stop the current execution and restore a prior snapshot.',
-      confirmLabel: 'Revert',
+      title: 'chat.revertTitle',
+      message: 'chat.revertDescription',
+      confirmLabel: 'chat.revert',
       variant: 'danger',
       onConfirm: async () => {
         setConfirmState(s => ({ ...s, open: false }))
@@ -418,11 +418,11 @@ export default function ChatInterface({
           const sequence = message.sequence
           
           if (!sequence) {
-            notify({ title: 'Revert failed', message: 'Message has no sequence number', variant: 'error', ttl: 5000 })
+            notify({ title: t('chat.revertFailed'), message: t('chat.missingSequence'), variant: 'error', ttl: 5000 })
             return
           }
           
-          notify({ title: 'Reverting...', message: 'Restoring to this message', variant: 'info', ttl: 3000 })
+          notify({ title: t('chat.reverting'), message: t('chat.restoring'), variant: 'info', ttl: 3000 })
 
           saveRevertDraft(projectId, message.content)
           const resp = await apiFetch(`/projects/${projectId}/revert`, {
@@ -434,15 +434,14 @@ export default function ChatInterface({
           takeRevertDraft(projectId)
 
           if (!resp.ok) {
-            const text = await resp.text()
-            notify({ title: 'Revert failed', message: `${resp.status}: ${text}`.slice(0, 400), variant: 'error', ttl: 7000 })
+            notify({ titleKey: 'chat.revertFailed', error: await readApiError(resp), variant: 'error', ttl: 7000 })
           } else {
-            notify({ title: 'Reverted', message: 'Checkpoint applied', variant: 'success', ttl: 2500 })
+            notify({ title: t('chat.reverted'), message: t('chat.checkpointApplied'), variant: 'success', ttl: 2500 })
             setInput(message.content || '')
             refetch()
           }
         } catch (e) {
-          notify({ title: 'Revert error', message: String(e), variant: 'error', ttl: 6000 })
+          notify({ titleKey: 'chat.revertError', error: e, variant: 'error', ttl: 6000 })
         }
       }
     })
@@ -460,25 +459,10 @@ export default function ChatInterface({
     scrollToBottom('auto')
     
     try {
-      let resp
-      if (hasFiles) {
-        resp = await apiFetch(`/projects/${projectId}/messages`, {
-          method: 'POST',
-          body: buildMessageSendFormData(text, selectedFiles),
-        })
-      } else {
-        // Send message via unified endpoint (JSON path)
-        resp = await apiFetch(`/projects/${projectId}/messages`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content: text })
-        })
-      }
-      
-      if (!resp.ok) {
-        const errorText = await resp.text()
-        throw new Error(`Server error (${resp.status}): ${errorText}`)
-      }
+      const { path, init } = chatMessageRequest(projectId, activeRunId, text, selectedFiles)
+      const resp = await apiFetch(path, init)
+
+      if (!resp.ok) throw await readApiError(resp)
 
       // Ensure message appears even if SSE is delayed/disconnected
       await refetch()
@@ -491,7 +475,7 @@ export default function ChatInterface({
     } catch (error) {
       console.error('Failed to send message:', error)
       setInput(text)
-      notify({ title: 'Send failed', message: String(error).slice(0, 400), variant: 'error', ttl: 6000 })
+      notify({ titleKey: 'chat.sendFailed', error, variant: 'error', ttl: 6000 })
     } finally {
       setIsLoading(false)
     }
@@ -504,9 +488,9 @@ export default function ChatInterface({
     
     setConfirmState({
       open: true,
-      title: 'Stop, revert, and send this message?',
-      message: 'This will stop the current execution, revert to your latest checkpoint, and send this message.',
-      confirmLabel: 'Stop, Revert & Send',
+      title: 'chat.interruptTitle',
+      message: 'chat.interruptDescription',
+      confirmLabel: 'chat.interrupt',
       variant: 'danger',
       onConfirm: async () => {
         setConfirmState(s => ({ ...s, open: false }))
@@ -517,13 +501,14 @@ export default function ChatInterface({
             body: JSON.stringify({ reason: 'Stop & revert from chat' })
           })
           if (!resp.ok) {
-            const text = await resp.text()
-            notify({ title: 'Stop + Revert failed', message: `${resp.status}: ${text}`.slice(0, 400), variant: 'error', ttl: 7000 })
+            notify({ titleKey: 'chat.interruptFailed', error: await readApiError(resp), variant: 'error', ttl: 7000 })
             return
           }
+          const notice = revertFilesNotice(await resp.json().catch(() => null))
+          if (notice) notify(notice)
           await handleSend()
         } catch (err) {
-          notify({ title: 'Stop + Revert error', message: String(err), variant: 'error', ttl: 7000 })
+          notify({ titleKey: 'chat.interruptFailed', error: err, variant: 'error', ttl: 7000 })
         }
       }
     })
@@ -532,10 +517,10 @@ export default function ChatInterface({
   return (
     <div className="relative flex flex-col h-full">
       {isReverting && (
-        <div className="absolute inset-0 z-20 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center">
-          <div className="flex items-center gap-3 text-slate-200 text-sm bg-slate-800/80 border border-slate-700 rounded px-3 py-2">
-            <Loader className="w-4 h-4 animate-spin text-blue-400" />
-            Reverting project to earlier state...
+        <div className="absolute inset-0 z-20 bg-mist-soft backdrop-blur-sm flex items-center justify-center">
+          <div className="flex items-center gap-3 text-ink text-sm bg-paper border border-hairline rounded px-3 py-2">
+            <Loader className="w-4 h-4 animate-spin text-info" />
+            {t('chat.revertingProject')}
           </div>
         </div>
       )}
@@ -545,14 +530,15 @@ export default function ChatInterface({
           <ChatMessageList
             key={JSON.stringify([projectId, activeRunId, messageResetNonce])}
             messages={allMessages}
-            onApprove={onApprove}
-            onReject={onReject}
+            onApprove={decide(onApprove)}
+            onReject={decide(onReject)}
             projectId={projectId}
             reqAnswers={reqAnswers}
             setReqAnswers={setReqAnswers}
             onRevert={handleRevert}
             refetchMessages={refetch}
             toolJournal={toolJournal}
+            mapProgress={mapProgress}
           />
           
           {/* Concurrency / buffered-stream detection moved to DiagnosticDrawer
@@ -563,11 +549,10 @@ export default function ChatInterface({
           {/* Live activity - inline with chat messages */}
           <LiveActivity project={project} recentEvents={recentEvents} pendingApproval={pendingApproval} isExecuting={isExecuting} isReverting={isReverting} isLoading={isLoading} />
           
-          <div ref={messagesEndRef} />
         </div>
       </div>
 
-      <div className="border-t border-slate-700 pt-6 px-4">
+      <div className="border-t border-hairline pt-6 px-4">
         <div className="max-w-4xl mx-auto">
           <AttachmentComposer
             value={input}
@@ -575,26 +560,25 @@ export default function ChatInterface({
             files={selectedFiles}
             onFilesChange={setSelectedFiles}
             onSubmit={effectiveExecuting ? handleInterruptSend : handleSend}
-            placeholder="Send a message..."
+            placeholder={t('chat.placeholder')}
             disabled={isLoading || isReverting}
             loading={isLoading}
             submitDisabled={(!input.trim() && selectedFiles.length === 0) || isLoading}
             submitMode={effectiveExecuting ? 'interrupt' : 'send'}
             footer={
-              <div className="mt-3 flex items-center justify-center gap-3 text-xs text-slate-500">
-                <span>Enter to send · Shift+Enter for new line</span>
+              <div className="my-3 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs text-ash">
+                <span>{t('chat.shortcuts')}</span>
                 {onToggleDiag && (
                   <>
-                    <span className="text-slate-700">·</span>
                     <button
                       type="button"
                       onClick={onToggleDiag}
-                      title="Toggle diagnostic drawer (Ctrl+I) — live workflow state, streams, events"
-                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] transition-colors ${diagOpen ? 'border-blue-500/50 bg-blue-500/10 text-blue-200' : 'border-slate-700 hover:border-slate-500 text-slate-400 hover:text-slate-200'}`}
+                      title={t('chat.diagnosticHint')}
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-xs transition-colors ${diagOpen ? 'border-ink bg-mist text-ink' : 'border-hairline hover:border-ink/20 text-ash hover:text-ink'}`}
                     >
                       <Activity className="w-3 h-3" />
-                      <span>{diagOpen ? 'Hide diagnostics' : 'Show diagnostics'}</span>
-                      <span className="text-slate-600">Ctrl+I</span>
+                      <span>{t(diagOpen ? 'chat.hideDiagnostics' : 'chat.showDiagnostics')}</span>
+                      <span className="text-ash">Ctrl+I</span>
                     </button>
                   </>
                 )}
@@ -606,9 +590,10 @@ export default function ChatInterface({
 
       <ConfirmDialog
         open={confirmState.open}
-        title={confirmState.title}
-        message={confirmState.message}
-        confirmLabel={confirmState.confirmLabel}
+        title={confirmState.title ? t(confirmState.title) : ''}
+        message={confirmState.message ? t(confirmState.message) : ''}
+        confirmLabel={t(confirmState.confirmLabel)}
+        cancelLabel={t('common.cancel')}
         variant={confirmState.variant}
         onConfirm={confirmState.onConfirm}
         onClose={() => setConfirmState(s => ({ ...s, open: false }))}

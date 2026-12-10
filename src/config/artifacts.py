@@ -4,7 +4,6 @@ Artifact configuration - centralized file handling rules.
 This module defines what files to include/exclude when snapshotting artifacts.
 NO HARDCODING extensions in other files - always import from here.
 """
-import os
 from pathlib import Path
 from typing import Tuple
 
@@ -104,8 +103,6 @@ EXCLUDE_DIRECTORIES: Tuple[str, ...] = (
     # OS
     ".DS_Store",
     "Thumbs.db",
-    # Container-use
-    ".container-use",
     # Other
     "coverage",
     ".coverage",
@@ -191,34 +188,3 @@ def should_include_file(path: str) -> bool:
 def has_conflict_markers(content: str) -> bool:
     """Check if file content has git merge conflict markers."""
     return "<<<<<<< " in content and "=======" in content
-
-
-def get_repositories_root() -> str:
-    """
-    Get the repositories root directory.
-    
-    Priority:
-    1. REPOSITORIES_ROOT env var
-    2. OS-specific default
-    """
-    env_val = os.getenv("REPOSITORIES_ROOT")
-    if env_val:
-        return env_val
-    
-    # OS-specific defaults
-    if os.name == "nt":  # Windows
-        return r"C:\work\repositories"
-    else:  # Linux/Mac
-        home = os.path.expanduser("~")
-        # Check common locations
-        candidates = [
-            os.path.join(home, "repositories"),
-            os.path.join(home, "work", "repositories"),
-            "/var/lib/AppFactory/repositories",
-            "/opt/AppFactory/repositories",
-        ]
-        for candidate in candidates:
-            if os.path.exists(candidate):
-                return candidate
-        # Default to ~/repositories
-        return os.path.join(home, "repositories")

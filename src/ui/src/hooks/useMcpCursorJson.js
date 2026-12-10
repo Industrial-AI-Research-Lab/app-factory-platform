@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { apiFetch, formatApiDetail } from '../utils_api'
+import { apiFetch, readApiError } from '../utils_api'
 import { notify } from '../utils_notify'
 import {
   diffMcpServersJson,
   parseMcpServersObject,
   sanitizeMcpServersForSave,
 } from '../utils/mcpJsonHelpers'
+import { useActionTranslation } from '../localization/useActionTranslation'
+import { adminApiDetail } from '../localization/adminEntityCopy'
 
 export default function useMcpCursorJson({ onSaved } = {}) {
+  const t = useActionTranslation()
   const [raw, setRaw] = useState('')
   const [baselineRaw, setBaselineRaw] = useState('')
   const [parseRaw, setParseRaw] = useState('')
@@ -20,8 +23,7 @@ export default function useMcpCursorJson({ onSaved } = {}) {
     try {
       const res = await apiFetch('/configurations/mcp-tools/mcp-servers/cursor-json')
       if (!res.ok) {
-        const e = await res.json()
-        throw new Error(formatApiDetail(e.detail) || 'Load cursor json failed')
+        throw await readApiError(res)
       }
       const data = await res.json()
       const txt = data.cursor_json || '{\n  "mcpServers": {}\n}'
@@ -32,11 +34,11 @@ export default function useMcpCursorJson({ onSaved } = {}) {
       setSaveDiff(null)
       setError(null)
     } catch (e) {
-      const msg = e.message || String(e)
+      const msg = adminApiDetail(t, e)
       setError(msg)
-      notify({ title: 'Failed to load mcp.json', message: msg, variant: 'error', ttl: 7000 })
+      notify({ title: t('adminUi.hooks.failedToLoadMcpJson'), message: msg, variant: 'error', ttl: 7000 })
     }
-  }, [])
+  }, [t])
 
   const savePreview = useMemo(() => {
     const { error: diffErr, preview } = diffMcpServersJson(baselineRaw, raw)
@@ -63,8 +65,7 @@ export default function useMcpCursorJson({ onSaved } = {}) {
       body: JSON.stringify(payload),
     })
     if (!res.ok) {
-      const e = await res.json()
-      throw new Error(formatApiDetail(e.detail) || 'Save cursor json failed')
+      throw await readApiError(res)
     }
     const data = await res.json()
     const next = data.cursor_json || payloadText
@@ -84,8 +85,8 @@ export default function useMcpCursorJson({ onSaved } = {}) {
       || removedCount > 0
     if (isDestructiveClear) {
       const msg = !(raw || '').trim()
-        ? 'Empty mcp.json will remove ALL MCP tools for this tenant. Continue?'
-        : `This will remove ${removedCount} MCP server(s) and all their tools. Continue?`
+        ? t('adminUi.mcpClearConfig')
+        : t('adminUi.mcpRemoveServers', { amount: removedCount })
       if (!window.confirm(msg)) {
         return
       }
@@ -98,32 +99,29 @@ export default function useMcpCursorJson({ onSaved } = {}) {
       const added = import_diff?.added_servers?.length || 0
       const removed = import_diff?.removed_servers?.length || 0
       const unchanged = import_diff?.unchanged_servers?.length || 0
-      let msg = `Unchanged: ${unchanged} server(s)`
-      if (added) msg += `, import: ${added} new`
-      if (removed) msg += `, removed: ${removed}`
       notify({
-        title: 'Tenant mcp.json saved',
-        message: msg,
+        title: t('adminUi.hooks.tenantMcpJsonSaved'),
+        message: t('adminUi.mcpConfigChanges', { unchanged, added, removed }),
         variant: 'success',
         ttl: 6000,
       })
       if (w?.length) {
         notify({
-          title: 'mcp.json name fixes',
-          message: w.slice(0, 2).join(' ') + (w.length > 2 ? ` (+${w.length - 2} more)` : ''),
+          title: t('adminUi.hooks.mcpJsonNameFixes'),
+          message: w.slice(0, 2).join(' ') + (w.length > 2 ? t('adminUi.mcpAdditionalWarnings', { amount: w.length - 2 }) : ''),
           variant: 'warning',
           ttl: 9000,
         })
       }
       onSaved?.()
     } catch (e) {
-      const msg = e.message || String(e)
+      const msg = adminApiDetail(t, e)
       setError(msg)
-      notify({ title: 'Save failed', message: msg, variant: 'error', ttl: 7000 })
+      notify({ title: t('adminUi.hooks.saveFailed'), message: msg, variant: 'error', ttl: 7000 })
     } finally {
       setSaving(false)
     }
-  }, [raw, savePreview, saveTenantCursorJson, onSaved])
+  }, [raw, savePreview, saveTenantCursorJson, onSaved, t])
 
   useEffect(() => { load() }, [load])
 

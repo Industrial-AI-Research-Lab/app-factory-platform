@@ -9,7 +9,10 @@ import uuid
 
 from api.deps import get_orchestrator
 from api.routes.checkpoint_guards import checkpoint_mutation_guard
+from api.routes.control import _assert_resume_allowed
 from api.routes.run_trace_links import public_jaeger_url, with_trace_link
+from storage.project_slots import TenantProjectLimitError
+from storage.terminal_transition import TerminalTransitionConflict
 
 router = APIRouter(prefix="/api/projects", tags=["runs"], dependencies=[Depends(require_auth)])
 
@@ -110,6 +113,18 @@ async def fork_run(
     body: ForkRequest,
     tenant_ctx: TenantContext = Depends(get_tenant_context),
 ):
+    orchestrator = get_orchestrator()
+    if not orchestrator:
+        raise HTTPException(status_code=500, detail="Orchestrator not initialized")
+    await _assert_resume_allowed(orchestrator, project_id, require_stopped=True)
+    return await _fork_run_locked(project_id, body, tenant_ctx)
+
+
+async def _fork_run_locked(
+    project_id: str,
+    body: ForkRequest,
+    tenant_ctx: TenantContext = Depends(get_tenant_context),
+):
     """Fork a new run from an earlier conversation checkpoint."""
     orchestrator = get_orchestrator()
     storage, _ = await load_authorized_project(project_id, tenant_ctx)
@@ -123,19 +138,13 @@ async def fork_run(
         active_run = await storage.get_active_run(project_id)
         parent_run_id = active_run.get("run_id") if active_run else None
         
-        await storage.create_run(
+        await storage.fork_run(
             project_id=project_id,
             run_id=new_run_id,
             parent_run_id=parent_run_id,
             forked_from_conversation_index=body.conversation_index
         )
         
-        parent_context = await storage.load_context(project_id, run_id=parent_run_id) if parent_run_id else None
-        if parent_context:
-            await storage.save_context(project_id, parent_context, run_id=new_run_id)
-        
-        await storage.set_active_run(project_id, new_run_id)
-
         await _sync_in_memory_active_run(orchestrator, storage, project_id, new_run_id)
 
         return {
@@ -144,12 +153,28 @@ async def fork_run(
             "parent_run_id": parent_run_id,
             "forked_from_conversation_index": body.conversation_index
         }
+    except TenantProjectLimitError as exc:
+        raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
+    except TerminalTransitionConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/{project_id}/runs/{run_id}/activate", dependencies=[Depends(checkpoint_mutation_guard)])
 async def activate_run(
+    project_id: str,
+    run_id: str,
+    tenant_ctx: TenantContext = Depends(get_tenant_context),
+):
+    orchestrator = get_orchestrator()
+    if not orchestrator:
+        raise HTTPException(status_code=500, detail="Orchestrator not initialized")
+    await _assert_resume_allowed(orchestrator, project_id, require_stopped=True)
+    return await _activate_run_locked(project_id, run_id, tenant_ctx)
+
+
+async def _activate_run_locked(
     project_id: str,
     run_id: str,
     tenant_ctx: TenantContext = Depends(get_tenant_context),
@@ -175,12 +200,28 @@ async def activate_run(
         return {"status": "activated", "run_id": run_id}
     except HTTPException:
         raise
+    except TenantProjectLimitError as exc:
+        raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
+    except TerminalTransitionConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/{project_id}/runs/{run_id}/delete", dependencies=[Depends(checkpoint_mutation_guard)])
 async def delete_run(
+    project_id: str,
+    run_id: str,
+    tenant_ctx: TenantContext = Depends(get_tenant_context),
+):
+    orchestrator = get_orchestrator()
+    if not orchestrator:
+        raise HTTPException(status_code=500, detail="Orchestrator not initialized")
+    await _assert_resume_allowed(orchestrator, project_id, require_stopped=True)
+    return await _delete_run_locked(project_id, run_id, tenant_ctx)
+
+
+async def _delete_run_locked(
     project_id: str,
     run_id: str,
     tenant_ctx: TenantContext = Depends(get_tenant_context),
@@ -243,5 +284,9 @@ async def delete_run(
         return {"status": "deleted", "run_id": run_id}
     except HTTPException:
         raise
+    except TenantProjectLimitError as exc:
+        raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
+    except TerminalTransitionConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

@@ -1,4 +1,6 @@
 import { entityShortDescription } from '../../utils/entity_descriptions'
+import { maskBrand } from '../../utils/brand'
+import { useTranslation } from '../../localization/useTranslation'
 
 export default function McpDiscoveredToolsPanel({
   discoveredTools,
@@ -9,6 +11,7 @@ export default function McpDiscoveredToolsPanel({
   importSaving,
   discovering,
 }) {
+  const t = useTranslation()
   if (!discovering && (!discoveredTools || discoveredTools.length === 0)) {
     return null
   }
@@ -20,47 +23,47 @@ export default function McpDiscoveredToolsPanel({
           type="button"
           onClick={onImport}
           disabled={importSaving || discovering || !discoveredTools?.length}
-          className="px-3 py-1.5 text-xs bg-blue-600 hover:bg-blue-500 rounded disabled:opacity-50"
+          className="px-3 py-1.5 text-xs bg-action text-action-fg hover:bg-action-hover rounded disabled:opacity-50"
         >
-          {importSaving ? 'Importing...' : 'Import Selected'}
+          {importSaving ? t('adminUi.importing') : t('adminUi.importSelected')}
         </button>
         {discovering && (
-          <span className="text-xs text-slate-400">Discovering tools…</span>
+          <span className="text-xs text-ash">{t('adminUi.discoveringTools')}</span>
         )}
       </div>
 
       {discoveredTools?.length > 0 && (
-        <div className="border border-slate-700 rounded">
+        <div className="border border-hairline rounded">
           <table className="w-full text-xs">
             <thead>
-              <tr className="text-slate-400 border-b border-slate-700">
+              <tr className="text-ash border-b border-hairline">
                 <th className="px-3 py-2 text-left">
                   <button
                     type="button"
                     onClick={onToggleAllDiscovered}
                     className="underline-offset-2 hover:underline"
-                    title="Click to select or deselect all"
+                    title={t('adminUi.clickToSelectOrDeselectAll')}
                   >
-                    Use
+                    {t('adminUi.use')}
                   </button>
                 </th>
-                <th className="px-3 py-2 text-left">Tool</th>
-                <th className="px-3 py-2 text-left">Description</th>
+                <th className="px-3 py-2 text-left">{t('adminUi.tool')}</th>
+                <th className="px-3 py-2 text-left">{t('adminUi.description')}</th>
               </tr>
             </thead>
             <tbody>
               {discoveredTools.map((t, idx) => (
-                <tr key={t.name} className="border-b border-slate-700/50">
+                <tr key={t.name} className="border-b border-hairline">
                   <td className="px-3 py-2">
                     <input
                       type="checkbox"
                       checked={!!selectedDiscovered[t.name]}
                       onChange={e => onDiscoveredCheckChange(idx, e.target.checked, e.nativeEvent.shiftKey)}
-                      className="accent-blue-500"
+                      className="accent-ink"
                     />
                   </td>
-                  <td className="px-3 py-2 font-mono">{t.name}</td>
-                  <td className="px-3 py-2 text-slate-400">{entityShortDescription(t) || '—'}</td>
+                  <td className="px-3 py-2 font-mono">{maskBrand(t.name)}</td>
+                  <td className="px-3 py-2 text-ash">{maskBrand(entityShortDescription(t)) || '—'}</td>
                 </tr>
               ))}
             </tbody>

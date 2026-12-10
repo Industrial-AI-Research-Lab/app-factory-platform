@@ -1,3 +1,5 @@
+import { useLocaleFormat } from '../../localization/useLocaleFormat'
+import { useTranslation } from '../../localization/useTranslation'
 /**
  * SystemMessage Component
  * 
@@ -5,62 +7,74 @@
  */
 
 import { Info, CheckCircle, XCircle, AlertTriangle, Play, CheckCheck } from 'lucide-react'
+import { maskBrand } from '../../utils/brand'
 
 const SUBTYPE_CONFIG = {
   phase_started: {
     icon: Play,
-    bgClass: 'bg-blue-900/20 border-blue-700/30',
-    iconClass: 'text-blue-400',
-    textClass: 'text-blue-300'
+    bgClass: 'bg-info-soft border-info-line',
+    iconClass: 'text-info',
+    textClass: 'text-info'
   },
   phase_completed: {
     icon: CheckCheck,
-    bgClass: 'bg-green-900/20 border-green-700/30',
-    iconClass: 'text-green-400',
-    textClass: 'text-green-300'
+    bgClass: 'bg-success-soft border-success-line',
+    iconClass: 'text-success',
+    textClass: 'text-success'
   },
-  approval_result: {
+  approved: {
     icon: CheckCircle,
-    bgClass: 'bg-emerald-900/20 border-emerald-700/30',
-    iconClass: 'text-emerald-400',
-    textClass: 'text-emerald-300'
+    bgClass: 'bg-success-soft border-success-line',
+    iconClass: 'text-success',
+    textClass: 'text-success'
+  },
+  rejected: {
+    icon: XCircle,
+    bgClass: 'bg-danger-soft border-danger-line',
+    iconClass: 'text-danger',
+    textClass: 'text-danger'
   },
   error: {
     icon: AlertTriangle,
-    bgClass: 'bg-red-900/20 border-red-700/30',
-    iconClass: 'text-red-400',
-    textClass: 'text-red-300'
+    bgClass: 'bg-danger-soft border-danger-line',
+    iconClass: 'text-danger',
+    textClass: 'text-danger'
   },
   param_degraded: {
     icon: AlertTriangle,
-    bgClass: 'bg-amber-900/20 border-amber-700/30',
-    iconClass: 'text-amber-400',
-    textClass: 'text-amber-300'
+    bgClass: 'bg-warning-soft border-warning-line',
+    iconClass: 'text-warning',
+    textClass: 'text-warning'
   },
   default: {
     icon: Info,
-    bgClass: 'bg-slate-800/50 border-slate-700/30',
-    iconClass: 'text-slate-400',
-    textClass: 'text-slate-300'
+    bgClass: 'bg-paper border-hairline',
+    iconClass: 'text-ash',
+    textClass: 'text-graphite'
   }
 }
 
 export default function SystemMessage({ message }) {
-  const config = SUBTYPE_CONFIG[message.subtype] || SUBTYPE_CONFIG.default
+  const { formatDate } = useLocaleFormat()
+  const t = useTranslation()
+  const subtype = message.subtype === 'approval_result'
+    ? (['approved', 'rejected'].includes(message.data?.result) ? message.data.result : 'default')
+    : message.subtype
+  const config = SUBTYPE_CONFIG[subtype] || SUBTYPE_CONFIG.default
   const Icon = config.icon
-
+  
   const timestamp = message.created_at
-    ? new Date(message.created_at).toLocaleTimeString()
+    ? formatDate(message.created_at, { timeStyle: 'medium' })
     : null
 
   const data = message.data
   const detailText = data == null
     ? null
     : typeof data === 'string'
-      ? data
-      : (data.detail || data.error || JSON.stringify(data, null, 2))
+      ? maskBrand(data)
+      : maskBrand(data.detail || data.error || JSON.stringify(data, null, 2))
   const detailMeta = data && typeof data === 'object'
-    ? [data.error_type, data.node_id].filter(Boolean).join(' · ')
+    ? maskBrand([data.error_type, data.node_id].filter(Boolean).join(' · '))
     : null
 
   return (
@@ -69,21 +83,21 @@ export default function SystemMessage({ message }) {
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2">
           <span className={`text-sm ${config.textClass}`}>
-            {message.content}
+            {maskBrand(message.content)}
           </span>
           {timestamp && (
-            <span className="text-xs text-slate-500">{timestamp}</span>
+            <span className="text-xs text-ash">{timestamp}</span>
           )}
         </div>
         {message.subtype === 'error' && detailText && (
           <details className="mt-2">
-            <summary className="text-xs text-slate-500 cursor-pointer hover:text-slate-400">
-              Details
+            <summary className="text-xs text-ash cursor-pointer hover:text-ink">
+              {t('projects.tabs.details')}
             </summary>
             {detailMeta && (
-              <div className="mt-1 text-xs text-slate-500">{detailMeta}</div>
+              <div className="mt-1 text-xs text-ash">{detailMeta}</div>
             )}
-            <pre className="mt-1 text-xs text-red-300 bg-red-950/50 p-2 rounded overflow-auto max-h-32 whitespace-pre-wrap break-words">
+            <pre className="mt-1 text-xs text-danger bg-danger-soft p-2 rounded overflow-auto max-h-32 whitespace-pre-wrap break-words">
               {detailText}
             </pre>
           </details>

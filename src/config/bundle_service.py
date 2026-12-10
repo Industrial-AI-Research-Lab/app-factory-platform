@@ -37,18 +37,20 @@ from config.configuration_reference_validation import (
     validate_agent_configuration_references,
 )
 from schemas.configuration_schemas import (
+    AUTH_SECRET_FIELDS,
     A2AServerConfigurationCreate,
     AgentConfigurationCreate,
     RunConfigurationCreate,
     ToolConfigurationCreate,
     WorkflowDefinitionCreate,
+    reject_auth_env_references,
 )
 from llm.agent_model_params import (
     AgentModelParamsValidationError,
     ModelConfigResolutionError,
     materialize_agent_model_params,
-    validate_agent_model_params,
 )
+from llm.effective_agent_model_validation import validate_agent_model_params_for_save
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +65,7 @@ KINDS = ("agents", "workflows", "tools", "run_configurations", "a2a_servers")
 A2A_KIND = "a2a_servers"
 # Inline auth secrets are masked (not dropped) on export: a shareable bundle must never
 # carry a real credential, but replacing it with an all-asterisk placeholder keeps the
-# auth shape valid so the bundle still imports — the import then warns the user to put
-# the real secret back (or set the matching *_env). The *_env references are kept as-is.
-_A2A_SECRET_AUTH_FIELDS = ("token", "client_secret", "refresh_token")
-_A2A_AUTH_ENV_FIELDS = ("token_env", "client_secret_env", "refresh_token_env")
+# auth shape valid so a bundle can reuse a secret already saved on the target server.
 _A2A_SECRET_PLACEHOLDER = "*" * 40
 
 
@@ -81,6 +80,17 @@ def _is_a2a_secret_placeholder(value: Any) -> bool:
 AUDIT_FIELDS = frozenset({"created_at", "created_by", "updated_at", "updated_by"})
 INTERNAL_FIELDS = AUDIT_FIELDS
 DIFF_IGNORE_FIELDS = INTERNAL_FIELDS | frozenset({"_id", "tenant_id"})
+_BUILTIN_IMMUTABLE_SCHEMA_DETAIL = (
+    "Built-in tool name and parameter schema are bound to code and cannot be changed"
+)
+
+
+def _reject_builtin_schema_drift(existing: dict, raw: dict) -> Optional[str]:
+    from config.tool_configuration_schema import incoming_builtin_parameters_drift
+
+    if incoming_builtin_parameters_drift(existing, raw):
+        return _BUILTIN_IMMUTABLE_SCHEMA_DETAIL
+    return None
 
 
 def _normalize_configuration_identity_on_import(
@@ -244,7 +254,7 @@ def _export_a2a_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
     auth = out.get("auth")
     if isinstance(auth, dict):
         out["auth"] = {
-            k: (_A2A_SECRET_PLACEHOLDER if k in _A2A_SECRET_AUTH_FIELDS and v else v)
+            k: (_A2A_SECRET_PLACEHOLDER if k in AUTH_SECRET_FIELDS and v else v)
             for k, v in auth.items()
         }
     return out
@@ -293,6 +303,8 @@ async def dry_run_import(
     storage,
     bundle: Dict[str, Any],
     target_tenant_id: str,
+    *,
+    writer_is_root: bool = False,
 ) -> Dict[str, Any]:
     """Validate bundle and compute per-item action without writes."""
     await _validate_target_tenant(storage, target_tenant_id)
@@ -313,6 +325,7 @@ async def dry_run_import(
                 seen_ids,
                 bundle_id_maps,
                 known_wire_names=known_wire_names,
+                writer_is_root=writer_is_root,
             )
             for raw in raw_items[kind]
         ]
@@ -329,6 +342,8 @@ async def apply_import(
     bundle: Dict[str, Any],
     target_tenant_id: str,
     actor_id: str,
+    *,
+    writer_is_root: bool = False,
 ) -> Dict[str, Any]:
     """Validate bundle and apply per-item with partial-failure tolerance."""
     await _validate_target_tenant(storage, target_tenant_id)
@@ -350,6 +365,7 @@ async def apply_import(
                 seen_ids,
                 bundle_id_maps,
                 known_wire_names=known_wire_names,
+                writer_is_root=writer_is_root,
             )
             action = evaluation.get("action")
             if action in ("error", "skip"):
@@ -428,6 +444,7 @@ async def _evaluate_item(
     bundle_id_maps: Dict[str, set[str]],
     *,
     known_wire_names: frozenset[str] | None = None,
+    writer_is_root: bool = False,
 ) -> Dict[str, Any]:
     """Validate single item, compute target id, keep refs verbatim, compute action."""
     if not isinstance(raw, dict):
@@ -455,42 +472,84 @@ async def _evaluate_item(
         )
         return result
 
+    write_tenant_id = target_tenant_id
+    if kind == "tools":
+        if not writer_is_root:
+            result["action"] = "error"
+            result["error"] = "Built-in tools are managed by root"
+            return result
+        write_tenant_id = SYSTEM_TENANT_ID
+        result["target_tenant_id"] = SYSTEM_TENANT_ID
+
     try:
         _validate_schema(kind, raw)
     except ValidationError as exc:
         result["action"] = "error"
-        result["error"] = f"schema validation failed: {exc.errors()[:3]}"
+        errors = exc.errors(include_input=kind != A2A_KIND, include_context=kind != A2A_KIND)
+        result["error"] = f"schema validation failed: {errors[:3]}"
         return result
     except BundleError as exc:
         result["action"] = "error"
         result["error"] = str(exc)
         return result
 
-    target_id = await _compute_target_id(storage, kind, bare_id, target_tenant_id)
+    target_id = await _compute_target_id(
+        storage, kind, bare_id, write_tenant_id, name=configuration_identity_name(raw)
+    )
     result["target_id"] = target_id
 
-    existing = await _get_existing(storage, kind, target_id, tenant_id=target_tenant_id)
+    existing = await _get_existing(storage, kind, target_id, tenant_id=write_tenant_id)
+    if kind == "tools":
+        # Save keys on (__system__, name). A UUID bare_id that is not the wire
+        # name would otherwise mint a new id, skip schema checks, then overwrite
+        # the catalog row on upsert-by-name.
+        wire_name = str(raw.get("name") or "").strip()
+        if wire_name:
+            find_by_name = _find_by_name_fn(storage, kind)
+            if find_by_name is not None:
+                by_name = await find_by_name(write_tenant_id, wire_name)
+                if isinstance(by_name, dict) and str(by_name.get("_id") or "").strip():
+                    target_id = str(by_name["_id"])
+                    result["target_id"] = target_id
+                    existing = by_name
+
     if existing is not None:
         existing_tenant = existing.get("tenant_id")
-        if existing_tenant not in (target_tenant_id, None):
+        if existing_tenant not in (write_tenant_id, None):
             result["action"] = "error"
             result["error"] = (
                 f"_id collision: existing doc belongs to tenant "
                 f"'{existing_tenant}', refusing cross-tenant overwrite"
             )
             return result
+        if kind == "tools":
+            schema_err = _reject_builtin_schema_drift(existing, raw)
+            if schema_err is not None:
+                result["action"] = "error"
+                result["error"] = schema_err
+                return result
+            incoming_name = raw.get("name")
+            if incoming_name is not None and incoming_name != existing.get("name"):
+                result["action"] = "error"
+                result["error"] = _BUILTIN_IMMUTABLE_SCHEMA_DETAIL
+                return result
 
     resolved = dict(raw)
     resolved["_id"] = target_id
     resolved.pop("id", None)
-    resolved["tenant_id"] = target_tenant_id
+    resolved["tenant_id"] = write_tenant_id
     for field in INTERNAL_FIELDS:
         resolved.pop(field, None)
+    if kind == "tools":
+        from config.tool_configuration_schema import normalize_tool_schema_for_storage
+
+        normalize_tool_schema_for_storage(resolved)
 
     if kind == "agents":
         resolved = materialize_agent_model_params(resolved)
         try:
-            await validate_agent_model_params(
+            await validate_agent_model_params_for_save(
+                tenant_id=write_tenant_id,
                 model=resolved["model"],
                 temperature=resolved["temperature"],
                 reasoning_effort=resolved["reasoning_effort"],
@@ -513,6 +572,24 @@ async def _evaluate_item(
             return result
         _normalize_configuration_identity_on_import(resolved, bare_id)
         _normalize_agent_mcp_refs_on_import(resolved, target_tenant_id)
+        try:
+            from tools.agent_allowed_tools import (
+                refresh_and_canonicalize_agent_allow_lists,
+            )
+
+            resolved = await refresh_and_canonicalize_agent_allow_lists(
+                storage,
+                resolved,
+                updates={
+                    "allowed_tools": list(resolved.get("allowed_tools") or []),
+                    "allowed_mcp_tools": list(resolved.get("allowed_mcp_tools") or []),
+                },
+                storage_id=str(target_id),
+            )
+        except ValueError as exc:
+            result["action"] = "error"
+            result["error"] = str(exc)
+            return result
         try:
             tenant_ids = await known_tenant_ids_from_storage(storage)
             validate_agent_configuration_references(
@@ -616,7 +693,7 @@ def _sanitize_a2a_doc_for_diff(doc: Dict[str, Any]) -> Dict[str, Any]:
     auth = out.get("auth")
     if isinstance(auth, dict):
         out["auth"] = {
-            k: (_A2A_SECRET_PLACEHOLDER if k in _A2A_SECRET_AUTH_FIELDS and v else v)
+            k: (_A2A_SECRET_PLACEHOLDER if k in AUTH_SECRET_FIELDS and v else v)
             for k, v in auth.items()
         }
     return out
@@ -638,7 +715,7 @@ def _restore_a2a_secrets_from_existing(
     existing_auth = existing.get("auth")
     if not isinstance(incoming_auth, dict) or not isinstance(existing_auth, dict):
         return
-    for field in _A2A_SECRET_AUTH_FIELDS:
+    for field in AUTH_SECRET_FIELDS:
         if _is_a2a_secret_placeholder(incoming_auth.get(field)) and existing_auth.get(field):
             incoming_auth[field] = existing_auth[field]
 
@@ -670,10 +747,10 @@ def _validate_schema(kind: str, raw: Dict[str, Any]) -> None:
         return
 
     if kind == A2A_KIND:
-        # _id (the portable name) and any lingering card-cache keys are not Create
-        # fields; validate the actual server config (name/endpoint/auth/...). The
-        # A2AAuthConfig validator rejects auth that lost its only secret on export
-        # (no inline secret, no *_env) — a clear per-item error beats a silent import.
+        try:
+            reject_auth_env_references(payload.get("auth"))
+        except ValueError as exc:
+            raise BundleError(str(exc)) from exc
         a2a_payload = {
             k: v for k, v in payload.items()
             if k not in ("_id", "id") and not _is_a2a_runtime_cache_field(k)
@@ -779,18 +856,23 @@ async def _list_tenant_docs(
             if d.get("tenant_id") == tenant_id
         ]
     if kind == "workflows":
-        docs = await storage.get_workflow_definitions(tenant_id=None)
+        docs = await storage.get_workflow_definitions()
         return [
             d for d in (_to_dict(doc) for doc in docs)
             if d.get("tenant_id") == tenant_id
         ]
     if kind == "tools":
+        # Built-ins live only in __system__. Tenant leftovers must not export:
+        # root apply redirects tools there and would overwrite the shared catalog.
+        if tenant_id != SYSTEM_TENANT_ID:
+            return []
         docs = await storage.get_tool_configurations(
             enabled_only=False, tenant_id=None,
         )
         return [
             d for d in (_to_dict(doc) for doc in docs)
-            if d.get("tenant_id") == tenant_id and d.get("source") != "mcp_server"
+            if d.get("tenant_id") == SYSTEM_TENANT_ID
+            and d.get("source") != "mcp_server"
         ]
     if kind == "run_configurations":
         if hasattr(storage, "get_run_configurations"):
@@ -919,22 +1001,15 @@ def _bundle_format_warnings(kind: str, raw: Dict[str, Any]) -> List[str]:
     if kind == A2A_KIND:
         auth = raw.get("auth")
         if isinstance(auth, dict):
-            env_refs = [auth.get(f) for f in _A2A_AUTH_ENV_FIELDS if auth.get(f)]
-            if env_refs:
-                warnings.append(
-                    f"auth reads backend env var(s) {env_refs}; ensure they are set on "
-                    f"the target backend or the server cannot authenticate"
-                )
             placeholder_fields = [
-                f for f in _A2A_SECRET_AUTH_FIELDS
+                f for f in AUTH_SECRET_FIELDS
                 if _is_a2a_secret_placeholder(auth.get(f))
             ]
             if placeholder_fields:
                 warnings.append(
                     f"auth secret placeholder(s) {placeholder_fields} were imported as-is "
                     f"(masked on export); replace with the real value on this tenant's A2A "
-                    f"server, or set the matching *_env, before use — the server cannot "
-                    f"authenticate with the placeholder"
+                    f"server before use"
                 )
 
     return warnings
@@ -1044,6 +1119,7 @@ async def _compute_target_id(
     kind: str,
     bare_id: str,
     target_tenant_id: str,
+    name: str | None = None,
 ) -> str:
     """Resolve existing storage ``_id`` for bundle import, or bare wire for mint-on-save."""
     target = str(target_tenant_id or "").strip()
@@ -1057,6 +1133,11 @@ async def _compute_target_id(
         if isinstance(existing, dict) and str(existing.get("_id") or "").strip():
             return str(existing["_id"])
         return str(uuid.uuid4())
+
+    if kind == "run_configurations":
+        existing = await _find_tenant_run_configuration(storage, target, wire, name)
+        if existing is not None:
+            return str(existing["_id"])
 
     find_by_name = _find_by_name_fn(storage, kind)
     existing_by_name = await find_by_name(target, wire) if find_by_name else None
@@ -1082,6 +1163,19 @@ async def _compute_target_id(
     )
 
 
+async def _find_tenant_run_configuration(
+    storage, tenant_id: str, wire: str, name: str | None
+) -> Optional[Dict[str, Any]]:
+    """Same tenant, then same ``_id``, else same name: an insert stores a UUID,
+    so the bundle's slug id is gone and only the name can find it again."""
+    docs = await _list_tenant_docs(storage, "run_configurations", tenant_id)
+    by_id = next((d for d in docs if d.get("_id") == wire), None)
+    if by_id is not None:
+        return by_id
+    needle = name or wire
+    return next((d for d in docs if configuration_identity_name(d) == needle), None)
+
+
 def _find_by_name_fn(storage, kind: str):
     if kind == "agents":
         return getattr(storage, "find_agent_configuration_by_name", None)
@@ -1089,6 +1183,11 @@ def _find_by_name_fn(storage, kind: str):
         return getattr(storage, "find_workflow_definition_by_name", None)
     if kind == "tools":
         return getattr(storage, "find_tool_configuration_by_name", None)
+    if kind == "run_configurations":
+        store = getattr(storage, "run_config_store", None)
+        if store is not None and hasattr(store, "find_config_by_name"):
+            return store.find_config_by_name
+        return getattr(storage, "find_run_configuration_by_name", None)
     return None
 
 

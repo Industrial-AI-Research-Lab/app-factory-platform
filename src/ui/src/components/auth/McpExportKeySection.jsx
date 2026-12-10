@@ -1,17 +1,15 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Copy, Plus, Trash2, X } from 'lucide-react'
-import { apiFetch } from '../../utils_api'
-
-function formatWhen(iso) {
-  if (!iso) return '—'
-  try {
-    return new Date(iso).toLocaleString()
-  } catch {
-    return String(iso)
-  }
-}
+import { apiFetch, readApiError } from '../../utils_api'
+import { maskBrand } from '../../utils/brand'
+import { useTranslation } from '../../localization/useTranslation'
+import { useLocaleFormat } from '../../localization/useLocaleFormat'
+import { useErrorMessage } from '../../localization/useErrorMessage'
 
 export default function McpExportKeySection({ tenantId }) {
+  const t = useTranslation()
+  const { formatDate } = useLocaleFormat()
+  const errorMessage = useErrorMessage()
   const [keys, setKeys] = useState([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
@@ -31,18 +29,17 @@ export default function McpExportKeySection({ tenantId }) {
     try {
       const res = await apiFetch(`/tenants/${tenantId}/mcp-export-keys`)
       if (!res.ok) {
-        const e = await res.json().catch(() => ({}))
-        throw new Error(e.detail || 'Failed to load export keys')
+        throw await readApiError(res)
       }
       const data = await res.json()
       setKeys(Array.isArray(data) ? data : [])
     } catch (err) {
-      setError(err.message || 'Failed to load export keys')
+      setError(errorMessage(err, 'adminUi.exportKeysLoadFailed'))
       setKeys([])
     } finally {
       setLoading(false)
     }
-  }, [tenantId])
+  }, [tenantId, errorMessage])
 
   useEffect(() => {
     fetchKeys()
@@ -52,7 +49,7 @@ export default function McpExportKeySection({ tenantId }) {
     if (!tenantId) return
     const name = (newName || 'mcp-export').trim() || 'mcp-export'
     if (keys.some(k => (k.name || '').trim().toLowerCase() === name.toLowerCase())) {
-      alert(`Key name "${name}" already exists`)
+      alert(t('adminUi.exportKeyExists', { name: maskBrand(name) }))
       return
     }
     setCreating(true)
@@ -64,31 +61,29 @@ export default function McpExportKeySection({ tenantId }) {
         body: JSON.stringify({ name }),
       })
       if (!res.ok) {
-        const e = await res.json().catch(() => ({}))
-        throw new Error(e.detail || 'Failed to create export key')
+        throw await readApiError(res)
       }
       const data = await res.json()
       setCreatedKey(data.api_key || '')
       setCopyDone(false)
       await fetchKeys()
     } catch (err) {
-      alert(`Create failed: ${err.message}`)
+      alert(errorMessage(err, 'adminUi.exportKeyCreateFailed'))
     } finally {
       setCreating(false)
     }
   }
 
   const revokeKey = async (row) => {
-    if (!confirm(`Revoke export key "${row.name}" (${row.id})?`)) return
+    if (!confirm(t('adminUi.exportKeyRevokeConfirm', { name: maskBrand(row.name), id: row.id }))) return
     try {
       const res = await apiFetch(`/tenants/${tenantId}/mcp-export-keys/${row.id}`, { method: 'DELETE' })
       if (!res.ok && res.status !== 204) {
-        const e = await res.json().catch(() => ({}))
-        throw new Error(e.detail || 'Failed to revoke key')
+        throw await readApiError(res)
       }
       await fetchKeys()
     } catch (err) {
-      alert(`Revoke failed: ${err.message}`)
+      alert(errorMessage(err, 'adminUi.exportKeyRevokeFailed'))
     }
   }
 
@@ -99,7 +94,7 @@ export default function McpExportKeySection({ tenantId }) {
       setCopyDone(true)
       setTimeout(() => setCopyDone(false), 2000)
     } catch {
-      alert('Copy failed — select and copy the key manually')
+      alert(t('adminUi.exportKeyCopyFailed'))
     }
   }
 
@@ -109,24 +104,24 @@ export default function McpExportKeySection({ tenantId }) {
   }
 
   return (
-    <div className="mt-6 pt-4 border-t border-slate-600">
-      <h3 className="text-sm font-semibold text-slate-200 mb-1">MCP export keys</h3>
-      <p className="text-xs text-slate-400 mb-3">
-        Tenant keys for read-only HTTP MCP export in Cursor (tenant admin). Each key is shown once on create.
+    <div className="mt-6 pt-4 border-t border-hairline">
+      <h3 className="text-sm font-semibold text-ink mb-1">{t('adminUi.exportKeys')}</h3>
+      <p className="text-xs text-ash mb-3">
+        {t('adminUi.exportKeysHelp')}
       </p>
 
       {error && (
-        <div className="text-xs text-red-300 mb-2">{error}</div>
+        <div className="text-xs text-danger mb-2">{maskBrand(error)}</div>
       )}
 
       <div className="flex flex-wrap items-end gap-2 mb-3">
         <label className="block flex-1 min-w-[140px]">
-          <span className="text-xs text-slate-400">Key name</span>
+          <span className="text-xs text-ash">{t('adminUi.exportKeyName')}</span>
           <input
             type="text"
             value={newName}
             onChange={e => setNewName(e.target.value)}
-            className="w-full bg-slate-700 border border-slate-600 rounded px-2 py-1.5 text-sm mt-1"
+            className="w-full bg-paper border border-hairline rounded px-2 py-1.5 text-sm mt-1"
             disabled={creating}
           />
         </label>
@@ -134,46 +129,46 @@ export default function McpExportKeySection({ tenantId }) {
           type="button"
           onClick={createKey}
           disabled={creating || loading}
-          className="px-3 py-1.5 text-xs bg-blue-600 hover:bg-blue-500 rounded flex items-center gap-1 disabled:opacity-50"
+          className="px-3 py-1.5 text-xs bg-action text-action-fg hover:bg-action-hover rounded flex items-center gap-1 disabled:opacity-50"
         >
           <Plus className="w-3.5 h-3.5" />
-          {creating ? 'Creating...' : 'New key'}
+          {creating ? t('adminUi.creating') : t('adminUi.exportKeyNew')}
         </button>
       </div>
 
-      {loading && <div className="text-xs text-slate-400">Loading...</div>}
+      {loading && <div className="text-xs text-ash">{t('adminUi.loading')}</div>}
 
       {!loading && keys.length === 0 && (
-        <div className="text-xs text-slate-500">No export keys yet.</div>
+        <div className="text-xs text-ash">{t('adminUi.exportKeyEmpty')}</div>
       )}
 
       {!loading && keys.length > 0 && (
         <div className="overflow-x-auto">
           <table className="w-full text-xs">
             <thead>
-              <tr className="text-slate-400 text-left border-b border-slate-600">
-                <th className="py-2 pr-2">Name</th>
-                <th className="py-2 pr-2">ID</th>
-                <th className="py-2 pr-2">Created</th>
-                <th className="py-2 pr-2">Last used</th>
-                <th className="py-2 pr-2">Enabled</th>
-                <th className="py-2 text-right">Actions</th>
+              <tr className="text-ash text-left border-b border-hairline">
+                <th className="py-2 pr-2">{t('adminUi.a2AConfigurations.name')}</th>
+                <th className="py-2 pr-2">{t('adminUi.identifier')}</th>
+                <th className="py-2 pr-2">{t('adminUi.exportKeyCreatedAt')}</th>
+                <th className="py-2 pr-2">{t('adminUi.exportKeyLastUsed')}</th>
+                <th className="py-2 pr-2">{t('adminUi.enabled')}</th>
+                <th className="py-2 text-right">{t('adminUi.actions')}</th>
               </tr>
             </thead>
             <tbody>
               {keys.map(row => (
-                <tr key={row.id} className="border-b border-slate-700/50">
-                  <td className="py-2 pr-2">{row.name}</td>
-                  <td className="py-2 pr-2 font-mono text-slate-300">{row.id}</td>
-                  <td className="py-2 pr-2 whitespace-nowrap">{formatWhen(row.created_at)}</td>
-                  <td className="py-2 pr-2 whitespace-nowrap">{formatWhen(row.last_used_at)}</td>
-                  <td className="py-2 pr-2">{row.enabled ? 'yes' : 'no'}</td>
+                <tr key={row.id} className="border-b border-hairline">
+                  <td className="py-2 pr-2">{maskBrand(row.name)}</td>
+                  <td className="py-2 pr-2 font-mono text-graphite">{row.id}</td>
+                  <td className="py-2 pr-2 whitespace-nowrap">{formatDate(row.created_at) || '—'}</td>
+                  <td className="py-2 pr-2 whitespace-nowrap">{formatDate(row.last_used_at) || '—'}</td>
+                  <td className="py-2 pr-2">{row.enabled ? t('adminUi.yes') : t('adminUi.no')}</td>
                   <td className="py-2 text-right">
                     <button
                       type="button"
                       onClick={() => revokeKey(row)}
-                      className="px-2 py-1 text-red-400 hover:text-red-300"
-                      title="Revoke key"
+                      className="px-2 py-1 text-danger hover:text-danger/80"
+                      title={t('adminUi.exportKeyRevoke')}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -186,35 +181,35 @@ export default function McpExportKeySection({ tenantId }) {
       )}
 
       {createdKey && (
-        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50">
-          <div className="bg-slate-800 border border-slate-700 rounded-lg w-full max-w-lg p-6 mx-4">
+        <div className="fixed inset-0 bg-scrim/20 flex items-center justify-center z-50">
+          <div className="bg-paper border border-hairline rounded-lg w-full max-w-lg p-6 mx-4">
             <div className="flex items-center justify-between mb-3">
-              <h2 className="text-lg font-semibold">Export key created</h2>
-              <button type="button" onClick={closeCreatedModal} aria-label="Close">
-                <X className="w-5 h-5 text-slate-400 hover:text-white" />
+              <h2 className="text-lg font-semibold">{t('adminUi.exportKeyCreated')}</h2>
+              <button type="button" onClick={closeCreatedModal} aria-label={t('adminUi.close')}>
+                <X className="w-5 h-5 text-ash hover:text-ink" />
               </button>
             </div>
-            <p className="text-sm text-red-300 mb-3">
-              Copy this key now. You will not be able to see it again.
+            <p className="text-sm text-danger mb-3">
+              {t('adminUi.exportKeyCopyNow')}
             </p>
-            <pre className="bg-slate-900 border border-slate-600 rounded p-3 text-xs font-mono break-all text-slate-200 mb-4 max-h-32 overflow-auto">
+            <pre className="bg-canvas border border-hairline rounded p-3 text-xs font-mono break-all text-ink mb-4 max-h-32 overflow-auto">
               {createdKey}
             </pre>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={copyCreatedKey}
-                className="px-4 py-2 text-xs bg-slate-700 hover:bg-slate-600 rounded flex items-center gap-1"
+                className="px-4 py-2 text-xs bg-paper border border-hairline hover:bg-mist-soft rounded flex items-center gap-1"
               >
                 <Copy className="w-3.5 h-3.5" />
-                {copyDone ? 'Copied' : 'Copy'}
+                {copyDone ? t('adminUi.exportKeyCopied') : t('adminUi.copy')}
               </button>
               <button
                 type="button"
                 onClick={closeCreatedModal}
-                className="px-4 py-2 text-xs bg-blue-600 hover:bg-blue-500 rounded"
+                className="px-4 py-2 text-xs bg-action text-action-fg hover:bg-action-hover rounded"
               >
-                Done
+                {t('adminUi.exportKeyDone')}
               </button>
             </div>
           </div>

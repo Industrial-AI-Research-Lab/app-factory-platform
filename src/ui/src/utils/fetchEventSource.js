@@ -1,3 +1,5 @@
+import { getValidAccessToken } from '../utils_api.js'
+
 /**
  * Fetch-based SSE client — replaces native EventSource to support
  * Authorization headers (Bearer token).
@@ -7,7 +9,6 @@
  *
  * Usage:
  *   const sse = createFetchEventSource(url, {
- *     headers: { Authorization: `Bearer ${token}` },
  *     onEvent: (eventType, data, lastEventId) => { ... },
  *     onError: (err) => { ... },
  *     onOpen: () => { ... },
@@ -46,8 +47,13 @@ function parseSSE(raw) {
   return events
 }
 
+async function signedInUserHeaders() {
+  const token = await getValidAccessToken({ throwOnTransientError: true })
+  return token ? { Authorization: `Bearer ${token}` } : {}
+}
+
 export function createFetchEventSource(url, {
-  headers = {},
+  headers = signedInUserHeaders,
   onEvent,
   onError,
   onOpen,
@@ -59,13 +65,18 @@ export function createFetchEventSource(url, {
   async function connect() {
     if (closed) return
 
-    const reqHeaders = { ...headers, Accept: 'text/event-stream' }
-    if (lastEventId) {
-      reqHeaders['Last-Event-ID'] = lastEventId
-    }
-
     try {
-      const response = await fetch(url, {
+      // Asked on every connect: a reconnect can come after the token the
+      // page opened with has expired.
+      const reqHeaders = {
+        ...(typeof headers === 'function' ? await headers() : headers),
+        Accept: 'text/event-stream',
+      }
+      if (lastEventId) {
+        reqHeaders['Last-Event-ID'] = lastEventId
+      }
+
+      const response = await fetch(typeof url === 'function' ? url() : url, {
         signal: abortController.signal,
         headers: reqHeaders,
       })
