@@ -100,6 +100,9 @@ async def get_run(
         run = await storage.get_run(run_id)
         if not run or run.get("project_id") != project_id or run.get("deleted_at"):
             raise HTTPException(status_code=404, detail="Run not found")
+        from api.services.spend_summary import spend_fields_for_run
+
+        run.update(await spend_fields_for_run(storage, run))
         return with_trace_link(run, public_jaeger_url())
     except HTTPException:
         raise

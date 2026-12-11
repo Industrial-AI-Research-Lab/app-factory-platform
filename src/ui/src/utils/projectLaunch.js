@@ -92,7 +92,7 @@ export function workflowItem(project, viewer, t) {
   }
 }
 
-export function runConfigOrModel(project, t) {
+export function runConfigOrModel(project, t, modelUnavailable = false) {
   if (project?.run_config_id) {
     // model_id is a vendor model id, never user-controlled free text — stays raw
     // (same rule eventFacets.js/eventEnrichment.js apply to it elsewhere).
@@ -101,7 +101,10 @@ export function runConfigOrModel(project, t) {
       value: maskBrand(project.run_config_name) || (t?.('projects.launch.deleted') ?? '(deleted)'),
     }
   }
-  if (project?.model_id) return { label: t?.('projects.model') ?? 'Model', value: project.model_id }
+  if (project?.model_id) return {
+    label: t?.('projects.model') ?? 'Model',
+    value: `${project.model_id}${modelUnavailable ? ` · ${t?.('models.unavailable') ?? 'Unavailable'}` : ''}`,
+  }
   return null
 }
 

@@ -1,18 +1,23 @@
 import { useEffect, useState, useRef, useMemo } from 'react'
+import { Trans } from 'react-i18next'
 import { RefreshCw, Search, Check, Clock, Zap, Play, AlertCircle, Brain } from 'lucide-react'
 import { apiFetch } from '../utils_api'
 import { maskBrand } from '../utils/brand'
 import { useModels } from '../hooks/useModels'
 import { useTranslation } from '../localization/useTranslation'
 import { useLocaleFormat } from '../localization/useLocaleFormat'
+import { formatModelPrice } from '../utils/modelPrice'
+import { modelReasoning } from '../components/inlineModelCatalog'
 
 export default function Settings() {
   const t = useTranslation()
-  const { formatDate, formatNumber } = useLocaleFormat()
+  const { locale, formatDate, formatNumber } = useLocaleFormat()
   // Models metadata state (stale / updated_at / rate-limit — берём из хука)
   const [refreshing, setRefreshing] = useState(false)
   const [rateLimited, setRateLimited] = useState(false)
   const [minutesUntilRefresh, setMinutesUntilRefresh] = useState(0)
+  const [refreshError, setRefreshError] = useState(null)
+  const [refreshSucceeded, setRefreshSucceeded] = useState(false)
 
   // Default model state
   const [defaultModel, setDefaultModel] = useState(null)
@@ -40,6 +45,7 @@ export default function Settings() {
     totalCount,
     updatedAt: modelsUpdatedAt,
     stale: modelsStale,
+    warnings: modelWarnings,
     maxPriceFilter,
   } = useModels({
     q: searchQuery,
@@ -121,17 +127,21 @@ export default function Settings() {
   const refreshModels = async () => {
     setRefreshing(true)
     setRateLimited(false)
+    setRefreshError(null)
+    setRefreshSucceeded(false)
     try {
       const res = await apiFetch('/settings/models/refresh', { method: 'POST' })
       const data = await res.json()
+      if (!res.ok) throw new Error(data.detail?.message || data.detail?.code || data.error || `HTTP ${res.status}`)
       if (data.rate_limited) {
         setRateLimited(true)
         setMinutesUntilRefresh(data.minutes_until_refresh || 0)
+      } else {
+        setRefreshSucceeded(true)
       }
-      // После refresh сбрасываем хук чтобы он перезапросил свежий кэш
       resetModels()
     } catch (err) {
-      console.error('Refresh failed:', err)
+      setRefreshError(err.message)
     } finally {
       setRefreshing(false)
     }
@@ -172,14 +182,11 @@ export default function Settings() {
   }, [models])
 
   const formatPrice = (model) => {
-    if (model.is_free) return { text: t('models.free'), isFree: true }
-    const input = model.input_price || 0
-    const output = model.output_price || 0
+    const isFree = model.input_price === 0 && model.output_price === 0
     return {
-      text: formatNumber(input, { style: 'currency', currency: 'USD' }) + ' / ' + formatNumber(output, { style: 'currency', currency: 'USD' }),
-      isFree: false,
-      input,
-      output
+      input: formatModelPrice(model.input_price, { locale, unknown: t('models.priceUnknown') }),
+      output: formatModelPrice(model.output_price, { locale, unknown: t('models.priceUnknown') }),
+      isFree,
     }
   }
 
@@ -219,6 +226,16 @@ export default function Settings() {
               {t('adminUi.rateLimitedCanRefreshAgainIn')} {formatNumber(minutesUntilRefresh)} {t('adminUi.minutesUnit')}
             </div>
           )}
+          {refreshError && <div role="alert" className="mb-4 text-sm text-danger">{maskBrand(refreshError)}</div>}
+          {refreshSucceeded && <div role="status" className="mb-4 text-sm text-success">{t('adminUi.modelCatalogUpdated')}</div>}
+          {modelWarnings.map(warning => (
+            <div key={warning.provider} role="status" className="mb-4 text-sm text-warning">
+              {t('adminUi.modelProviderStale', {
+                provider: maskBrand(warning.provider),
+                time: warning.last_success_at ? formatDate(warning.last_success_at) : t('models.priceUnknown'),
+              })}
+            </div>
+          ))}
 
           {/* Current Default Model */}
           {defaultModel && (
@@ -350,12 +367,15 @@ export default function Settings() {
                             : 'bg-canvas border-hairline hover:border-ink/20 text-ink'
                         }`}
                       >
-                        <div className="flex items-center justify-between">
-                          <div className="flex-1 min-w-0">
-                            <div className="flex items-center gap-2">
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                          <div className="w-full flex-1 min-w-0 sm:w-auto">
+                            <div className="flex flex-wrap items-center gap-2">
                               <span className="font-medium truncate">{maskBrand(model.name)}</span>
                               {model.is_reasoning && (
                                 <Brain className="w-4 h-4 text-violet flex-shrink-0" title={t('adminUi.reasoningModel')} />
+                              )}
+                              {modelReasoning(model) === null && (
+                                <span className="text-xs text-ash">{t('models.reasoning')}: {t('models.priceUnknown')}</span>
                               )}
                               {defaultModel === model.id && (
                                 <Check className="w-4 h-4 text-info flex-shrink-0" />
@@ -363,16 +383,19 @@ export default function Settings() {
                             </div>
                             <div className="text-xs text-ash truncate">{model.id}</div>
                           </div>
-                          <div className="flex items-center gap-3 text-xs text-ash flex-shrink-0 ml-2">
-                            {model.context_length && (
-                              <span>{formatNumber(model.context_length / 1000, { maximumFractionDigits: 0 })}{t('adminUi.contextThousands')}</span>
-                            )}
+                          <div className="flex flex-wrap items-center gap-3 text-xs text-ash flex-shrink-0 sm:ml-2">
+                            <span>{model.context_length
+                              ? `${formatNumber(model.context_length / 1000, { maximumFractionDigits: 0 })}${t('adminUi.contextThousands')}`
+                              : `${t('adminUi.context')}: ${t('models.priceUnknown')}`}</span>
                             {(() => {
                               const price = formatPrice(model)
                               return (
-                                <span className={price.isFree ? 'text-success' : ''} title={t('adminUi.inputOutputPer1mTokens')}>
-                                  {price.isFree && <Zap className="w-3 h-3 inline mr-0.5" />}
-                                  {price.text}
+                                <span className={`flex flex-col items-end ${price.isFree ? 'text-success' : ''}`} title={t('adminUi.inputOutputPer1mTokens')}>
+                                  <span className="flex items-center gap-1">
+                                    {price.isFree && <Zap className="w-3 h-3" />}
+                                    <Trans t={t} i18nKey="models.inputPrice" values={{ price: price.input }} components={{ amount: <span /> }} />
+                                  </span>
+                                  <Trans t={t} i18nKey="models.outputPrice" values={{ price: price.output }} components={{ amount: <span /> }} />
                                 </span>
                               )
                             })()}

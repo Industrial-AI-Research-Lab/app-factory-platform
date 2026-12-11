@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle} 
 import { Link } from 'react-router-dom'
 import { AlertTriangle, ArrowLeft, Copy, Plus, RefreshCw, Save, Search, Trash2, X } from 'lucide-react'
 import ModelPicker from '../components/ModelPicker'
+import { modelConfigUrl } from '../utils/modelConfigUrl'
 import { apiFetch, apiJson, readApiError } from '../utils_api'
 import { useTranslation } from '../localization/useTranslation'
 import { useErrorMessage } from '../localization/useErrorMessage'
@@ -21,11 +22,17 @@ import {
   entityShortDescription,
   SHORT_DESCRIPTION_MAX_LEN,
 } from '../utils/entity_descriptions'
+import {
+  buildRunConfigPutBody,
+  normalizeSpendLimitUsd,
+} from './runConfigurationsSpend'
 
-const modelConfigPath = (model) => String(model)
-  .split('/')
-  .map(encodeURIComponent)
-  .join('/')
+export {
+  buildRunConfigPutBody,
+  normalizeSpendLimitUsd,
+  spendLimitPutFields,
+  withSpendLimitPutFields,
+} from './runConfigurationsSpend'
 
 function emptyRunConfig() {
   return {
@@ -36,6 +43,7 @@ function emptyRunConfig() {
     long_description: '',
     is_default: false,
     approval_mode: '',
+    spend_limit_usd: null,
     models: {},
     agent_configs: {},
     _isNew: true,
@@ -43,12 +51,15 @@ function emptyRunConfig() {
 }
 
 function normalizeRunConfig(item) {
+  const spendLimitUsd = normalizeSpendLimitUsd(item?.spend_limit_usd)
   return {
     _id: item?._id || '',
     name: item?.name || '',
     ...entityDescriptionsForForm(item),
     is_default: !!item?.is_default,
     approval_mode: item?.approval_mode || '',
+    spend_limit_usd: spendLimitUsd,
+    _loaded_spend_limit_usd: spendLimitUsd,
     tenant_id: item?.tenant_id || null,
     models: item?.models || {},
     agent_configs: item?.agent_configs || {},
@@ -172,6 +183,7 @@ function AgentConfigCard({
   isUnknown = false,
   fallbackModel,
   agentModel,
+  tenantId,
 }) {
   const t = useTranslation()
   const errorMessage = useErrorMessage()
@@ -207,7 +219,7 @@ function AgentConfigCard({
     setModelConfigError('')
     if (!effectiveModel) return () => controller.abort()
 
-    apiJson('/settings/model-config/' + modelConfigPath(effectiveModel), { signal: controller.signal })
+    apiJson(modelConfigUrl(effectiveModel, tenantId), { signal: controller.signal })
       .then((nextConfig) => {
         if (!controller.signal.aborted) setModelConfig(nextConfig)
       })
@@ -216,7 +228,7 @@ function AgentConfigCard({
       })
 
     return () => controller.abort()
-  }, [effectiveModel])
+  }, [effectiveModel, tenantId])
 
   return (
     <div className={`border rounded-lg p-4 bg-canvas ${isUnknown ? 'border-warning-line' : 'border-hairline'}`}>
@@ -237,7 +249,7 @@ function AgentConfigCard({
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         <div>
           <span className="text-xs text-ash block mb-1">{t('workflowUi.runs.model')}</span>
-          <ModelPicker value={cfg?.model || ''} onChange={v => onUpdate('model', v)} />
+          <ModelPicker tenantId={tenantId} value={cfg?.model || ''} onChange={v => onUpdate('model', v)} />
           {!cfg?.model && effectiveModel && (
             <span className="text-xs text-ash">{t('workflowUi.runs.inheritedModel', { model: effectiveModel })}</span>
           )}
@@ -363,6 +375,7 @@ const AgentConfigsEditor = forwardRef(function AgentConfigsEditor({
   agentSuggestions,
   agentDefaults,
   fallbackModel,
+  tenantId,
 }, ref) {
   const t = useTranslation()
   const [mode, setMode] = useState('visual')
@@ -470,6 +483,7 @@ const AgentConfigsEditor = forwardRef(function AgentConfigsEditor({
           )}
           {existing.map(agentId => (
             <AgentConfigCard
+              tenantId={tenantId}
               key={agentId}
               agentId={agentId}
               cfg={value[agentId]}
@@ -521,6 +535,7 @@ export default function RunConfigurations() {
     [items, selectedId]
   )
   const isSystemConfig = selected?.tenant_id === '__system__'
+  const modelTenantId = isRoot ? (selected?.tenant_id || '__system__') : undefined
   const isTenantOverride =
     !!selected && !selected._isNew && selected.tenant_id && selected.tenant_id !== '__system__'
   const nameLocked =
@@ -639,23 +654,27 @@ export default function RunConfigurations() {
     }
 
     const descriptions = entityDescriptionsForSave(selected)
+    const spendLimitUsd = normalizeSpendLimitUsd(selected.spend_limit_usd)
     const createPayload = {
       name: configName,
       ...descriptions,
       is_default: !!selected.is_default,
       approval_mode: selected.approval_mode || null,
+      spend_limit_usd: spendLimitUsd,
       models: selected.models || {},
       agent_configs: cleanAgentConfigs,
     }
 
-    const updatePayload = {
+    const updatePayload = buildRunConfigPutBody({
       name: configName,
-      ...descriptions,
-      is_default: !!selected.is_default,
-      approval_mode: selected.approval_mode || null,
-      models: selected.models || {},
+      descriptions,
+      is_default: selected.is_default,
+      approval_mode: selected.approval_mode,
+      models: selected.models,
       agent_configs: cleanAgentConfigs,
-    }
+      spendLimitUsd,
+      loadedSpendLimitUsd: selected._loaded_spend_limit_usd,
+    })
 
     savingRef.current = true
     setSaving(true)
@@ -726,6 +745,7 @@ export default function RunConfigurations() {
       ...entityDescriptionsForForm(selected),
       is_default: false,
       approval_mode: selected.approval_mode || '',
+      spend_limit_usd: normalizeSpendLimitUsd(selected.spend_limit_usd),
       models: structuredClone(selected.models),
       agent_configs: structuredClone(selected.agent_configs),
       _isNew: true,
@@ -926,11 +946,28 @@ export default function RunConfigurations() {
                   </p>
                 </Field>
 
+                <Field label={t('workflowUi.runs.spendLimitUsd')}>
+                  <input
+                    type="number"
+                    step="any"
+                    value={selected.spend_limit_usd ?? ''}
+                    onChange={(e) => updateSelected({
+                      spend_limit_usd: e.target.value === '' ? null : Number(e.target.value),
+                    })}
+                    placeholder={t('workflowUi.runs.spendLimitNone')}
+                    className="w-full px-4 py-2.5 bg-paper border border-control-line rounded-lg text-ink"
+                  />
+                  <p className="text-xs text-ash mt-2">
+                    {t('workflowUi.runs.spendLimitHelp')}
+                  </p>
+                </Field>
+
                 <Field label={t('workflowUi.runs.fallbackModel')}>
                   <p className="text-xs text-ash mb-2">
                     {t('workflowUi.runs.fallbackHelp')}
                   </p>
                   <ModelPicker
+                    tenantId={modelTenantId}
                     value={selected.models?.agent_default || selected.models?.default || ''}
                     onChange={val => updateSelected({ models: { ...selected.models, default: val, agent_default: val } })}
                   />
@@ -942,6 +979,7 @@ export default function RunConfigurations() {
                     {t('workflowUi.runs.agentConfigsHelp')}
                   </p>
                   <AgentConfigsEditor
+                    tenantId={modelTenantId}
                     ref={agentConfigsEditorRef}
                     key={selected._id}
                     value={selected.agent_configs || {}}

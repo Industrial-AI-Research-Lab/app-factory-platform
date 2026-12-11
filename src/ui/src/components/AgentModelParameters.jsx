@@ -5,6 +5,7 @@ import { useTranslation } from '../localization/useTranslation.js'
 import { useLocaleFormat } from '../localization/useLocaleFormat.js'
 import { useErrorMessage } from '../localization/useErrorMessage.js'
 import { maskBrand } from '../utils/brand'
+import { modelConfigUrl } from '../utils/modelConfigUrl'
 import {
   getAgentModelChangeFields,
   getReasoningControlMode,
@@ -19,12 +20,7 @@ const Field = ({ label, children }) => (
   </label>
 )
 
-const modelConfigPath = (model) => String(model)
-  .split('/')
-  .map(encodeURIComponent)
-  .join('/')
-
-export default function AgentModelParameters({ agent, agentKey, onChange, onChangeMany }) {
+export default function AgentModelParameters({ agent, agentKey, onChange, onChangeMany, tenantId }) {
   const t = useTranslation()
   const { formatNumber } = useLocaleFormat()
   const errorMessage = useErrorMessage()
@@ -38,7 +34,7 @@ export default function AgentModelParameters({ agent, agentKey, onChange, onChan
     setRequestError(null)
     if (!agent.model) return () => controller.abort()
 
-    apiJson('/settings/model-config/' + modelConfigPath(agent.model), {
+    apiJson(modelConfigUrl(agent.model, tenantId), {
       signal: controller.signal,
     })
       .then((nextConfig) => {
@@ -50,7 +46,7 @@ export default function AgentModelParameters({ agent, agentKey, onChange, onChan
       })
 
     return () => controller.abort()
-  }, [agent.model])
+  }, [agent.model, tenantId])
 
   const temperature = config?.temperature
   const forcedTemperature = temperature?.forced
@@ -76,6 +72,7 @@ export default function AgentModelParameters({ agent, agentKey, onChange, onChan
     <>
       <Field label={t('models.model')}>
         <ModelPicker
+          tenantId={tenantId}
           value={agent.model}
           onChange={(value) => {
             const fields = getAgentModelChangeFields(value)

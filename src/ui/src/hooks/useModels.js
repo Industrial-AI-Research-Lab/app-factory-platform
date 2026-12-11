@@ -31,6 +31,7 @@ export function useModels({
     updatedAt: null,
     stale: false,
     maxPriceFilter: null,
+    warnings: [],
   })
 
   const providerKey = Array.isArray(provider) ? provider.join(',') : (provider || '')
@@ -109,6 +110,7 @@ export function useModels({
         updatedAt: data.updated_at ?? null,
         stale: data.stale ?? false,
         maxPriceFilter: data.max_price_filter ?? null,
+        warnings: data.warnings ?? [],
       })
     } catch (err) {
       if (err.name === 'AbortError') return

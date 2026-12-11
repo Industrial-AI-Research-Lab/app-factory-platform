@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, Search } from 'lucide-react'
 import { useModels } from '../hooks/useModels'
+import { useModelAvailability } from '../hooks/useModelAvailability'
 import { maskBrand } from '../utils/brand'
 import { ModelPickerResults } from './ModelPickerResults'
 export { ModelPickerResults } from './ModelPickerResults'
@@ -13,6 +14,7 @@ export default function ModelPicker({ inline = false, ...props }) {
 
 function DropdownModelPicker({ value, onChange, tenantId }) {
   const t = useTranslation()
+  const unavailable = useModelAvailability(value, tenantId)
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState('')
   const containerRef = useRef(null)
@@ -53,7 +55,7 @@ function DropdownModelPicker({ value, onChange, tenantId }) {
         onClick={() => setOpen(v => !v)}
         className="w-full flex items-center justify-between bg-paper border border-control-line rounded px-2 py-1.5 text-sm text-left hover:bg-mist-soft"
       >
-        <span className="truncate text-ink">{maskBrand(value) || t('models.select')}</span>
+        <span className="truncate text-ink">{maskBrand(value) || t('models.select')}{unavailable && ` · ${t('models.unavailable')}`}</span>
         <ChevronDown className={`w-3.5 h-3.5 ml-1 flex-shrink-0 text-ash transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
 

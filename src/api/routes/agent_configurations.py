@@ -4,6 +4,8 @@ Prefix: /api/configurations/agents
 Auth: require_auth (all endpoints), tenant-scoped queries.
 """
 
+from llm.selected_model_routes import bind_selected_model_routes, read_system_model_routes
+
 import logging
 from datetime import datetime, timezone
 from typing import Any, List, Optional
@@ -69,6 +71,7 @@ from llm.agent_model_params import (
     ModelConfigResolutionError,
     materialize_agent_model_params,
 )
+from llm.request_policy import has_explicit_temperature
 from llm.effective_agent_model_validation import (
     require_unambiguous_model_id,
     validate_agent_model_params_for_save,
@@ -291,6 +294,9 @@ async def _agent_doc_for_api(
     catalogs_cache: dict[str, dict] | None = None,
     workflow_usage_by_agent: WorkflowUsageByAgent | None = None,
 ) -> dict:
+    doc = await read_system_model_routes(
+        storage, doc, _dangling_tenant_for_doc(doc, ctx)
+    )
     out = _agent_doc_for_response(doc)
     if workflow_usage_by_agent is not None:
         wire_id = str(out.get("_id") or "").strip()
@@ -497,7 +503,8 @@ async def get_agent_configuration(
 
 @router.post("/", response_model=AgentConfigurationResponse, status_code=201)
 async def create_agent_configuration(
-    body: AgentConfigurationCreate, ctx: TenantContext = Depends(get_tenant_context),
+    body: AgentConfigurationCreate,
+    ctx: TenantContext = Depends(get_tenant_context),
 ):
     """Create a new agent configuration stamped with caller's tenant_id."""
     storage = _storage_or_fail()
@@ -512,6 +519,9 @@ async def create_agent_configuration(
     doc = apply_agent_tool_allowlist_normalization(
         {"_id": body.id, **body.model_dump(exclude={"id"})}
     )
+    doc = materialize_agent_model_params(
+        doc, temperature_explicit=has_explicit_temperature(doc),
+    )
     doc = {
         k: v
         for k, v in doc.items()
@@ -524,6 +534,7 @@ async def create_agent_configuration(
     if label and label != body.id:
         doc["display_name"] = label
     doc["name"] = body.id
+    doc = await bind_selected_model_routes(storage, doc, tenant_id)
     doc = await _validate_model_params_or_raise(doc, storage, tenant_id=tenant_id)
     try:
         tenant_ids = await known_tenant_ids_from_storage(storage)
@@ -942,6 +953,11 @@ async def _persist_agent_configuration_update(
         if label and label != wire_id:
             merged["display_name"] = label
     merged = normalize_configuration_identity(merged, wire_id=wire_id)
+    if has_explicit_temperature(updates):
+        merged = materialize_agent_model_params(merged, temperature_explicit=True)
+    merged = await bind_selected_model_routes(
+        storage, merged, owner_tenant, selections=updates
+    )
     fields_to_validate = MODEL_PARAM_FIELDS.intersection(updates)
     if updates.get("enabled") is True:
         fields_to_validate = MODEL_PARAM_FIELDS

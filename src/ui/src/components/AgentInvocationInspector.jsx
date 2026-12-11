@@ -1,5 +1,6 @@
 import { useTranslation } from '../localization/useTranslation'
 import { useLocaleFormat } from '../localization/useLocaleFormat'
+import { formatModelPrice } from '../utils/modelPrice'
 /**
  * AgentInvocationInspector
  *
@@ -281,6 +282,7 @@ function buildCopySummary(doc) {
 
 export default function AgentInvocationInspector({ callId, rounds = null, onClose }) {
   const t = useTranslation()
+  const { locale } = useLocaleFormat()
   // currentCallId lets the user page through an agent's rounds without closing.
   const [currentCallId, setCurrentCallId] = useState(callId)
   const [doc, setDoc] = useState(null)
@@ -477,6 +479,9 @@ export default function AgentInvocationInspector({ callId, rounds = null, onClos
           const params = req.params || {}
           const toolsCount = toolsInfo(req).count
           const chips = [
+            { label: t('projectMisc.inspect.requestedRoute'), value: doc.requested_route || doc.model || t('projectMisc.inspect.unknownModel') },
+            { label: t('projectMisc.inspect.actualRoute'), value: doc.actual_route || t('models.priceUnknown') },
+            { label: t('projectMisc.inspect.cost'), value: formatModelPrice(doc.cost_usd, { locale, unknown: t('models.priceUnknown') }) },
             { label: 'temp', value: req.temperature != null ? String(req.temperature) : t('projectMisc.inspect.default') },
             { label: t('projectMisc.inspect.reasoning'), value: params.reasoning_effort != null ? String(params.reasoning_effort) : t('projectMisc.inspect.default') },
             { label: 'max_tokens', value: req.max_tokens != null ? String(req.max_tokens) : t('projectMisc.inspect.noLimit') },
@@ -486,7 +491,7 @@ export default function AgentInvocationInspector({ callId, rounds = null, onClos
             <div className="flex items-center gap-2 px-5 py-1.5 border-b border-hairline bg-canvas overflow-x-auto">
               {chips.map(c => (
                 <span key={c.label} className="text-xs font-mono shrink-0 px-1.5 py-0.5 rounded border border-hairline bg-mist text-graphite">
-                  <span className="text-ash">{c.label}=</span>{c.value}
+                  <span className="text-ash">{c.label}=</span>{maskBrand(c.value)}
                 </span>
               ))}
             </div>

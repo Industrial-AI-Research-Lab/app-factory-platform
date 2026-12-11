@@ -7,6 +7,7 @@ import '../src/index.css'
 
 let record = {
   _id: 'runtime', name: 'AppFactory Runtime', description: 'AppFactory description',
+  tenant_id: 'tenant-b',
   agent_configs: { agent: { model: 'provider/model' } },
 }
 let failingMethod = 'GET'
@@ -15,14 +16,18 @@ const failures = { detail: 'AppFactory internal detail' }
 const notices = []
 const confirms = []
 const saves = []
+const configTenants = []
 
 localStorage.setItem('access_token', 'stand-token')
 window.addEventListener('app-notify', event => notices.push(event.detail))
 window.confirm = text => { confirms.push(text); return true }
 window.fetch = async (input, { method = 'GET', body } = {}) => {
-  const { pathname } = new URL(typeof input === 'string' ? input : input.url, location.origin)
+  const { pathname, searchParams } = new URL(typeof input === 'string' ? input : input.url, location.origin)
   if (pathname === '/api/auth/me') return Response.json({ user_id: 'root', role: 'root', tenant_id: '__root__' })
-  if (pathname.startsWith('/api/settings/model-config/')) return Response.json(failures, { status: 503 })
+  if (pathname.startsWith('/api/settings/model-config/')) {
+    configTenants.push(searchParams.get('tenant_id'))
+    return Response.json(failures, { status: 503 })
+  }
   if (!pathname.startsWith('/api/configurations/run-configurations/')) return Response.json([])
   if (method === 'PUT' && duplicateName) {
     return Response.json({ detail: "Run configuration with name 'AppFactory Runtime' already exists for tenant '__root__'" }, { status: 409 })
@@ -68,6 +73,7 @@ async function verify() {
   await click('Refresh')
   await waitFor(() => document.body.textContent.includes('AppFactory Runtime'), 'The list did not display the run configuration')
   await waitFor(() => document.body.textContent.includes('Could not load model settings.'), 'The model request failure was not shown')
+  assert(configTenants.every(tenant => tenant === 'tenant-b'), 'Root read model settings outside the run configuration tenant')
   assert(document.body.textContent.includes('AppFactory description'), 'The display name and description must apply branding')
   assert([...document.querySelectorAll('input')].some(field => field.value === 'AppFactory Runtime'), 'The editable name must retain the original value')
   assert(!document.body.textContent.includes('AppFactory internal detail'), 'The model error exposed raw detail')

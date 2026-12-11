@@ -50,6 +50,7 @@ from llm.agent_model_params import (
     ModelConfigResolutionError,
     materialize_agent_model_params,
 )
+from llm.request_policy import has_explicit_temperature
 from llm.effective_agent_model_validation import validate_agent_model_params_for_save
 
 logger = logging.getLogger(__name__)
@@ -482,7 +483,7 @@ async def _evaluate_item(
         result["target_tenant_id"] = SYSTEM_TENANT_ID
 
     try:
-        _validate_schema(kind, raw)
+        validated = _validate_schema(kind, raw)
     except ValidationError as exc:
         result["action"] = "error"
         errors = exc.errors(include_input=kind != A2A_KIND, include_context=kind != A2A_KIND)
@@ -540,13 +541,26 @@ async def _evaluate_item(
     resolved["tenant_id"] = write_tenant_id
     for field in INTERNAL_FIELDS:
         resolved.pop(field, None)
+    if kind == "run_configurations" and validated is not None:
+        if "spend_limit_usd" in raw:
+            resolved["spend_limit_usd"] = validated.spend_limit_usd
+        else:
+            resolved["spend_limit_usd"] = None
     if kind == "tools":
         from config.tool_configuration_schema import normalize_tool_schema_for_storage
 
         normalize_tool_schema_for_storage(resolved)
 
+    if kind in {"agents", "run_configurations"}:
+        from llm.selected_model_routes import bind_selected_model_routes
+
+        resolved = await bind_selected_model_routes(
+            storage, resolved, write_tenant_id, selections=raw
+        )
     if kind == "agents":
-        resolved = materialize_agent_model_params(resolved)
+        resolved = materialize_agent_model_params(
+            resolved, temperature_explicit=has_explicit_temperature(raw),
+        )
         try:
             await validate_agent_model_params_for_save(
                 tenant_id=write_tenant_id,
@@ -735,7 +749,7 @@ def _mask_a2a_secrets_in_results(results: Dict[str, List[Dict[str, Any]]]) -> No
             item["resolved"] = _sanitize_a2a_doc_for_diff(resolved)
 
 
-def _validate_schema(kind: str, raw: Dict[str, Any]) -> None:
+def _validate_schema(kind: str, raw: Dict[str, Any]) -> Any | None:
     """Re-use existing Pydantic Create-schemas; map _id <-> id as needed."""
     payload = {k: v for k, v in raw.items() if k not in INTERNAL_FIELDS}
     payload.pop("tenant_id", None)
@@ -743,8 +757,7 @@ def _validate_schema(kind: str, raw: Dict[str, Any]) -> None:
     if kind == "run_configurations":
         payload["_id"] = raw.get("_id") or raw.get("id")
         payload.pop("id", None)
-        RunConfigurationCreate.model_validate(payload)
-        return
+        return RunConfigurationCreate.model_validate(payload)
 
     if kind == A2A_KIND:
         try:
@@ -756,7 +769,7 @@ def _validate_schema(kind: str, raw: Dict[str, Any]) -> None:
             if k not in ("_id", "id") and not _is_a2a_runtime_cache_field(k)
         }
         A2AServerConfigurationCreate.model_validate(a2a_payload)
-        return
+        return None
 
     if "id" not in payload and "_id" in payload:
         payload["id"] = payload["_id"]
@@ -774,6 +787,7 @@ def _validate_schema(kind: str, raw: Dict[str, Any]) -> None:
         ToolConfigurationCreate.model_validate(payload)
     else:
         raise BundleError(f"Unknown kind: {kind}")
+    return None
 
 
 def _validate_and_normalize_workflow_dag(resolved: Dict[str, Any]) -> Optional[str]:

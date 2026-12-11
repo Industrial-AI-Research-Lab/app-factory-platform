@@ -3,7 +3,8 @@ import { ExternalLink } from 'lucide-react'
 import Button from '../ui/Button'
 import { maskBrand } from '../../utils/brand'
 import { ranLabel } from '../../utils/projectLaunch'
-import { answerExcerpt, failureSummary } from './projectOutcome'
+import { answerExcerpt, failureSummary, spendLabel } from './projectOutcome'
+import { useLocaleFormat } from '../../localization/useLocaleFormat'
 import { useTranslation } from '../../localization/useTranslation'
 
 const LINK_BUTTON = 'text-sm font-medium text-info underline-offset-2 hover:underline'
@@ -116,10 +117,13 @@ function Lead({ state, project, answer, answerLoad, composerDraft, fileCount, pr
   }
   if (state === 'cancelled') {
     const reason = String(stoppedReason || '').trim()
+    const stoppedText = project?.spend_stopped === true
+      ? t('projects.outcome.stoppedBySpendLimit')
+      : (reason ? maskBrand(reason) : t('projects.outcome.stoppedBeforeFinish'))
     return (
       <>
         {heading(t('projects.outcome.stopped'))}
-        <p className={`${BODY} text-ink`}>{reason ? maskBrand(reason) : t('projects.outcome.stoppedBeforeFinish')}</p>
+        <p className={`${BODY} text-ink`}>{stoppedText}</p>
         {answer && <button type="button" onClick={onReadAnswer} className={`mt-3 ${LINK_BUTTON}`}>{t('projects.outcome.lastAnswer')}</button>}
       </>
     )
@@ -198,9 +202,21 @@ export default function OutcomeBand({
   onReviewApproval,
 }) {
   const t = useTranslation()
+  const { formatNumber } = useLocaleFormat()
   const headingId = useId()
   const request = maskBrand(String(project?.user_prompt || '').trim())
-  const facts = [ranLabel(project, t), approvalsDecided > 0 && t('projects.outcome.approvalsDecided', { count: approvalsDecided })].filter(Boolean)
+  const formatUsd = (value) => formatNumber(value, {
+    style: 'currency',
+    currency: 'USD',
+    currencyDisplay: 'narrowSymbol',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 4,
+  })
+  const facts = [
+    ranLabel(project, t),
+    approvalsDecided > 0 && t('projects.outcome.approvalsDecided', { count: approvalsDecided }),
+    spendLabel(project, t, formatUsd),
+  ].filter(Boolean)
 
   return (
     <section aria-labelledby={headingId} className="rounded-lg border border-hairline bg-paper p-5">

@@ -21,6 +21,39 @@ from telemetry.tracer import create_task_with_context
 logger = logging.getLogger(__name__)
 
 
+async def resolve_scope_run_id(
+    orchestrator,
+    project_id: str,
+    requested_run_id: Optional[str],
+    active_run_id: Optional[str],
+    *,
+    log_tag: str,
+) -> Optional[str]:
+    if not requested_run_id:
+        return active_run_id
+    run_doc = None
+    try:
+        run_doc = await orchestrator.storage.get_run(requested_run_id)
+    except Exception:
+        logger.warning(
+            "[%s] project_id=%s run_id=%s — get_run failed; skip spend scope",
+            log_tag,
+            project_id,
+            requested_run_id,
+            exc_info=True,
+        )
+        return None
+    if isinstance(run_doc, dict) and run_doc.get("project_id") == project_id:
+        return requested_run_id
+    logger.warning(
+        "[%s] project_id=%s run_id=%s — foreign or missing run; use active",
+        log_tag,
+        project_id,
+        requested_run_id,
+    )
+    return active_run_id
+
+
 def _postrun_chat_max_steps() -> int:
     """Tool-loop budget cap for the post-run follow-up chat.
 
@@ -439,17 +472,53 @@ async def route_user_message(
                     agents = [scope["agent"]] if scope["agent"] is not None else []
 
                 answered = False
-                if proj and shared_context and agents:
-                    try:
-                        async with run_trace_scope(
-                            orchestrator.storage, orchestrator.tracer, project_id, proj.get("run_id"),
-                        ):
-                            answered = await _answer_with_tools(proj, shared_context, agents, system_prompt, msgs, scope)
-                    except Exception:
-                        logger.exception("[POSTRUN_CHAT] tool answer failed project_id=%s", project_id)
 
-                if not answered:
-                    await _answer_toolless(shared_context, system_prompt, msgs)
+                active_run_id = proj.get("run_id") if proj else None
+                scope_run_id = await resolve_scope_run_id(
+                    orchestrator,
+                    project_id,
+                    run_id,
+                    active_run_id,
+                    log_tag="POSTRUN_CHAT",
+                )
+
+                async def _run_answer() -> None:
+                    nonlocal answered
+                    if proj and shared_context and agents:
+                        try:
+                            answered = await _answer_with_tools(
+                                proj, shared_context, agents, system_prompt, msgs, scope
+                            )
+                        except Exception:
+                            logger.exception(
+                                "[POSTRUN_CHAT] tool answer failed project_id=%s",
+                                project_id,
+                            )
+                    if not answered:
+                        # Only a budget stop sets the latch; an ordinary Stop must still get a toolless answer.
+                        if (
+                            proj
+                            and scope_run_id
+                            and proj.get("_spend_stop_requested") == scope_run_id
+                        ):
+                            logger.warning(
+                                "[POSTRUN_CHAT] project_id=%s run_id=%s — skip toolless after spend stop",
+                                project_id,
+                                scope_run_id,
+                            )
+                            return
+                        await _answer_toolless(shared_context, system_prompt, msgs)
+
+                if scope_run_id:
+                    async with run_trace_scope(
+                        orchestrator.storage,
+                        orchestrator.tracer,
+                        project_id,
+                        scope_run_id,
+                    ):
+                        await _run_answer()
+                else:
+                    await _run_answer()
             except Exception:
                 logger.exception("[POSTRUN_CHAT] answer failed project_id=%s", project_id)
 
@@ -601,12 +670,22 @@ async def route_user_message(
                         project_id,
                     )
                     return
-                async with run_trace_scope(
-                    orchestrator.storage,
-                    orchestrator.tracer,
+                scope_run_id = await resolve_scope_run_id(
+                    orchestrator,
                     project_id,
+                    run_id,
                     proj.get("run_id"),
-                ):
+                    log_tag="ADHOC",
+                )
+                if scope_run_id:
+                    async with run_trace_scope(
+                        orchestrator.storage,
+                        orchestrator.tracer,
+                        project_id,
+                        scope_run_id,
+                    ):
+                        await _run_agent_task_in_run(proj)
+                else:
                     await _run_agent_task_in_run(proj)
             except Exception:
                 logger.exception("[ADHOC] task setup failed project_id=%s", project_id)

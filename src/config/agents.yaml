@@ -14,6 +14,8 @@ agents:
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
     temperature: 1
+    metadata:
+      temperature_defaulted: true
     allowed_phases: ["requirements"]
     eval_keywords: ["requirements", "gather", "interview", "clarify", "discovery"]
     allowed_tools: []
@@ -48,6 +50,8 @@ agents:
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
     temperature: 1
+    metadata:
+      temperature_defaulted: true
     allowed_phases: ["requirements"]
     eval_keywords: ["answer_questions", "human_expert", "requirements_qa"]
     allowed_tools: []
@@ -93,6 +97,8 @@ agents:
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
     temperature: 1
+    metadata:
+      temperature_defaulted: true
     allowed_phases: ["requirements"]
     eval_keywords: ["finalize", "finalize_requirements"]
     output_save_key: "requirements"
@@ -137,6 +143,8 @@ agents:
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
     temperature: 1
+    metadata:
+      temperature_defaulted: true
     allowed_phases: ["planning"]
     eval_keywords: ["plan", "breakdown", "tasks", "decompose", "planning"]
     output_save_key: "plan"
@@ -181,6 +189,8 @@ agents:
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
     temperature: 1
+    metadata:
+      temperature_defaulted: true
     evaluation_model: "gpt-5-mini"
     allowed_phases: ["execution"]
     eval_keywords: ["code", "implement", "create", "write", "fix", "bug", "refactor"]
@@ -224,6 +234,8 @@ agents:
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
     temperature: 1
+    metadata:
+      temperature_defaulted: true
     allowed_phases: ["execution"]
     eval_keywords: ["test", "qa", "validate", "quality", "review"]
     allowed_tools: []
@@ -257,6 +269,8 @@ agents:
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
     temperature: 1
+    metadata:
+      temperature_defaulted: true
     allowed_phases: ["requirements", "planning", "execution"]
     eval_keywords: ["validate", "critic", "review", "assignment"]
     allowed_tools: []
@@ -289,6 +303,8 @@ agents:
     agent_class: "GenericAgent"
     model: "gpt-5-mini"
     temperature: 1
+    metadata:
+      temperature_defaulted: true
     # Direct-only agent: an empty list explicitly disables auction participation.
     allowed_phases: []
     eval_keywords: ["deploy"]

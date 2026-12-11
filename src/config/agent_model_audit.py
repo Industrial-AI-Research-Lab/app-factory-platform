@@ -27,8 +27,28 @@ async def _validation_issue(document: dict[str, Any], *, storage) -> str | None:
             storage=storage,
         )
         return None
-    except AgentModelParamsValidationError:
-        pass
+    except AgentModelParamsValidationError as exc:
+        if exc.code in {"model_unavailable", "connection_stale", "ambiguous_model"}:
+            # Catalog availability is checked again at call time. A saved route
+            # may disappear or the startup refresh may still be pending; neither
+            # makes the persisted agent configuration invalid.
+            try:
+                await validate_agent_model_params(
+                    **params,
+                    storage=storage,
+                    system_bifrost=True,
+                )
+            except (AgentModelParamsValidationError, ModelConfigResolutionError) as invalid:
+                logger.warning(
+                    "[AGENT_MODEL_AUDIT] tenant_id=%s agent=%s route_status=%s fallback_error=%s",
+                    document.get("tenant_id"), document.get("_id"), exc.code, invalid,
+                )
+            else:
+                logger.warning(
+                    "[AGENT_MODEL_AUDIT] tenant_id=%s agent=%s route_status=%s",
+                    document.get("tenant_id"), document.get("_id"), exc.code,
+                )
+                return None
     except Exception as exc:
         logger.warning(
             "[AGENT_MODEL_AUDIT] tenant_id=%s agent=%s — connection catalog check "

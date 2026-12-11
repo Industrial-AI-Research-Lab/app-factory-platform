@@ -639,6 +639,7 @@ export default function AgentConfigurations() {
 
                       {/* Model — заменяем <select> на ModelPicker с поиском */}
                       <AgentModelParameters
+                        tenantId={currentUser?.role === 'root' ? (agent.tenant_id || SYSTEM_TENANT_ID) : undefined}
                         agent={agent}
                         agentKey={agentStateKey}
                         onChange={updateField}

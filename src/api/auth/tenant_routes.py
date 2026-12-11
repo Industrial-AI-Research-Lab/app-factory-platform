@@ -17,6 +17,7 @@ Tenant admin+ (own tenant) or root (any):
 import logging
 from datetime import datetime, timezone
 
+from llm.selected_model_routes import bind_selected_model_routes, SelectedModelRoute
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import ValidationError
 
@@ -446,7 +447,7 @@ async def update_tenant_settings(
     tenant_id: str,
     body: TenantSettingsUpdate,
     user: dict = Depends(require_role("tenant_admin")),
-    ctx: TenantContext = Depends(get_tenant_context)
+    ctx: TenantContext = Depends(get_tenant_context),
 ):
     """Update tenant settings (partial merge)."""
     await _check_tenant_access(tenant_id, user)
@@ -461,6 +462,18 @@ async def update_tenant_settings(
     if not updates:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No fields to update")
 
+    existing_settings = await storage.get_tenant_settings(tenant_id) or {}
+    bound = await bind_selected_model_routes(
+        storage, {**existing_settings, **updates}, tenant_id, selections=updates
+    )
+    if (bound.get("metadata") or {}) != (existing_settings.get("metadata") or {}):
+        updates["metadata"] = bound["metadata"]
+    native_route = None
+    raw_route = bound.get("assistant_model")
+    if isinstance(raw_route, dict) and isinstance(
+        raw_route.get("model_id"), SelectedModelRoute
+    ):
+        native_route = raw_route["model_id"]
     route = body.assistant_model
     if "assistant_model" not in updates and updates.get("assistant_enabled") is True:
         existing = await storage.get_tenant_settings(tenant_id) or {}
@@ -468,9 +481,13 @@ async def update_tenant_settings(
     if route is not None:
         from api.services.project_diagnostics.model_route import resolve_assistant_model
         from llm.connection_resolver import ConnectionResolutionError
+
         try:
             await resolve_assistant_model(
-                storage, tenant_id, AssistantModel.model_validate(route)
+                storage,
+                tenant_id,
+                AssistantModel.model_validate(route),
+                **({"native_route": native_route} if native_route else {}),
             )
         except ConnectionResolutionError as exc:
             raise HTTPException(422, detail={"code": exc.code, "message": str(exc)}) from exc
@@ -521,12 +538,8 @@ async def get_tenant_effective_default_model(
     tenant_id: str,
     user: dict = Depends(require_role("tenant_admin")),
 ):
-    """Effective default model for this tenant (for agent creation pre-fill).
-
-    Resolution chain:
-      1. tenant_settings.default_model  — if valid (contains '/')
-      2. system_info.default_model      — global fallback
-      3. 'gpt-5-mini'                   — hardcoded last resort
+    """May return a bare name such as gpt-5-mini; on the system Bifrost
+    connection the catalog resolves it to a full route at call time.
     """
     await _check_tenant_access(tenant_id, user)
     storage = deps.get_storage()

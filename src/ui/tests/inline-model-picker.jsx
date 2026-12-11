@@ -68,6 +68,9 @@ try {
   }
   await until(() => cards().length === 50)
   if (!new URLSearchParams(location.search).has('show')) {
+    const unknownCard = cards().find(card => card.textContent.includes('Модель без сведений'))
+    assert(unknownCard.textContent.includes('Контекст: неизвестно'), 'Unknown context is not shown')
+    assert(unknownCard.textContent.includes('Режим размышления: неизвестно'), 'Unknown reasoning is not shown')
     assert(document.body.textContent.includes('Модель не поддерживает режим размышления'), 'Explicit false note missing')
     cards().find(card => card.textContent.includes('Модель без сведений')).click()
     await wait()

@@ -6,6 +6,9 @@ import { AuthProvider } from '../src/hooks/useAuth'
 import '../src/index.css'
 
 const params = new URLSearchParams(window.location.search)
+const tenantScope = params.has('tenant-scope')
+const configRequests = []
+if (tenantScope) localStorage.setItem('access_token', 'test-token')
 const customIdOnly = params.has('custom-id')
 const nestedClone = params.has('nested')
 const keepDefault = params.has('default') || customIdOnly
@@ -19,6 +22,7 @@ const source = {
   type: 'generic',
   agent_class: 'GenericAgent',
   model: 'gpt-5-mini',
+  ...(tenantScope ? { tenant_id: 'tenant-b' } : {}),
   system_prompt: 'Plan the work.',
   enabled: true,
   allowed_tools: [],
@@ -34,7 +38,9 @@ window.fetch = async (input, options = {}) => {
   const url = new URL(typeof input === 'string' ? input : input.url, location.origin)
   const method = options.method || 'GET'
   let value = []
-  if (url.pathname === '/api/configurations/agents/' && method === 'GET') {
+  if (tenantScope && url.pathname === '/api/auth/me') {
+    value = { user_id: 'root', role: 'root', tenant_id: '__root__' }
+  } else if (url.pathname === '/api/configurations/agents/' && method === 'GET') {
     listReads += 1
     value = records
   } else if (url.pathname === '/api/configurations/agents/' && method === 'POST') {
@@ -45,6 +51,7 @@ window.fetch = async (input, options = {}) => {
     if (submittedName && submittedName !== body.id) value.display_name = submittedName
     records.push(value)
   } else if (url.pathname.startsWith('/api/settings/model-config/')) {
+    configRequests.push(url.searchParams.get('tenant_id'))
     value = { temperature: { supported: false }, reasoning: { supported: false } }
   } else if (method !== 'GET') {
     throw new Error('Unexpected mutation: ' + method + ' ' + url.pathname)
@@ -92,6 +99,12 @@ async function verify() {
   const original = document.querySelector('[data-preselect="planner"]')
   original.querySelector('button').click()
   await waitFor(() => button('Clone', original), 'Source did not expand')
+  if (tenantScope) {
+    await waitFor(() => configRequests.length > 0, 'Model settings were not loaded')
+    assert(configRequests.every(tenant => tenant === 'tenant-b'), 'Root read model settings outside the agent tenant')
+    result.textContent = 'PASS: root loads model settings for the edited agent tenant'
+    return
+  }
   button('Clone', original).click()
   await waitFor(() => document.querySelector('input[placeholder="e.g. Chat Agent"]'), 'Clone form did not open')
   let input = document.querySelector('input[placeholder="e.g. Chat Agent"]')

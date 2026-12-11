@@ -79,6 +79,11 @@ export const updateAgentFieldsByKey = (agents, agentKey, fields) => {
     const changedFields = Object.fromEntries(
       Object.entries(fields).filter(([field, value]) => !Object.is(agent[field], value)),
     )
+    if ('temperature' in fields && agent.metadata?.temperature_defaulted) {
+      const metadata = { ...agent.metadata, ...fields.metadata }
+      delete metadata.temperature_defaulted
+      changedFields.metadata = metadata
+    }
     if (Object.keys(changedFields).length === 0) return agent
 
     changed = true

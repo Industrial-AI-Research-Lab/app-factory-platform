@@ -1,10 +1,41 @@
+import { isFinishedStatus } from '../../utils/projectLaunch.js'
+
 const FINISHED = new Set(['completed', 'failed', 'cancelled'])
 // Nothing runs in these: a new project before its first phase, or one waiting for a message after a revert.
 const BETWEEN_RUNS = new Set(['initialized', 'idle'])
 const EXCERPT_CHARS = 320
+// The band reads only this much of an answer: parsing a multi-megabyte answer would stall the page.
+const EXCERPT_SCAN_CHARS = EXCERPT_CHARS * 16
 // Agents emphasise only with asterisks; their underscores belong to names like __init__ and final_state.
 const BOLD = /(^|[^\w*])\*\*(?=\S)(.+?)(?<=\S)\*\*(?=[^\w*]|$)/g
 const ITALIC = /(^|[^\w*])\*(?=\S)(.+?)(?<=\S)\*(?=[^\w*]|$)/g
+
+function finiteOrNull(value) {
+  return Number.isFinite(value) ? value : null
+}
+
+export function spendLabel(project, t, formatUsd) {
+  if (!isFinishedStatus(project?.status)) return null
+
+  const limit = finiteOrNull(project?.spend_limit_usd)
+  const known = finiteOrNull(project?.known_total_usd)
+  const unknown = finiteOrNull(project?.unknown_count)
+
+  if (project?.spend_summary_available === false) {
+    if (project?.spend_stopped === false && limit == null) return null
+    if (limit == null) return t('projects.outcome.spendUnavailableNoLimit')
+    return t('projects.outcome.spendUnavailable', { limit: formatUsd(limit) })
+  }
+
+  const limitText = limit != null ? formatUsd(limit) : t('projects.outcome.spendNoLimit')
+  if (limit == null && known == null && unknown == null) return null
+  if (limit == null && known === 0 && (unknown ?? 0) === 0) return null
+  return t('projects.outcome.spend', {
+    limit: limitText,
+    known: known != null ? formatUsd(known) : '—',
+    unknown: unknown ?? 0,
+  })
+}
 
 function plainText(line) {
   return line
@@ -151,7 +182,7 @@ export function answerExcerpt(content, max = EXCERPT_CHARS) {
   const body = []
   const headings = []
   let inFence = false
-  for (const raw of content.split('\n')) {
+  for (const raw of content.slice(0, EXCERPT_SCAN_CHARS).split('\n')) {
     const line = raw.trim()
     if (/^(```|~~~)/.test(line)) {
       inFence = !inFence

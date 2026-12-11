@@ -1,5 +1,7 @@
 """Project CRUD routes"""
 
+from llm.selected_model_routes import selected_catalog_model
+
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -14,6 +16,7 @@ import os
 from api.auth.tenant_context import TenantContext, get_tenant_context
 from api.auth.tenant_guard import verify_project_tenant
 from api.services.project_diagnostics.chat import is_diagnostic_chat
+from api.services.spend_summary import run_document_for_spend, spend_fields_for_run
 from llm.connection_profile import (
     reset_connection_profile,
     reset_connection_routing_context,
@@ -245,7 +248,7 @@ async def create_project(
     storage = get_storage()
     event_emitter = get_event_emitter()
     container_manager = get_container_manager()
-    
+
     if not orchestrator:
         raise HTTPException(status_code=500, detail="Orchestrator not initialized")
 
@@ -276,7 +279,7 @@ async def create_project(
 
     try:
         logging.info("[SMOKE] create_project.begin prompt_len=%d", len(project.user_prompt or ""))
-        
+
         # Debug logging
         try:
             headers = dict(request.headers)
@@ -290,15 +293,21 @@ async def create_project(
             )
         except Exception:
             pass
-        
+
         tenant_id = tenant_ctx.tenant_id
         if not tenant_id:
             raise HTTPException(status_code=401, detail="Tenant context is required")
         try:
-            profile, native_model_id, fallback_models = await resolve_connection_profile(
+            (
+                profile,
+                native_model_id,
+                fallback_models,
+            ) = await resolve_connection_profile(
                 storage,
                 tenant_id,
-                model_id=project.model_id,
+                model_id=await selected_catalog_model(
+                    storage, project.model_id, tenant_id
+                ),
                 explicit_bifrost_key=request.headers.get("x-bf-vk"),
             )
         except ConnectionResolutionError as exc:
@@ -386,14 +395,14 @@ async def create_project(
         finally:
             reset_connection_routing_context(routing_token)
             reset_connection_profile(profile_token)
-        
+
         logging.info("[SMOKE] create_project.end project_id=%s", project_id)
         print(f"? Project created: id={project_id}")
-        
+
         project_data = orchestrator.active_projects[project_id]
         project_data["llm_connection_identity"] = connection_identity
         project_title = project_data.get("title", "Untitled Project")
-        
+
         # Save project immediately (tenant_id stamped from request context if available)
         save_data = {
             "user_prompt": project.user_prompt,
@@ -486,6 +495,7 @@ async def create_project(
         raise
     except Exception as e:
         import traceback
+
         tb = traceback.format_exc()
         print(f"? create_project failed: {e}\n{tb}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -617,7 +627,7 @@ async def get_project(
             needs_recovery = container_manager.recovery_needed(project_id)
         else:
             needs_recovery = len(artifacts or []) > 0
-        return {
+        payload = {
             "project_id": project_id,
             "status": db_project.get("status") if db_project.get("terminal_transition_id") else project["status"],
             "terminal_attempt_id": db_project.get("terminal_attempt_id"),
@@ -643,6 +653,15 @@ async def get_project(
             "artifact_count": len(artifacts or []),
             **sandbox_status,
         }
+        payload.update(
+            await spend_fields_for_run(
+                storage,
+                await run_document_for_spend(
+                    storage, current_run_id or project.get("run_id")
+                ),
+            )
+        )
+        return payload
     
     # Project not in memory - use lazy loading if available
     if project_loader and storage:
@@ -686,7 +705,7 @@ async def get_project(
                     if cache[pa_run_id]:
                         snap["artifacts"] = cache[pa_run_id]
 
-            return {
+            payload = {
                 "project_id": project_id,
                 "status": db_project.get("status") if db_project.get("terminal_transition_id") else state.project.get("status", "completed"),
                 "terminal_attempt_id": db_project.get("terminal_attempt_id"),
@@ -717,6 +736,12 @@ async def get_project(
                 "recovery_prompt": loader_status.get("recovery_prompt"),
                 "artifact_count": len(artifacts),
             }
+            payload.update(
+                await spend_fields_for_run(
+                    storage, await run_document_for_spend(storage, current_run_id)
+                )
+            )
+            return payload
         except Exception as e:
             logging.warning(f"Lazy loading failed for {project_id}: {e}")
             # Fall back to direct DB access
@@ -777,7 +802,7 @@ async def get_project(
             else:
                 needs_recovery = artifact_count > 0
 
-            return {
+            payload = {
                 "project_id": project_id,
                 "status": db_project.get("status", "completed"),
                 "terminal_attempt_id": db_project.get("terminal_attempt_id"),
@@ -804,6 +829,12 @@ async def get_project(
                 "needs_container_recovery": needs_recovery,
                 "artifact_count": artifact_count,
             }
+            payload.update(
+                await spend_fields_for_run(
+                    storage, await run_document_for_spend(storage, current_run_id)
+                )
+            )
+            return payload
     
     raise HTTPException(status_code=404, detail="Project not found")
 

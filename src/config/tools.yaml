@@ -106,6 +106,26 @@ tools:
               description: "Optional MIME type."
           required: ["path"]
 
+  - _id: "generate_image"
+    name: "Generate Image"
+    description: "Generate one image with the platform's image model; the image is saved to the project's agent files and its cost is charged to the run."
+    category: "attachments"
+    source: "builtin"
+    enabled: true
+    schema:
+      type: "function"
+      function:
+        name: "generate_image"
+        description: "Generate one image from a text prompt. Returns the attachment id of the saved image, the model and the gateway request id. Each call is charged; do not repeat a call to fix accounting."
+        parameters:
+          type: "object"
+          properties:
+            prompt:
+              type: "string"
+              maxLength: 4000
+              description: "What to draw."
+          required: ["prompt"]
+
   - _id: "attachment_presign_get"
     name: "Get Attachment Download URL"
     description: "Generate a temporary presigned URL for downloading a user attachment directly from object storage."

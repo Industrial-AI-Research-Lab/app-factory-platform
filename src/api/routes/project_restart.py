@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from llm.selected_model_routes import SelectedModelRoute
+
 import logging
 import uuid
 
@@ -59,7 +61,7 @@ async def preview_restart(
         "user_prompt": plan.source.get("user_prompt", ""),
         "workflow": workflow_summary(plan),
         "run_config": run_config_summary(plan),
-        "model": model_summary(plan),
+        "model": await model_summary(plan, storage),
         "approval_mode": plan.source.get("approval_mode", "human"),
         "files": [
             {
@@ -102,10 +104,23 @@ async def restart_project(
         temperature,
     ) = await resolve_restart_model(storage, plan)
     try:
-        profile, native_model_id, connection_fallbacks = await resolve_connection_profile(
+        (
+            profile,
+            native_model_id,
+            connection_fallbacks,
+        ) = await resolve_connection_profile(
             storage,
             plan.restart_tenant_id,
-            model_id=model_override,
+            model_id=(
+                SelectedModelRoute(
+                    plan.source["llm_connection_identity"]["native_model_id"]
+                )
+                if not plan.source.get("run_config_id")
+                and (plan.source.get("llm_connection_identity") or {}).get("slug")
+                == "system"
+                and plan.source["llm_connection_identity"].get("native_model_id")
+                else model_override
+            ),
             explicit_bifrost_key=request.headers.get("x-bf-vk"),
         )
     except ConnectionResolutionError as exc:

@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom'
 import { ExternalLink, User } from 'lucide-react'
 import { useTranslation } from '../localization/useTranslation'
 import { usePreferences } from '../preferences/PreferencesProvider'
+import { useModelAvailability } from '../hooks/useModelAvailability'
 import {
   approvalLabel,
   authorLabel,
@@ -60,9 +61,10 @@ export function ProjectRunFacts({ project, className = '' }) {
 export default function ProjectLaunchSummary({ project, viewer, traceUrl, className = '' }) {
   const t = useTranslation()
   const { resolvedLocale } = usePreferences()
+  const unavailable = useModelAvailability(project?.model_id, project?.tenant_id, !project?.run_config_id)
   if (!project) return null
   const workflow = workflowItem(project, viewer, t)
-  const launchedWith = runConfigOrModel(project, t)
+  const launchedWith = runConfigOrModel(project, t, unavailable)
   const approval = approvalLabel(project.approval_mode, t)
   const source = restartedFrom(project)
 

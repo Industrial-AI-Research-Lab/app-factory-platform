@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from api.auth.middleware import require_auth, require_role
 from typing import Optional, List
 from datetime import datetime, timedelta
+from llm.selected_model_routes import selected_catalog_model, bind_selected_model_routes, read_system_model_routes
 import logging
 import httpx
 import os
@@ -22,6 +23,7 @@ from llm.model_pricing import resolve_price
 from llm.bifrost_endpoint import connection_catalog_source_is_current
 from llm.connection_profile import reset_connection_profile, set_connection_profile
 from llm.connection_resolver import ConnectionResolutionError, resolve_connection_profile
+from llm.system_catalog_sync import system_catalog_source_is_current
 
 router = APIRouter(tags=["settings"], dependencies=[Depends(require_auth)])
 logger = logging.getLogger(__name__)
@@ -69,10 +71,14 @@ def _build_models_response(
     source: str,
     error: Optional[str] = None,
     message: Optional[str] = None,
+    warnings: Optional[list[dict]] = None,
 ) -> dict:
     page = build_catalog_page(
         models,
         max_price_per_million=MAX_PRICE_PER_MILLION,
+        allow_unknown_price=(
+            source == "system_connection" and os.getenv("USE_BIFROST", "false").lower() == "true"
+        ),
         **query,
     )
     response = {
@@ -90,6 +96,8 @@ def _build_models_response(
         response["error"] = error
     if message is not None:
         response["message"] = message
+    if warnings:
+        response["warnings"] = warnings
     logger.info(
         "[MODELS] source=%s cached=%s stale=%s raw_count=%d total=%d "
         "returned=%d offset=%d limit=%s has_query=%s — catalog response",
@@ -172,11 +180,16 @@ async def _system_connection_models(storage) -> list[dict] | None:
     generation = status_doc.get("active_catalog_generation") if status_doc else None
     if not store or not generation:
         return None
+    if os.getenv("USE_BIFROST", "false").lower() == "true" and not system_catalog_source_is_current(status_doc):
+        return []
     if status_doc.get("catalog_stale"):
         return []
     rows = await store.get_catalog_generation("__system__", "system", generation)
     models = []
-    reference_enabled = openrouter_catalog_enabled()
+    reference_enabled = (
+        openrouter_catalog_enabled()
+        and (status_doc.get("catalog_source") or {}).get("provider_type") != "bifrost"
+    )
     for row in rows:
         canonical_id = row.get("canonical_model_id")
         if not canonical_id or row.get("match_method") == "unmatched":
@@ -409,9 +422,28 @@ async def list_models(
         )
     system_models = await _system_connection_models(storage)
     if system_models is not None:
+        system_status = await storage.db.system_info.find_one({"_id": "llm_system_catalog"}) or {}
+        source_current = (
+            os.getenv("USE_BIFROST", "false").lower() != "true"
+            or system_catalog_source_is_current(system_status)
+        )
         return _build_models_response(
-            system_models, query=query, updated_at=None, cached=True, stale=False,
-            source="system_connection",
+            system_models, query=query,
+            updated_at=system_status.get("catalog_updated_at"),
+            cached=True, stale=bool(
+                system_status.get("catalog_stale")
+                or system_status.get("catalog_status") == "error"
+                or not source_current
+            ),
+            source="system_connection", error=system_status.get("catalog_error"),
+            message="System catalog belongs to another gateway. Refresh models."
+            if not source_current else None,
+            warnings=system_status.get("catalog_warnings"),
+        )
+    if os.getenv("USE_BIFROST", "false").lower() == "true":
+        return _build_models_response(
+            [], query=query, updated_at=None, cached=False, stale=True,
+            source="system_connection", message="System Bifrost catalog is unavailable.",
         )
 
     reference_enabled = openrouter_catalog_enabled()
@@ -506,14 +538,21 @@ async def list_models(
 )
 async def refresh_models(force: bool = False):
     """
-    Force refresh models from OpenRouter.
+    Refresh the system Bifrost catalog or the legacy OpenRouter reference.
 
-    Respects 30-minute rate limit - will return cached data if refreshed recently.
-    Pass force=true to bypass rate limit (for dev/testing).
+    The 30-minute rate limit applies only to the OpenRouter reference path.
     """
     storage = get_storage()
     if not storage:
         raise HTTPException(status_code=500, detail="Storage not initialized")
+    if os.getenv("USE_BIFROST", "false").strip().lower() == "true":
+        system_catalog = await _refresh_system_catalog(storage)
+        if system_catalog.get("status") != "ready":
+            raise HTTPException(
+                status_code=502,
+                detail={"code": "catalog_sync_failed", "result": system_catalog},
+            )
+        return {"system_catalog": system_catalog}
     if not openrouter_catalog_enabled():
         raise HTTPException(status_code=503, detail={"code": "catalog_disabled", "message": "OpenRouter reference catalog is disabled"})
 
@@ -599,6 +638,7 @@ async def get_system_llm_catalog_status():
         "catalog_updated_at": _updated_at_iso(status_doc.get("catalog_updated_at")),
         "catalog_model_count": status_doc.get("catalog_model_count", 0),
         "active_catalog_generation": status_doc.get("active_catalog_generation"),
+        "catalog_warnings": status_doc.get("catalog_warnings") or [],
     }
 
 
@@ -619,6 +659,7 @@ async def refresh_system_llm_catalog():
 @router.get("/api/settings/models/{model_id:path}")
 async def get_model_by_id(
     model_id: str,
+    tenant_id: Optional[str] = Query(default=None),
     tenant_ctx: TenantContext = Depends(get_tenant_context),
 ):
     """Return one visible catalog model by its catalog or legacy bare ID."""
@@ -636,7 +677,14 @@ async def get_model_by_id(
         )
         raise HTTPException(status_code=500, detail="Storage not initialized")
 
-    tenant_models = await _tenant_connection_models(storage, tenant_ctx.tenant_id)
+    catalog_tenant_id = tenant_ctx.tenant_id
+    if tenant_id is not None:
+        catalog_tenant_id = tenant_id.strip()
+        if not catalog_tenant_id:
+            raise HTTPException(status_code=422, detail="tenant_id must be non-empty")
+        if catalog_tenant_id != tenant_ctx.tenant_id and not tenant_ctx.is_root:
+            raise HTTPException(status_code=403, detail="Only root can view another tenant's models")
+    tenant_models = await _tenant_connection_models(storage, catalog_tenant_id)
     if tenant_models is not None:
         model = next(
             (item for item in tenant_models if model_id in (item["id"], item.get("native_model_id"))),
@@ -652,10 +700,27 @@ async def get_model_by_id(
             (item for item in system_models if model_id in (item["id"], item.get("native_model_id"))),
             None,
         )
-        visible = apply_system_price_limit([model] if model else [], MAX_PRICE_PER_MILLION)
+        if model is None and os.getenv("USE_BIFROST", "false").lower() == "true":
+            try:
+                _, native_model_id, _ = await resolve_connection_profile(
+                    storage, catalog_tenant_id, model_id=model_id,
+                    pinned_connection_slug="system",
+                )
+                model = next(
+                    (item for item in system_models if item.get("native_model_id") == native_model_id),
+                    None,
+                )
+            except ConnectionResolutionError:
+                pass
+        visible = apply_system_price_limit(
+            [model] if model else [], MAX_PRICE_PER_MILLION,
+            allow_unknown=os.getenv("USE_BIFROST", "false").lower() == "true",
+        )
         if not visible:
             raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
         return visible[0]
+    if os.getenv("USE_BIFROST", "false").lower() == "true":
+        raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
 
     # Most agent configs store a bare model name ("gpt-5-mini") while the catalog
     # is keyed by the full id ("openai/gpt-5-mini"). Resolve through the same
@@ -715,16 +780,30 @@ async def get_upload_limits():
 
 
 @router.get("/api/settings/default-model")
-async def get_default_model():
-    """Get the default model setting."""
+async def get_default_model(
+    effective: bool = False,
+    tenant_ctx: TenantContext = Depends(get_tenant_context),
+):
     storage = get_storage()
     if not storage:
         raise HTTPException(status_code=500, detail="Storage not initialized")
+
+    if effective:
+        from llm.agent_model_params import resolve_tenant_default_model
+
+        model_id, source = await resolve_tenant_default_model(
+            storage, tenant_ctx.tenant_id
+        )
+        return {
+            "model_id": None if source == "hardcoded_fallback" else model_id,
+            "source": source,
+        }
 
     doc = await storage.db.system_info.find_one({"_id": "default_model"})
     if not doc:
         return {"model_id": None, "model_name": None}
 
+    doc = await read_system_model_routes(storage, doc, "__system__")
     return {
         "model_id": doc.get("model_id"),
         "model_name": doc.get("model_name"),
@@ -734,25 +813,24 @@ async def get_default_model():
     }
 
 
-@router.put(
-    "/api/settings/default-model", dependencies=[Depends(require_role("root"))]
-)
+@router.put("/api/settings/default-model", dependencies=[Depends(require_role("root"))])
 async def set_default_model(model_id: str, model_name: Optional[str] = None):
     """Set the default model for new projects."""
     storage = get_storage()
     if not storage:
         raise HTTPException(status_code=500, detail="Storage not initialized")
 
-    await storage.db.system_info.update_one(
-        {"_id": "default_model"},
+    doc = await bind_selected_model_routes(
+        storage,
         {
-            "$set": {
-                "model_id": model_id,
-                "model_name": model_name,
-                "updated_at": datetime.utcnow(),
-            }
+            "model_id": model_id,
+            "model_name": model_name,
+            "updated_at": datetime.utcnow(),
         },
-        upsert=True,
+        "__system__",
+    )
+    await storage.db.system_info.update_one(
+        {"_id": "default_model"}, {"$set": doc}, upsert=True
     )
 
     logger.info(f"✅ Default model set to: {model_id}")
@@ -786,7 +864,11 @@ async def test_model(
     storage = get_storage()
     try:
         profile, native_model_id, _ = await resolve_connection_profile(
-            storage, tenant_ctx.tenant_id, model_id=model_id
+            storage,
+            tenant_ctx.tenant_id,
+            model_id=await selected_catalog_model(
+                storage, model_id, tenant_ctx.tenant_id
+            ),
         )
     except ConnectionResolutionError as exc:
         raise HTTPException(status_code=422, detail={"code": exc.code, "message": exc.message}) from exc
@@ -849,15 +931,45 @@ async def test_model(
 
 
 @router.get("/api/settings/model-config/{model_id:path}")
-async def get_model_config(model_id: str):
+async def get_model_config(
+    model_id: str,
+    tenant_ctx: TenantContext = Depends(get_tenant_context),
+    tenant_id: Optional[str] = None,
+):
     from llm.agent_model_params import (
         ModelConfigResolutionError,
         resolve_model_config,
     )
     from llm.model_config import ModelCapability
 
+    catalog_tenant_id = tenant_ctx.tenant_id
+    if tenant_id is not None:
+        catalog_tenant_id = tenant_id.strip()
+        if not catalog_tenant_id:
+            raise HTTPException(status_code=422, detail="tenant_id must be non-empty")
+        if catalog_tenant_id != tenant_ctx.tenant_id and not tenant_ctx.is_root:
+            raise HTTPException(status_code=403, detail="Only root can view another tenant's models")
     try:
-        config = await resolve_model_config(model_id, strict=True)
+        storage = get_storage()
+        if storage and os.getenv("USE_BIFROST", "false").lower() == "true":
+            profile, native_model_id, _ = await resolve_connection_profile(
+                storage,
+                catalog_tenant_id,
+                model_id=await selected_catalog_model(
+                    storage, model_id, catalog_tenant_id
+                ),
+            )
+            config = await resolve_model_config(
+                native_model_id or model_id,
+                storage=storage,
+                strict=True,
+                connection_catalog=[dict(profile.catalog_row)] if profile.catalog_row else None,
+                system_bifrost=profile.slug == "system" and profile.provider_type == "bifrost",
+            )
+        else:
+            config = await resolve_model_config(model_id, strict=True)
+    except ConnectionResolutionError as exc:
+        raise HTTPException(status_code=404, detail={"code": exc.code, "message": exc.message}) from exc
     except ModelConfigResolutionError as exc:
         raise HTTPException(
             status_code=503,
@@ -905,20 +1017,39 @@ async def get_model_config(model_id: str):
     "/api/settings/model-config/{model_id:path}/reasoning",
     dependencies=[Depends(require_role("tenant_admin"))],
 )
-async def set_model_reasoning(model_id: str, enabled: bool):
+async def set_model_reasoning(
+    model_id: str,
+    enabled: bool,
+    tenant_ctx: TenantContext = Depends(get_tenant_context),
+    tenant_id: Optional[str] = None,
+):
     """Enable or disable reasoning for a model at runtime."""
-    from llm.model_config import get_model_registry, get_supported_parameters_from_cache
+    from llm.model_config import get_model_registry
 
+    await get_model_config(model_id, tenant_ctx, tenant_id=tenant_id)
+    system_bifrost = False
+    resolved_model_id = model_id
+    if os.getenv("USE_BIFROST", "false").lower() == "true":
+        profile, native_model_id, _ = await resolve_connection_profile(
+            get_storage(),
+            tenant_id.strip() if tenant_id is not None else tenant_ctx.tenant_id,
+            model_id=await selected_catalog_model(
+                get_storage(),
+                model_id,
+                tenant_id.strip() if tenant_id is not None else tenant_ctx.tenant_id,
+            ),
+        )
+        system_bifrost = profile.slug == "system" and profile.provider_type == "bifrost"
+        if system_bifrost:
+            resolved_model_id = native_model_id or model_id
     registry = get_model_registry()
-    registry.set_reasoning_enabled(model_id, enabled)
+    registry.set_reasoning_enabled(resolved_model_id, enabled, catalog_only=system_bifrost)
 
-    # Return updated config
-    supported_parameters = await get_supported_parameters_from_cache(model_id)
-    config = registry.get_config(model_id, supported_parameters=supported_parameters)
+    config = await get_model_config(model_id, tenant_ctx, tenant_id=tenant_id)
 
     return {
         "model_id": model_id,
-        "reasoning_enabled": config.reasoning.enabled,
+        "reasoning_enabled": config["reasoning"]["enabled"],
         "message": f"Reasoning {'enabled' if enabled else 'disabled'} for {model_id}",
     }
 

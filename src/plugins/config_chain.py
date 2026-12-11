@@ -19,7 +19,9 @@ def _plugin_section(surface: Any, plugin_name: str) -> dict[str, Any]:
     """
     if not isinstance(surface, Mapping):
         return {}
-    plugins = surface.get("plugins")
+    from llm.selected_model_routes import selected_route_document
+
+    plugins = selected_route_document(surface).get("plugins")
     if not isinstance(plugins, Mapping):
         return {}
     section = plugins.get(plugin_name)

@@ -91,7 +91,8 @@ function modelLine(model, t) {
   if (!model) return null
   const id = model.model_id || (t?.('projects.confirm.restart.agentModel') ?? "each agent's own (none set on the project)")
   const suffix = model.force_model ? ` (${t?.('projects.confirm.restart.forced') ?? 'forced'})` : ''
-  return `${t?.('projects.model') ?? 'Model'}: ${id}${suffix}`
+  const availability = model.available === false ? ` · ${t?.('models.unavailable') ?? 'Unavailable'}` : ''
+  return `${t?.('projects.model') ?? 'Model'}: ${id}${suffix}${availability}`
 }
 
 export function buildRestartConfirmMessage(preview, options) {

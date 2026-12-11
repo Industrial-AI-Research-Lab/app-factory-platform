@@ -27,6 +27,7 @@ from llm.agent_model_params import (
     materialize_agent_model_params,
     validate_agent_model_params,
 )
+from llm.request_policy import has_explicit_temperature
 # Hoisted from a function-local import inside seed_run_configurations: the equal-configs
 # backfill branch uses RunConfigurationUpdate before the later local import bound it,
 # which made Python treat the name as local for the whole function and raised
@@ -112,6 +113,7 @@ async def seed_agents(storage, yaml_path: str = _DEFAULT_YAML) -> int:
 
     changed = 0
     for agent_cfg in agents:
+        temperature_explicit = has_explicit_temperature(agent_cfg)
         agent_cfg = materialize_agent_model_params(agent_cfg)
         try:
             await validate_agent_model_params(
@@ -143,6 +145,12 @@ async def seed_agents(storage, yaml_path: str = _DEFAULT_YAML) -> int:
             continue
         try:
             existing = await _get_system_seed_doc(storage, kind="agents", wire_id=agent_id)
+            from config.bifrost_route_backfill import preserve_seed_routes
+
+            agent_cfg = preserve_seed_routes(agent_cfg, existing)
+            agent_cfg = materialize_agent_model_params(
+                agent_cfg, temperature_explicit=temperature_explicit,
+            )
             if existing and _agent_configs_equal(existing, agent_cfg):
                 canon = _canonical_agent_allowlists(existing)
                 allowlist_fix = _allowlists_raw_differs(existing, canon)
@@ -407,6 +415,9 @@ async def seed_run_configurations(storage, json_path: str = _DEFAULT_RUN_CONFIGS
         try:
             existing = await store.get_config(config_id)
             existing_data = existing.model_dump(by_alias=True) if existing else None
+            from config.bifrost_route_backfill import preserve_seed_routes
+
+            cfg = preserve_seed_routes(cfg, existing_data)
             if existing_data and _configs_equal(existing_data, cfg):
                 if _seed_needs_description_baseline(existing_data, cfg):
                     prepared = _backfill_seed_description_baseline(existing_data, cfg)

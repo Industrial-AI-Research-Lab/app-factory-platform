@@ -34,6 +34,7 @@ import { maskBrand } from './utils/brand'
 import {apiFetch, createApiError, projectIdFromApiDetail, readApiError} from './utils_api'
 import {notify} from './utils_notify'
 import {useModels} from './hooks/useModels'
+import { formatModelPrice } from './utils/modelPrice'
 import AttachmentComposer from './components/chat/AttachmentComposer'
 import { buildProjectCreateFormData } from './utils/attachmentFiles'
 import A2AConfigurations from './pages/A2AConfigurations';
@@ -169,7 +170,7 @@ async function resolveHomeRunConfigSelectionAsync(stored, rcList) {
 function HomePage() {
     const t = useTranslation()
     const errorMessage = useErrorMessage()
-    const { formatNumber } = useLocaleFormat()
+    const { formatNumber, locale } = useLocaleFormat()
     const [prompt, setPrompt] = useState('')
     // True right after an Example Prompt fills `prompt` with raw p.text: the
     // composer shows maskBrand(prompt) instead, matching the button's masked
@@ -344,7 +345,7 @@ function HomePage() {
         const fetchData = async () => {
             try {
                 const [defaultRes, wfRes, rcRes] = await Promise.all([
-                    apiFetch('/settings/default-model'),
+                    apiFetch('/settings/default-model?effective=true'),
                     apiFetch('/configurations/workflows/').catch(() => null),
                     apiFetch('/configurations/run-configurations/').catch(() => null),
                 ])
@@ -788,7 +789,7 @@ function HomePage() {
                                                                 </span>
                                                                 <span
                                                                     className={`text-xs flex-shrink-0 ml-2 ${model.is_free ? 'text-success' : 'text-ash'}`}>
-                                                                    {model.is_free ? t('projectsUi.app.free') : [model.input_price, model.output_price].map((price) => formatNumber(price || 0, { style: 'currency', currency: 'USD', currencyDisplay: 'narrowSymbol' })).join('/')}
+                                                                    {model.is_free ? t('projectsUi.app.free') : [model.input_price, model.output_price].map((price) => formatModelPrice(price, { locale, unknown: t('models.priceUnknown'), minimumFractionDigits: 2 })).join('/')}
                                                                 </span>
                                                             </div>
                                                             <div className="text-xs text-ash truncate">{model.id}</div>

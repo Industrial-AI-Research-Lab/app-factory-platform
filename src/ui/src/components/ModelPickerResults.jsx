@@ -9,6 +9,15 @@ import EmptyState from './ui/EmptyState'
 import Badge from './ui/Badge'
 import { modelReasoning } from './inlineModelCatalog'
 
+function ModelCharacteristics({ model }) {
+  const t = useTranslation()
+  const { formatNumber } = useLocaleFormat()
+  return <span className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-ash">
+    <span>{t('models.context')}: {model.context_length > 0 ? formatNumber(model.context_length) : t('models.priceUnknown')}</span>
+    {modelReasoning(model) === null && <span>{t('models.reasoning')}: {t('models.priceUnknown')}</span>}
+  </span>
+}
+
 function ModelCard({ model, selected, onChange }) {
   const t = useTranslation()
   const { locale } = useLocaleFormat()
@@ -20,6 +29,7 @@ function ModelCard({ model, selected, onChange }) {
       {model.is_free === true && <Badge tone="success">{t('models.free')}</Badge>}
     </span>
     <span className="mt-1 block break-words text-xs text-ash">{maskBrand(model.provider) || t('models.providerUnknown')} · <span className="break-all font-mono">{maskBrand(model.id)}</span></span>
+    <ModelCharacteristics model={model} />
     <span className="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-ash tabular-nums">
       <span><Trans t={t} i18nKey="models.inputPrice"
         values={{ price: formatPrice(model.input_price) }} components={{ amount: <span className="text-ink" /> }} /></span>
@@ -68,6 +78,7 @@ export function ModelPickerResults({ models, loading, error, reset, value, onCha
             </span>
           </div>
           <div className="text-xs text-ash truncate">{maskBrand(m.id)}</div>
+          <ModelCharacteristics model={m} />
           <div className="mt-1 space-y-0.5 text-xs text-ash tabular-nums break-words">
             <div><Trans t={t} i18nKey="models.inputPrice"
               values={{ price: formatPrice(m.input_price) }} components={{ amount: <span /> }} /> · {t(modelPriceSourceKey(m.input_price_source))}</div>

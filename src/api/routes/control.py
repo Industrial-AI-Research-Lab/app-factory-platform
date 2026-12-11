@@ -1,5 +1,7 @@
 """Control routes (cancel, stop, revert, resume)"""
 
+from llm.selected_model_routes import SelectedModelRoute
+
 import asyncio
 import logging
 import inspect
@@ -126,10 +128,15 @@ async def _spawn_resume_workflow(orchestrator, project_id: str, *, log_tag: str)
 
 
 async def _spawn_resume_workflow_locked(
-    orchestrator, project_id: str, *, log_tag: str, explicit_bifrost_key: str | None = None
+    orchestrator,
+    project_id: str,
+    *,
+    log_tag: str,
+    explicit_bifrost_key: str | None = None
 ) -> str:
     """Ordinary task registration; caller holds the project lock."""
     from storage.checkpoint_restore_store import CheckpointRestoreStore
+
     operations = CheckpointRestoreStore(orchestrator.storage)
     existing = orchestrator.project_tasks.get(project_id)
     if existing is not None and not existing.done():
@@ -174,7 +181,12 @@ async def _spawn_resume_workflow_locked(
             await resolve_connection_profile(
                 orchestrator.storage,
                 tenant_id,
-                model_id=project.get("model_id"),
+                model_id=(
+                    SelectedModelRoute(identity["native_model_id"])
+                    if identity.get("slug") == "system"
+                    and identity.get("native_model_id")
+                    else project.get("model_id")
+                ),
                 explicit_bifrost_key=explicit_bifrost_key,
                 pinned_connection_slug=identity.get("slug"),
             )
@@ -552,7 +564,11 @@ async def resume_project(
         await resolve_connection_profile(
             storage,
             tenant_id,
-            model_id=(db_project or {}).get("model_id"),
+            model_id=(
+                SelectedModelRoute(identity["native_model_id"])
+                if identity.get("slug") == "system" and identity.get("native_model_id")
+                else (db_project or {}).get("model_id")
+            ),
             explicit_bifrost_key=request.headers.get("x-bf-vk"),
             pinned_connection_slug=identity.get("slug"),
         )
@@ -576,7 +592,14 @@ async def resume_project(
 
 
 async def _resume_project_locked(
-    project_id, body, request, tenant_ctx, *, orchestrator, storage, db_project,
+    project_id,
+    body,
+    request,
+    tenant_ctx,
+    *,
+    orchestrator,
+    storage,
+    db_project,
 ):
     """The ordinary resume path, called while holding the project lock."""
     if (db_project or {}).get("status") == "failed":
@@ -608,7 +631,11 @@ async def _resume_project_locked(
         profile, _, _ = await resolve_connection_profile(
             storage,
             tenant_id,
-            model_id=project.get("model_id"),
+            model_id=(
+                SelectedModelRoute(identity["native_model_id"])
+                if identity.get("slug") == "system" and identity.get("native_model_id")
+                else project.get("model_id")
+            ),
             explicit_bifrost_key=override_key,
             pinned_connection_slug=identity.get("slug"),
         )

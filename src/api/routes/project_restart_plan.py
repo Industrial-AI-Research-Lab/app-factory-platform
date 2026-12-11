@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from llm.selected_model_routes import SelectedModelRoute
+
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import HTTPException
+from llm.connection_resolver import ConnectionResolutionError, resolve_connection_profile
 
 from api.auth.tenant_context import TenantContext
 from api.routes.project_launch import resolve_launch_model, verify_workflow_tenant
@@ -235,11 +238,36 @@ def run_config_summary(plan: RestartPlan) -> Optional[dict]:
     }
 
 
-def model_summary(plan: RestartPlan) -> Optional[dict]:
+async def model_summary(plan: RestartPlan, storage) -> Optional[dict]:
     if plan.source.get("run_config_id"):
         return None
+    available = None
+    model_id = plan.source.get("model_id")
+    if model_id:
+        try:
+            await resolve_connection_profile(
+                storage,
+                plan.restart_tenant_id,
+                model_id=(
+                    SelectedModelRoute(
+                        plan.source["llm_connection_identity"]["native_model_id"]
+                    )
+                    if (plan.source.get("llm_connection_identity") or {}).get("slug")
+                    == "system"
+                    and plan.source["llm_connection_identity"].get("native_model_id")
+                    else model_id
+                ),
+            )
+            available = True
+        except ConnectionResolutionError as exc:
+            available = False
+            logger.warning(
+                "[RESTART] model=%s tenant=%s availability=%s",
+                model_id, plan.restart_tenant_id, exc.code,
+            )
     return {
         "model_id": plan.source.get("model_id"),
+        "available": available,
         "force_model": bool(plan.source.get("force_model")),
         "reasoning_effort": plan.source.get("reasoning_effort"),
         "temperature": plan.source.get("temperature"),

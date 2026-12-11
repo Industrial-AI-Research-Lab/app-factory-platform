@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { ChevronDown, SlidersHorizontal } from 'lucide-react'
 import { Button, Field, Input, SearchInput, Select } from './ui'
 import { useModels } from '../hooks/useModels'
+import { useModelAvailability } from '../hooks/useModelAvailability'
 import { maskBrand } from '../utils/brand'
 import { useTranslation } from '../localization/useTranslation.js'
 import { ModelPickerResults } from './ModelPickerResults'
@@ -20,6 +21,7 @@ export default function InlineModelPicker({ value, onChange, onSelectModel, tena
   const sentinel = useRef(null)
   const filterId = useId()
   const preview = Array.isArray(previewModels)
+  const unavailable = useModelAvailability(value, tenantId, !preview)
   const query = useMemo(() => ({
     q: search,
     provider: filters.provider || undefined,
@@ -61,6 +63,7 @@ export default function InlineModelPicker({ value, onChange, onSelectModel, tena
     else onChange(id)
   }
   return <div className="min-w-0 space-y-2 rounded-lg border border-hairline p-3">
+    {unavailable && <p role="status" className="text-sm text-warning">{maskBrand(value)} · {t('models.unavailable')}</p>}
     <SearchInput aria-label={t('models.search')} placeholder={t('models.searchPlaceholder')} value={search} onChange={event => setSearch(event.target.value)} />
     <Button variant="secondary" size="sm" className="w-full justify-start text-ash" aria-expanded={expanded} aria-controls={filterId} onClick={() => setExpanded(current => !current)}><SlidersHorizontal aria-hidden="true" />{t('models.filters')}<ChevronDown aria-hidden="true" className={`ml-auto ${expanded ? 'rotate-180' : ''}`} /></Button>
     {expanded && <div id={filterId} className="grid gap-3 py-2 sm:grid-cols-2">

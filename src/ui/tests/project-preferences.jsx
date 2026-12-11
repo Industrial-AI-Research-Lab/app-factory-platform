@@ -10,6 +10,9 @@ const completed = params.has('completed')
 const projectList = params.has('projectList')
 const emptyLaunch = params.get('emptyLaunch')
 const launchCatalog = params.get('launchCatalog')
+const homeDefault = params.get('homeDefault')
+const homeModel = homeDefault === 'none' ? null : homeDefault === 'system' ? 'openrouter/openai/old-model' : homeDefault === 'tenant' ? 'tenant/model' : 'openai/old-model'
+let launchPayload
 const closeProject = params.has('closeProject')
 const files = params.get('files')
 const confirmations = params.get('confirmations')
@@ -61,6 +64,15 @@ window.fetch = async (input, options = {}) => {
       return json({ ...preferences, theme: 'system' })
     }
     return json(preferences)
+  }
+  if (homeDefault && pathname === '/api/settings/default-model') {
+    return json({ model_id: searchParams.get('effective') === 'true' ? homeModel : 'openrouter/openai/old-model' })
+  }
+  if (homeDefault && pathname === '/api/configurations/workflows/') return json([{ _id: 'home-workflow', name: 'Home workflow', is_default: true }])
+  if (homeDefault && pathname === '/api/configurations/run-configurations/') return json([])
+  if (homeDefault && pathname === '/api/projects' && options.method === 'POST') {
+    launchPayload = JSON.parse(options.body)
+    return json({ project_id: 'preferences-project' })
   }
   if (pathname === '/api/projects') return json({ projects: [{
     project_id: 'preferences-project', title: closeProject ? 'AppFactory report' : 'Test report', tenant_id: 'test', status: closeProject ? 'running' : 'completed',
@@ -361,7 +373,7 @@ async function verifyFailureOutcome() {
 }
 
 async function verify() {
-  window.history.replaceState(null, '', emptyLaunch || launchCatalog ? '/' : projectList || closeProject ? '/projects' : projectPath)
+  window.history.replaceState(null, '', emptyLaunch || launchCatalog || homeDefault ? '/' : projectList || closeProject ? '/projects' : projectPath)
   if (launchCatalog === 'stale') localStorage.setItem('AppFactory:home:selection', JSON.stringify({ kind: 'run_config', id: 'stale-config' }))
   if (launchCatalog === 'error') localStorage.setItem('AppFactory:home:selection', JSON.stringify({ kind: 'model', id: 'test/model' }))
   const themeKey = 'appfactory:guest-preferences:theme'
@@ -398,6 +410,26 @@ async function verify() {
     return
   }
   profile.resolve()
+
+  if (homeDefault) {
+    await waitFor(() => (JSON.parse(localStorage.getItem('AppFactory:home:selection') || 'null')?.id ?? null) === homeModel, 'Home selected the global model instead of the effective tenant model')
+    if (params.has('preview')) {
+      document.getElementById('result').textContent = 'PASS: effective organization default displayed on Home'
+      return
+    }
+    const composer = await waitFor(() => document.querySelector('textarea'), 'Missing project prompt')
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(composer, 'Run with my organization model')
+    composer.dispatchEvent(new Event('input', { bubbles: true }))
+    await waitFor(() => button('Start Project')?.disabled === false, 'Home did not enable project launch')
+    button('Start Project').click()
+    await waitFor(() => launchPayload, 'Home did not submit the project')
+    assert(homeModel
+      ? launchPayload.model_id === homeModel && launchPayload.force_model === true
+      : !('model_id' in launchPayload) && !('force_model' in launchPayload), 'Home changed the selected route or forced an unsaved fallback in the launch payload')
+    assert(!launchPayload.run_config_id, 'Home added a run configuration to a model-only launch')
+    document.getElementById('result').textContent = 'PASS: effective organization default survives Home initialization and project launch'
+    return
+  }
 
   if (oldApi) {
     const trigger = await preferenceTrigger('Theme')

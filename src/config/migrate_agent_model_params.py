@@ -169,15 +169,19 @@ def _model_fields_changed(
     document: dict[str, Any],
     normalized: dict[str, Any],
 ) -> bool:
+    fields = set(MODEL_PARAM_FIELDS)
+    if "metadata" in normalized:
+        fields.add("metadata")
     return any(
         field_name not in document or document.get(field_name) != normalized[field_name]
-        for field_name in MODEL_PARAM_FIELDS
+        for field_name in fields
     )
 
 
-def _model_fields_cas_filter(document: dict[str, Any]) -> dict[str, Any]:
+def _model_fields_cas_filter(document: dict[str, Any], *, include_metadata=False) -> dict[str, Any]:
     compare_and_swap: dict[str, Any] = {"_id": document["_id"]}
-    for field_name in MODEL_PARAM_FIELDS:
+    fields = (*MODEL_PARAM_FIELDS, "metadata") if include_metadata else MODEL_PARAM_FIELDS
+    for field_name in fields:
         compare_and_swap[field_name] = (
             document[field_name] if field_name in document else {"$exists": False}
         )
@@ -219,6 +223,9 @@ async def migrate_agent_model_params(
             )
             continue
 
+        materialized = materialize_agent_model_params(document)
+        if "metadata" in materialized:
+            normalized["metadata"] = materialized["metadata"]
         if not _model_fields_changed(document, normalized):
             report.unchanged += 1
             continue
@@ -241,7 +248,7 @@ async def migrate_agent_model_params(
     for document, normalized in plans:
         agent_id = str(document.get("_id") or "")
         result = await database.agent_configurations.update_one(
-            _model_fields_cas_filter(document),
+            _model_fields_cas_filter(document, include_metadata="metadata" in normalized),
             {
                 "$set": {
                     **normalized,
